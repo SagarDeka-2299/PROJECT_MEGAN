@@ -1,0 +1,55 @@
+[package]
+name        = "turn-detector-livekit"
+version     = "0.1.0"
+edition     = "2021"
+description = "livekit/turn-detector (Qwen2.5-0.5B distilled) text turn-detection adapter implementing vesper::TextTurnDetector"
+license     = "MIT"
+build       = "build.rs"
+
+[build-dependencies]
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[dependencies]
+# Parent crate — for the TextTurnDetector trait
+vesper = { path = "../.." }
+
+# ONNX Runtime — pinned to rc.11 across the workspace (matches upstream
+# `kokoros` so tts-kokoro can live in the same binary).
+# Disable `download-binaries`; ORT_DYLIB_PATH is set at runtime via
+# crates/vesper-cli/src/embedded_onnx.rs.
+ort     = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "half", "ndarray"] }
+ort-sys = { version = "=2.0.0-rc.11" }
+ndarray = { version = "=0.17" }
+
+# HF tokenizers — reads the Qwen2.5 `tokenizer.json` directly.
+# Default features (`http`, `onig`) pull heavy transitives; we only need
+# the offline-from-file path so we strip them down.
+tokenizers = { version = "=0.20.3", default-features = false, features = ["onig"] }
+
+# Text preprocessing
+unicode-normalization = "0.1"
+regex                 = "1"
+
+# Async + trait glue
+async-trait = "0.1"
+tokio       = { version = "1", features = ["sync", "rt"] }
+anyhow      = "1"
+tracing     = "0.1"
+
+# Config / languages.json deserialization
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# ── Rust 1.83 MSRV pins (mirror crates/vesper-cli/Cargo.toml) ───────────────
+# `tokenizers` pulls transitives that recently bumped MSRV. Remove these once
+# the workspace toolchain moves to 1.85+.
+unicode-segmentation = "=1.12.0"  # 1.13 requires Rust 1.85
+
+# Platform GPU execution provider for ONNX Runtime — CoreML on macOS, CUDA
+# elsewhere (features union with the base `ort` dep). Registered ahead of CPU;
+# ort falls back to CPU automatically when no accelerator is present.
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["coreml"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda"] }

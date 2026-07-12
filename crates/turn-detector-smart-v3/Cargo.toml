@@ -1,0 +1,49 @@
+[package]
+name        = "turn-detector-smart-v3"
+version     = "0.1.0"
+edition     = "2021"
+description = "pipecat-ai smart-turn-v3 audio turn-detection adapter implementing vesper::AudioTurnDetector"
+license     = "MIT"
+build       = "build.rs"
+
+[build-dependencies]
+ureq = { version = "2", default-features = false, features = ["tls"] }
+sha2 = "0.10"
+
+[dependencies]
+# Parent crate — for the AudioTurnDetector trait
+vesper = { path = "../.." }
+
+# ONNX Runtime — pinned to rc.11 across the workspace (matches upstream
+# `kokoros` so tts-kokoro can live in the same binary).
+# `download-binaries` is disabled; runtime sets ORT_DYLIB_PATH to
+# libonnxruntime.{dylib,so,dll} via crates/vesper-cli/src/embedded_onnx.rs.
+ort     = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "half", "ndarray"] }
+ort-sys = { version = "=2.0.0-rc.11" }
+ndarray = { version = "=0.17" }
+
+# Mel-spectrogram preprocessing — every smart-turn-v3 ONNX export expects
+# Whisper-style log-mel features (input name `input_features`, shape
+# `[1, 80, 800]`). We compute them from raw waveform with rustfft +
+# a Slaney-normalized triangular filterbank generated at startup. The
+# implementation matches HuggingFace `WhisperFeatureExtractor` (mel_scale =
+# "slaney", norm = "slaney").
+rustfft = "6"
+
+# Async + trait glue
+async-trait = "0.1"
+tokio       = { version = "1", features = ["sync", "rt"] }
+anyhow      = "1"
+tracing     = "0.1"
+
+# Config deserialization
+serde = { version = "1", features = ["derive"] }
+
+# Platform GPU execution provider for ONNX Runtime — CoreML on macOS, CUDA
+# elsewhere (features union with the base `ort` dep). Registered ahead of CPU;
+# ort falls back to CPU automatically when no accelerator is present.
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["coreml"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda"] }

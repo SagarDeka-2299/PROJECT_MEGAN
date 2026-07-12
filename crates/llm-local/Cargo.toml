@@ -1,0 +1,42 @@
+[package]
+name        = "llm-local"
+version     = "0.1.0"
+edition     = "2021"
+description = "Local GGUF LLM adapter (default: Gemma 4 E2B) implementing vesper::ThinkingEngine via llama-cpp-2. Weights are fetched at BUILD time and mmap'd from disk at runtime."
+license     = "MIT"
+build       = "build.rs"
+
+[features]
+# Metal GPU offload on by default (this is an Apple-Silicon-first project);
+# disable for a CPU-only / non-macOS build. Exactly one gemma-* variant should be
+# enabled — e2b is the default, e4b is the higher-quality opt-in.
+default   = ["metal", "gemma-e2b"]
+metal     = ["llama-cpp-2/metal"]
+# NVIDIA CUDA offload (opt-in, non-macOS). llama.cpp falls back to CPU if no
+# device is present; `n_gpu_layers = 0` forces CPU even in a GPU build.
+cuda      = ["llama-cpp-2/cuda"]
+gemma-e2b = []
+gemma-e4b = []
+
+[build-dependencies]
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[dependencies]
+# Parent crate — for the ThinkingEngine trait
+vesper = { path = "../.." }
+
+# llama.cpp bindings — GGUF load + streaming decode. Builds llama.cpp from source.
+llama-cpp-2 = "0.1"
+
+# Incremental UTF-8 reassembly across token boundaries (a token may be a partial
+# multi-byte sequence) — the canonical llama-cpp-2 streaming pattern.
+encoding_rs = "0.8"
+
+# Async + trait glue + stream bridging (blocking decode loop → async token stream)
+async-trait  = "0.1"
+futures      = "0.3"
+tokio        = { version = "1", features = ["sync", "rt"] }
+tokio-stream = "0.1"
+anyhow       = "1"
+tracing      = "0.1"
+serde        = { version = "1", features = ["derive"] }

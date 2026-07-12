@@ -1,0 +1,27 @@
+[package]
+name        = "vad-silero"
+version     = "0.1.0"
+edition     = "2021"
+description = "Silero VAD adapter implementing vesper::VoiceActivation (model copied to the models dir at build, loaded from disk at runtime)"
+license     = "MIT"
+build       = "build.rs"
+
+[dependencies]
+# Parent crate — for the VoiceActivation trait
+vesper = { path = "../.." }
+
+# ONNX Runtime — same pinning rationale as crates/turn-detector-smart-v3:
+# `download-binaries` disabled to avoid the ureq → security-framework 3.7
+# (Rust 1.85+) pull; runtime must set ORT_DYLIB_PATH to libonnxruntime.{dylib,so,dll}.
+ort     = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "half", "ndarray"] }
+ort-sys = { version = "=2.0.0-rc.11" }
+ndarray = { version = "=0.17" }
+
+# Async + trait glue
+async-trait = "0.1"
+tokio       = { version = "1", features = ["sync", "rt"] }
+anyhow      = "1"
+tracing     = "0.1"
+
+# Config deserialization
+serde = { version = "1", features = ["derive"] }

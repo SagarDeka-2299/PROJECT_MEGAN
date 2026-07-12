@@ -1,0 +1,10 @@
+# Compiler-cache the Rust dependency graph so clean rebuilds of the large dep tree
+# (and the Rust portions of the native ML crates) are near-instant after the first
+# build. sccache caches non-incremental crates (i.e. all dependencies); our own
+# workspace crates still use cargo incremental in the dev profile. The two compose.
+#
+# Linker note: we deliberately do NOT force lld here. On macOS, Apple's default
+# linker (ld-prime) is already fast, and LLVM's Mach-O lld is fragile — forcing it
+# tends to break more than it helps. Revisit only if linking becomes the bottleneck.
+[build]
+rustc-wrapper = "sccache"

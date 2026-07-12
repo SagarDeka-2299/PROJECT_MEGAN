@@ -1,0 +1,16 @@
+temp/
+.claude/
+
+# Local runtime config (committed as config.example.toml)
+/config.toml
+
+# ML model files — download separately, never commit
+/models/
+
+# Cargo build artefacts
+/target/
+**/target/
+
+# macOS junk
+.DS_Store
+**/.DS_Store

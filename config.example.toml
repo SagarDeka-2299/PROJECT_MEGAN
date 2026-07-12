@@ -1,0 +1,116 @@
+# ── VESPER runtime configuration ──────────────────────────────────────
+# Copy this file to `config.toml`, edit, and run `cargo run -p vesper-cli`.
+# `config.toml` is gitignored; this `.example.toml` is the committed reference.
+
+# ── Pipeline tuning (Spec) ────────────────────────────────────────
+# All fields are optional — omitted ones fall back to defaults in src/config.rs.
+[blueprint]
+input_sample_rate_hz     = 16000
+tts_sample_rate_hz       = 16000
+output_sample_rate_hz    = 16000
+vad_chunk_duration_ms    = 30
+asr_chunk_duration_ms    = 30000
+output_chunk_duration_ms = 20
+silence_timeout_ms       = 600
+str_accumulator_min_len  = 20
+str_accumulator_max_len  = 150
+# Hard cap on a coalesced TTS segment. chorus merges short sentences
+# arriving back-to-back while a previous synthesis is in flight, up to this
+# many characters. Must be >= str_accumulator_max_len.
+tts_max_segment_chars    = 300
+text_queue_capacity      = 32
+audio_out_queue_capacity = 64
+
+# ── Turn-detection fast path ──────────────────────────────────────────────
+# Optional audio + text end-of-turn detectors. When both fire above their
+# thresholds AND the ASR queue has drained, the LLM is invoked immediately
+# (bypassing silence_timeout_ms). If detectors disagree or aren't configured,
+# the pipeline falls back to the silence-timer slow path — identical behaviour
+# to running without either detector.
+language                  = "en"      # ISO-639-1 code (passed to text detector)
+audio_eou_threshold       = 0.7
+audio_eou_window_ms       = 2000      # ≤8000 for smart-turn-v3
+audio_eou_run_interval_ms = 200
+text_eou_min_chars        = 4
+
+# ── VAD backend selection ────────────────────────────────────────────────────
+# Swap `backend` to change VAD without recompiling (assuming the chosen
+# backend was compiled in via Cargo features — see README).
+#
+# Available backends:
+#   "stub"    — built-in EnergyVad (RMS energy threshold); no features needed
+#   "earshot" — pyke/earshot, pure Rust, no ONNX Runtime;  needs `--features earshot`
+#   "silero"  — Silero v6.2.1 ONNX bundled into the binary; needs `--features silero`
+#                (and ORT_DYLIB_PATH set to libonnxruntime.{dylib,so,dll} at runtime)
+#
+# ─── (A) Stub — energy threshold, no model ──────────────────────────────────
+[vad]
+backend   = "stub"
+threshold = 0.005
+
+# ─── (B) Earshot — pure-Rust, 75 KiB embedded weights ───────────────────────
+# [vad]
+# backend   = "earshot"
+# threshold = 0.5
+
+# ─── (C) Silero v6.2.1 — ~2.22 MiB ONNX baked into the binary ───────────────
+# [vad]
+# backend     = "silero"
+# threshold   = 0.5
+# sample_rate = 16000    # 8000 or 16000 only
+# num_threads = 1
+
+# ── ASR backend selection ────────────────────────────────────────────────────
+# Swap `backend` to change models without recompiling (assuming the chosen
+# backend was compiled in via Cargo features — see README).
+#
+# Available backends:
+#   "stub"       — built-in EchoStt; no features needed
+#   "sensevoice" — sherpa-rs / sherpa-onnx; needs `--features sensevoice`
+#   "whisper"    — whisper-rs / whisper.cpp; needs `--features whisper`
+#
+# Each backend has its own set of fields below `backend = "…"`.
+
+# ─── (A) Stub — no model files needed ───────────────────────────────────────
+# [asr]
+# backend = "stub"
+
+# ─── (B) SenseVoice — fast multilingual zh/en/yue/ja/ko (NO Hindi) ──────────
+[asr]
+backend     = "sensevoice"
+model       = "models/sensevoice/model.int8.onnx"
+tokens      = "models/sensevoice/tokens.txt"
+num_threads = 2
+language    = "auto"      # auto | zh | en | yue | ja | ko
+use_itn     = true
+
+# ─── (C) Whisper — 99 languages including Hindi ─────────────────────────────
+# [asr]
+# backend     = "whisper"
+# model       = "models/whisper/ggml-small.bin"
+# num_threads = 2
+# language    = "hi"        # any Whisper code; omit field for auto-detect
+# translate   = false       # true = translate source → English
+
+# ── Audio turn detector (fast path, optional) ────────────────────────────────
+# Available backends:
+#   "stub"     — no-op detector that always returns 0.0 (slow path only)
+#   "smartv3"  — pipecat-ai/smart-turn-v3; needs `--features turn-detector-smart-v3`
+#
+# [audio_turn_detector]
+# backend     = "smartv3"
+# model       = "models/smart-turn-v3/smart-turn-v3.int8.onnx"
+# num_threads = 1
+
+# ── Text turn detector (fast path, optional) ─────────────────────────────────
+# Available backends:
+#   "stub"     — no-op detector that always returns 0.0 (slow path only)
+#   "livekit"  — livekit/turn-detector (Qwen2.5-0.5B distilled); needs
+#                `--features turn-detector-livekit`
+#
+# [text_turn_detector]
+# backend        = "livekit"
+# model          = "models/livekit-turn-detector/model_q8.onnx"
+# tokenizer      = "models/livekit-turn-detector/tokenizer.json"
+# languages_json = "models/livekit-turn-detector/languages.json"
+# num_threads    = 1

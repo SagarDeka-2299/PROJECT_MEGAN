@@ -1,0 +1,22 @@
+[package]
+name        = "llm-gemini"
+version     = "0.1.0"
+edition     = "2021"
+description = "Google Gemini streaming adapter implementing vesper::ThinkingEngine"
+license     = "MIT"
+
+[dependencies]
+vesper = { path = "../.." }
+
+async-trait = "0.1"
+anyhow      = "1"
+futures     = "0.3"
+tracing     = "0.1"
+bytes       = "1"
+
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+tokio   = { version = "1", features = ["sync", "rt"] }
+tokio-stream = "0.1"
