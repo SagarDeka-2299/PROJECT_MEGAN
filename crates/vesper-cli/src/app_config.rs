@@ -110,7 +110,8 @@ impl Default for SttTask {
     }
 }
 
-/// The system-1 turn judge: fast path + filler phrases.
+/// The system-1 turn judge: ends a turn early, or picks a filler while the
+/// user goes on.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JudgeTask {
@@ -119,12 +120,13 @@ pub struct JudgeTask {
     pub provider: String,
     /// A small, low-latency model: it runs on every pause.
     pub model: String,
-    pub fillers: bool,
+    /// Backchannels played mid-turn, voiced once at call start (empty = none).
+    pub fillers: Vec<String>,
 }
 
 impl Default for JudgeTask {
     fn default() -> Self {
-        Self { enabled: true, provider: "openai".into(), model: "gpt-4o-mini".into(), fillers: true }
+        Self { enabled: true, provider: "openai".into(), model: "gpt-4o-mini".into(), fillers: openai_compat::default_fillers() }
     }
 }
 

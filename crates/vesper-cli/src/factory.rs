@@ -83,6 +83,6 @@ fn build_tts(cfg: &AppConfig, provider: &str, model: &str, voice: &str) -> anyho
 fn build_judge(cfg: &AppConfig) -> anyhow::Result<Arc<dyn TurnJudge>> {
     let j = &cfg.judge;
     let p = cfg.provider(&j.provider)?;
-    let c = JudgeConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: j.model.clone(), fillers: j.fillers };
+    let c = JudgeConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: j.model.clone(), fillers: j.fillers.clone() };
     Ok(Arc::new(OpenAiJudge::new(&c)?))
 }

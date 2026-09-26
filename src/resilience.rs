@@ -266,6 +266,10 @@ impl Judge {
         self.inner.is_some()
     }
 
+    pub fn fillers(&self) -> Vec<String> {
+        self.inner.as_ref().map(|j| j.fillers()).unwrap_or_default()
+    }
+
     pub async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict> {
         let judge = self.inner.as_ref().ok_or_else(|| anyhow::anyhow!("no turn judge"))?;
         deadline(self.timeout, "turn judge", judge.judge(history, user_said)).await

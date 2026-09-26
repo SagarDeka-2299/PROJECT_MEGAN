@@ -30,11 +30,11 @@ use crate::stages::{
     chorus::{chorus_loop, ChorusIo},
     echo::{echo_loop, EchoIo},
     frame::frame_loop,
+    fillers::FillerBank,
     oracle::{oracle_loop, OracleIo},
     pulse::{pulse_loop, PulseIo},
-    scribe::{scribe_loop, QuerySlot, ScribeIo, VerdictTx},
+    scribe::{scribe_loop, QuerySlot, ScribeIo},
     shared,
-    verdict::{verdict_loop, VerdictIo},
     Ctx,
 };
 use crate::traits::{SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
@@ -46,8 +46,8 @@ pub struct Backends {
     pub stt: Vec<Arc<dyn SpeechDecoder>>,
     pub llm: Vec<Arc<dyn ThinkingEngine>>,
     pub tts: Vec<Arc<dyn SpeechSynth>>,
-    /// Optional system-1 turn judge (fast path + filler). Without one, only
-    /// the silence timer ends a turn.
+    /// Optional system-1 turn judge: ends a turn early, or plays a filler
+    /// while the user goes on. Without one, only the silence timer ends a turn.
     pub turn_judge: Option<Arc<dyn TurnJudge>>,
 }
 
@@ -101,12 +101,19 @@ impl NexusSession {
         let (audio_tx, audio_rx) = mpsc::channel(spec.audio_out_queue_capacity);
         let (input_rx, vad_rx, seg_rx, turn_rx, audio_rx) =
             (shared(input_rx), shared(vad_rx), shared(seg_rx), shared(turn_rx), shared(audio_rx));
-        let pending = Arc::new(watch::Sender::new(0usize));
-        let timer = Arc::new(watch::Sender::new(false));
-        let speaking = Arc::new(watch::Sender::new(false));
-        let verdict: VerdictTx = Arc::new(watch::Sender::new(None));
+        let unsent = Arc::new(watch::Sender::new(false));
         let slot: QuerySlot = Arc::default();
         let brain = Arc::new(Notify::new());
+        let fillers = Arc::new(FillerBank::new(tts.clone(), spec.output_sample_rate_hz, audio_tx.clone()));
+        let prewarm = {
+            let (fillers, phrases, halt) = (fillers.clone(), judge.fillers(), halt.clone());
+            async move {
+                tokio::select! {
+                    _ = halt.killed() => {}
+                    _ = fillers.prewarm(phrases) => {}
+                }
+            }
+        };
 
         // ── Stages (each closure builds a fresh instance for restarts) ────
         let stages: Vec<(&'static str, StageFn)> = vec![
@@ -116,40 +123,31 @@ impl NexusSession {
             }),
             ("pulse", {
                 let (ctx, vad) = (ctx.clone(), vad);
-                let (vad_rx, seg_tx, pending, timer, speaking) = (vad_rx, seg_tx, pending.clone(), timer.clone(), speaking.clone());
+                let (vad_rx, seg_tx, unsent) = (vad_rx, seg_tx, unsent.clone());
                 Box::new(move |hb| {
-                    let io = PulseIo { vad_rx: vad_rx.clone(), seg_tx: seg_tx.clone(), pending: pending.clone(), timer: timer.clone(), speaking: speaking.clone() };
+                    let io = PulseIo { vad_rx: vad_rx.clone(), seg_tx: seg_tx.clone(), unsent: unsent.clone() };
                     Box::pin(pulse_loop(ctx.clone(), hb, io, vad.clone()))
                 })
             }),
             ("scribe", {
                 let (ctx, stt, judge, context) = (ctx.clone(), stt, judge, context.clone());
-                let (seg_rx, slot, pending, verdict) = (seg_rx, slot.clone(), pending.clone(), verdict.clone());
+                let (seg_rx, slot, unsent, brain, fillers) = (seg_rx, slot.clone(), unsent, brain.clone(), fillers);
                 Box::new(move |hb| {
-                    let io = ScribeIo { seg_rx: seg_rx.clone(), slot: slot.clone(), pending: pending.clone(), verdict: verdict.clone() };
-                    Box::pin(scribe_loop(ctx.clone(), hb, io, stt.clone(), judge.clone(), context.clone()))
-                })
-            }),
-            ("verdict", {
-                let ctx = ctx.clone();
-                let (pending, timer, speaking, verdict, brain) = (pending, timer, speaking, verdict.clone(), brain.clone());
-                Box::new(move |_| {
-                    let io = VerdictIo {
-                        pending: pending.subscribe(),
-                        timer: timer.subscribe(),
-                        speaking: speaking.subscribe(),
-                        verdict: verdict.subscribe(),
+                    let io = ScribeIo {
+                        seg_rx: seg_rx.clone(),
+                        slot: slot.clone(),
+                        unsent: unsent.subscribe(),
                         brain: brain.clone(),
-                        timer_tx: timer.clone(),
+                        fillers: fillers.clone(),
                     };
-                    Box::pin(verdict_loop(ctx.clone(), io))
+                    Box::pin(scribe_loop(ctx.clone(), hb, io, stt.clone(), judge.clone(), context.clone()))
                 })
             }),
             ("oracle", {
                 let (ctx, llm, context) = (ctx.clone(), llm, context);
-                let (brain, slot, turn_tx, verdict) = (brain, slot, turn_tx, verdict);
+                let (brain, slot, turn_tx) = (brain, slot, turn_tx);
                 Box::new(move |_| {
-                    let io = OracleIo { brain: brain.clone(), slot: slot.clone(), turn_tx: turn_tx.clone(), verdict: verdict.clone() };
+                    let io = OracleIo { brain: brain.clone(), slot: slot.clone(), turn_tx: turn_tx.clone() };
                     Box::pin(oracle_loop(ctx.clone(), io, llm.clone(), context.clone()))
                 })
             }),
@@ -173,8 +171,9 @@ impl NexusSession {
 
         let mut tasks = JoinSet::new();
         supervise(&mut tasks, &ctx, stages);
+        tasks.spawn(prewarm);
         events.emit(SessionEvent::State(Phase::Listening));
-        info!(target: "nexus_session", "✅ VESPER awake — 7 supervised stages");
+        info!(target: "nexus_session", "✅ VESPER awake — 6 supervised stages");
         Ok((Self { halt, tasks }, SessionIo { input_tx, output_rx, events_rx }))
     }
 

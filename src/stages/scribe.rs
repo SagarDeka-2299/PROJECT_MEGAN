@@ -1,54 +1,66 @@
-//! # Stage 3+4 — `scribe` — ASR + turn judge
+//! # Stage 3+4 — `scribe` — ASR, turn judge, end-of-turn routing
 //!
 //! **SCRIBE — Speech-to-Character Recognition & Inference Back-End.** Python's
 //! `transcriber_loop`: transcribe each speech segment and merge it into the
 //! single-slot user query (`Queue(maxsize=1)`): while the Oracle has not taken
 //! the query yet, new segments append to it; once taken, a new query starts.
 //!
-//! After every transcript the **turn judge** (system 1) rules on the whole
-//! query so far, reading the conversation from the context engine. A ruling
-//! is published only if the query hasn't grown meanwhile — a stale verdict
+//! The turn ends — and the brain is woken — on **either** of two triggers
+//! (no AND gate):
+//!
+//! - **silence timeout** (slow path) — Pulse marks the last segment
+//!   `end_of_turn`; being FIFO, every earlier segment is transcribed by then;
+//! - **turn judge** (fast path) — after each transcript the judge (system 1)
+//!   rules on the whole query so far, reading the conversation from the
+//!   context engine. *Complete* → the brain starts now. *Not complete* → its
+//!   filler phrase (if any) is played from the [`FillerBank`] while the user
+//!   goes on.
+//!
+//! A ruling counts only if nothing newer was said meanwhile — a stale verdict
 //! must never end a turn the user is still adding to.
 
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 use crate::context::ContextEngine;
-use crate::events::SessionEvent;
+use crate::events::{GatePath, SessionEvent};
 use crate::resilience::{Judge, Stt};
+use crate::stages::fillers::FillerBank;
+use crate::stages::pulse::Speech;
 use crate::stages::{Ctx, Heartbeat, Shared};
 use crate::traits::TurnVerdict;
 
 /// The shared single-slot user query.
 pub type QuerySlot = Arc<Mutex<Option<String>>>;
 
-/// A verdict tied to the exact query it was made for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Judged {
-    pub query: String,
-    pub verdict: TurnVerdict,
-}
-
-/// Latest turn-judge ruling (`None` = no ruling for the current query).
-pub type VerdictTx = Arc<watch::Sender<Option<Judged>>>;
-
 pub struct ScribeIo {
-    pub seg_rx: Shared<mpsc::Receiver<Vec<f32>>>,
+    pub seg_rx: Shared<mpsc::Receiver<Speech>>,
     pub slot: QuerySlot,
-    pub pending: Arc<watch::Sender<usize>>,
-    pub verdict: VerdictTx,
+    /// Pulse: the user said more than ASR has been sent.
+    pub unsent: watch::Receiver<bool>,
+    /// Wakes the Oracle: the turn is over.
+    pub brain: Arc<Notify>,
+    pub fillers: Arc<FillerBank>,
 }
 
 pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<Stt>, judge: Judge, context: ContextEngine) {
     let spec = ctx.spec.clone();
     let mut seg_rx = io.seg_rx.lock().await;
-    // After a restart the in-flight segment is gone: re-sync the pending count
-    // with what is actually queued so the gate can't wedge.
-    io.pending.send_replace(seg_rx.len());
     let mut judging: JoinSet<(String, anyhow::Result<TurnVerdict>)> = JoinSet::new();
+    let mut voicing: JoinSet<()> = JoinSet::new();
+    let slot_is = |q: &str| io.slot.lock().unwrap_or_else(|p| p.into_inner()).as_deref() == Some(q);
+    let fire = |path: GatePath| {
+        // Only a real query ends a turn (a second trigger for an already
+        // taken query finds the slot empty).
+        if io.slot.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+            info!(target: "scribe", path = path.label(), "🟢 end of turn");
+            ctx.events.emit(SessionEvent::GateFired { path });
+            io.brain.notify_one();
+        }
+    };
 
     info!(target: "scribe", judge = judge.armed(), "✍️ Scribe online");
     loop {
@@ -56,12 +68,18 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
             biased;
             _ = ctx.halt.killed() => break,
 
+            Some(_) = voicing.join_next() => {}
+
             Some(done) = judging.join_next() => match done {
                 Ok((query, Ok(verdict))) => {
-                    let current = io.slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                    if current.as_deref() == Some(query.as_str()) {
-                        ctx.events.emit(SessionEvent::TurnJudged { complete: verdict.complete, filler: verdict.filler.clone() });
-                        io.verdict.send_replace(Some(Judged { query, verdict }));
+                    if !slot_is(&query) || *io.unsent.borrow() || !seg_rx.is_empty() {
+                        continue; // the user said more since: stale
+                    }
+                    ctx.events.emit(SessionEvent::TurnJudged { complete: verdict.complete, filler: verdict.filler.clone() });
+                    if verdict.complete {
+                        fire(GatePath::Fast);
+                    } else if let Some(f) = verdict.filler.filter(|f| !f.trim().is_empty()) {
+                        voicing.spawn(io.fillers.clone().say(ctx.clone(), f));
                     }
                 }
                 Ok((_, Err(e))) => ctx.events.emit(SessionEvent::Warn(format!("turn judge: {e:#}"))),
@@ -70,34 +88,38 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
             },
 
             seg = seg_rx.recv() => {
-                let Some(seg) = seg else { break };
-                let _busy = hb.busy();
-                ctx.events.emit(SessionEvent::AsrBusy(true));
-                // New speech: any earlier ruling no longer covers the query.
-                io.verdict.send_replace(None);
+                let Some(Speech { pcm, end_of_turn }) = seg else { break };
+                // New speech: earlier rulings (and their fillers) are moot.
                 judging.abort_all();
-                let result = stt.transcribe(&seg).await;
-                ctx.events.emit(SessionEvent::AsrBusy(false));
+                voicing.abort_all();
+                if !pcm.is_empty() {
+                    let _busy = hb.busy();
+                    ctx.events.emit(SessionEvent::AsrBusy(true));
+                    let result = stt.transcribe(&pcm).await;
+                    ctx.events.emit(SessionEvent::AsrBusy(false));
 
-                match result {
-                    Ok(Some(text)) if !text.trim().is_empty() => {
-                        let text = text.trim().to_string();
-                        info!(target: "scribe", %text, "🗣️→🔤");
-                        ctx.events.emit(SessionEvent::UserTranscript(text.clone()));
-                        let (query, _) = merge(&io.slot, text);
-                        if judge.armed() && query.chars().count() >= spec.judge_min_chars {
-                            let (judge, context) = (judge.clone(), context.clone());
-                            judging.spawn(async move {
-                                let history = context.history().await;
-                                let verdict = judge.judge(&history, &query).await;
-                                (query, verdict)
-                            });
+                    match result {
+                        Ok(Some(text)) if !text.trim().is_empty() => {
+                            let text = text.trim().to_string();
+                            info!(target: "scribe", %text, "🗣️→🔤");
+                            ctx.events.emit(SessionEvent::UserTranscript(text.clone()));
+                            let (query, _) = merge(&io.slot, text);
+                            if !end_of_turn && judge.armed() && query.chars().count() >= spec.judge_min_chars {
+                                let (judge, context) = (judge.clone(), context.clone());
+                                judging.spawn(async move {
+                                    let history = context.history().await;
+                                    let verdict = judge.judge(&history, &query).await;
+                                    (query, verdict)
+                                });
+                            }
                         }
+                        Ok(_) => ctx.events.emit(SessionEvent::Warn(format!("STT heard nothing in {} samples", pcm.len()))),
+                        Err(e) => ctx.turn_failed(&format!("STT: {e:#}")),
                     }
-                    Ok(_) => ctx.events.emit(SessionEvent::Warn(format!("STT heard nothing in {} samples", seg.len()))),
-                    Err(e) => ctx.turn_failed(&format!("STT: {e:#}")),
                 }
-                io.pending.send_modify(|n| *n = n.saturating_sub(1));
+                if end_of_turn {
+                    fire(GatePath::Slow);
+                }
             }
         }
     }
@@ -123,8 +145,10 @@ mod tests {
     use crate::context::ContextConfig;
     use crate::events::Events;
     use crate::interrupt::Halt;
+    use crate::resilience::Tts;
+    use crate::stages::chorus::Segment;
     use crate::stages::shared;
-    use crate::traits::{ChatPrompt, EchoLlm, SpeechDecoder, TurnJudge};
+    use crate::traits::{ChatPrompt, EchoLlm, SineSynth, SpeechDecoder, TurnJudge};
     use async_trait::async_trait;
     use std::time::Duration;
 
@@ -136,67 +160,83 @@ mod tests {
         }
     }
 
-    /// Complete once the query mentions "done"; always offers a filler.
+    /// Complete once the query mentions "done"; otherwise backchannels.
     struct Done;
     #[async_trait]
     impl TurnJudge for Done {
         async fn judge(&self, _: &ChatPrompt, said: &str) -> anyhow::Result<TurnVerdict> {
-            Ok(TurnVerdict { complete: said.contains("done"), filler: Some("Okay.".into()) })
+            let complete = said.contains("done");
+            Ok(TurnVerdict { complete, filler: (!complete).then(|| "Mm-hmm.".into()) })
         }
     }
 
     struct Run {
         slot: QuerySlot,
-        pending: usize,
-        verdict: Option<Judged>,
+        fired: bool,
+        filler: Option<String>,
     }
 
-    async fn run(asr: Fixed, segments: usize, judge: Option<Arc<dyn TurnJudge>>) -> Run {
+    /// Feed `segments` (`true` = end of turn) and report what happened.
+    async fn run(asr: Fixed, segments: &[bool], judge: Option<Arc<dyn TurnJudge>>) -> Run {
         let spec = Arc::new(Spec::default());
         let (events, _rx) = Events::channel(256);
         let ctx = Ctx::new(spec.clone(), Arc::new(Halt::new()), events.clone());
         let (seg_tx, seg_rx) = mpsc::channel(8);
-        let pending = Arc::new(watch::channel(0).0);
-        let verdict: VerdictTx = Arc::new(watch::channel(None).0);
-        let io = ScribeIo { seg_rx: shared(seg_rx), slot: Arc::default(), pending: pending.clone(), verdict: verdict.clone() };
+        let (audio_tx, mut audio_rx) = mpsc::channel::<Segment>(8);
+        let tts = Arc::new(Tts::new(vec![Arc::new(SineSynth::default())], &spec, events.clone()));
+        let brain = Arc::new(Notify::new());
+        let io = ScribeIo {
+            seg_rx: shared(seg_rx),
+            slot: Arc::default(),
+            unsent: watch::channel(false).1,
+            brain: brain.clone(),
+            fillers: Arc::new(FillerBank::new(tts, spec.output_sample_rate_hz, audio_tx)),
+        };
         let slot = io.slot.clone();
         let stt = Arc::new(Stt::new(vec![Arc::new(asr)], &spec, events));
         let context = ContextEngine::spawn(ContextConfig::default(), Arc::new(EchoLlm)).unwrap();
         let h = tokio::spawn(scribe_loop(ctx.clone(), Arc::default(), io, stt, Judge::new(judge, &spec), context));
-        for _ in 0..segments {
-            pending.send_modify(|n| *n += 1);
-            seg_tx.send(vec![0.1; 160]).await.unwrap();
+        for &end_of_turn in segments {
+            seg_tx.send(Speech { pcm: vec![0.1; 160], end_of_turn }).await.unwrap();
         }
-        let mut rx = pending.subscribe();
-        tokio::time::timeout(Duration::from_secs(1), rx.wait_for(|n| *n == 0)).await.unwrap().unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await; // let the judge finish
+        let fired = tokio::time::timeout(Duration::from_millis(200), brain.notified()).await.is_ok();
+        let filler = tokio::time::timeout(Duration::from_millis(50), audio_rx.recv()).await.ok().flatten().map(|s| s.text);
         ctx.halt.decommission();
         h.await.unwrap();
-        let (pending, verdict) = (*pending.borrow(), verdict.borrow().clone());
-        Run { slot, pending, verdict }
+        Run { slot, fired, filler }
     }
 
     #[tokio::test]
-    async fn segments_of_one_turn_merge_losslessly() {
-        let r = run(Fixed(Some("word")), 3, None).await;
+    async fn segments_merge_and_the_silence_timeout_ends_the_turn() {
+        let r = run(Fixed(Some("word")), &[false, false, true], None).await;
         assert_eq!(r.slot.lock().unwrap().as_deref(), Some("word word word"));
-        assert_eq!(r.pending, 0);
-        assert_eq!(r.verdict, None, "no judge, no verdict");
+        assert!(r.fired, "end-of-turn marker must wake the brain");
     }
 
     #[tokio::test]
-    async fn silent_segment_releases_the_gate_without_a_phantom_query() {
-        let r = run(Fixed(None), 1, None).await;
+    async fn a_pause_alone_does_not_end_the_turn() {
+        let r = run(Fixed(Some("word")), &[false], None).await;
+        assert!(!r.fired);
+    }
+
+    #[tokio::test]
+    async fn silence_without_words_wakes_nobody() {
+        let r = run(Fixed(None), &[true], None).await;
         assert!(r.slot.lock().unwrap().is_none());
-        assert_eq!(r.pending, 0);
+        assert!(!r.fired);
     }
 
     #[tokio::test]
-    async fn the_judge_rules_on_the_whole_merged_query() {
-        let r = run(Fixed(Some("I am done")), 1, Some(Arc::new(Done))).await;
-        let j = r.verdict.expect("a ruling");
-        assert_eq!(j.query, "I am done");
-        assert!(j.verdict.complete);
-        assert_eq!(j.verdict.filler.as_deref(), Some("Okay."));
+    async fn a_complete_ruling_ends_the_turn_without_the_timeout() {
+        let r = run(Fixed(Some("I am done")), &[false], Some(Arc::new(Done))).await;
+        assert!(r.fired, "fast path");
+        assert_eq!(r.filler, None, "no filler once the turn is over");
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_ruling_plays_its_filler_and_waits() {
+        let r = run(Fixed(Some("I want to")), &[false], Some(Arc::new(Done))).await;
+        assert!(!r.fired);
+        assert_eq!(r.filler.as_deref(), Some("Mm-hmm."));
     }
 }

@@ -47,11 +47,13 @@ model = "whisper-1"                 # groq: whisper-large-v3-turbo
 language = "en"                     # "" = auto-detect
 fallbacks = []                      # e.g. [{ provider = "groq", model = "whisper-large-v3-turbo" }]
 
-[judge]                             # system 1: "is the user done?" + a filler phrase
+[judge]                             # system 1: "is the user done?" on every pause
 enabled = true                      # false = only the silence timer ends a turn
 provider = "openai"
 model = "gpt-4o-mini"               # small + fast: runs on every pause
-fillers = true
+# Not done yet → the judge may pick one of these; each is voiced once at call
+# start and played straight away. [] = never backchannel.
+fillers = ["Mm-hmm.", "Go on.", "I'm listening."]
 
 [llm]                               # system 2: the reply (streaming /chat/completions)
 provider = "openai"
@@ -93,7 +95,7 @@ output_chunk_duration_ms = 20
 output_latency_ms = 0               # extra device delay (the CLI adds its own buffering)
 output_lead_ms = 200
 
-silence_timeout_ms = 800            # slow path: silence that ends a turn
+silence_timeout_ms = 800            # silence that ends a turn (the judge may end it sooner)
 pause_flush_ms = 250                # a pause this long sends speech to ASR + the judge
 judge_min_chars = 4
 

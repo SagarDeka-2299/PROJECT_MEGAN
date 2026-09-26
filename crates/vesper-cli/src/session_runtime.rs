@@ -13,7 +13,7 @@ use crate::factory;
 /// everything (session kill switch, devices, worker threads).
 pub struct SessionHandle {
     pub events: SessionEventRx,
-    /// A turn judge is configured (fast path + fillers).
+    /// A turn judge is configured (early end of turn + fillers).
     pub judge_armed: bool,
     // Field order = drop order: the session stops before the devices close.
     session: Option<NexusSession>,

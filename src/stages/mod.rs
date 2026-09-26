@@ -5,11 +5,12 @@
 //! reply runs as a **per-turn task** that a barge-in cancels outright.
 //!
 //! ```text
-//!  mic PCM ─► frame ─► pulse ─┬─► scribe ─► [query slot] ─┐
-//!             (chunk)  (VAD,  │   (ASR,      pending/judge ▼
-//!                      pause, │   turn judge) ────────► verdict ─► oracle ─► turn(filler ▸ LLM) ─► chorus ─► echo ─► speaker PCM
-//!                      timer) │                        (AND gate)  (settle,   sentences           (TTS,     (pacing,
-//!                             └─► Halt::barge_in ──────────────────► commit)                     resample)  heard-ledger)
+//!  mic PCM ─► frame ─► pulse ─► scribe ─► [query slot] ─► oracle ─► turn(LLM) ─► chorus ─► echo ─► speaker PCM
+//!             (chunk)  (VAD,    (ASR + turn judge:        (settle,   sentences   (TTS,     (pacing,
+//!                      pause,    timeout OR complete       commit)               resample)  heard-ledger)
+//!                      timeout)  → wake oracle;                                             ▲
+//!                        │       incomplete → filler ─────────── fillers (phrase → speech) ─┘
+//!                        └─► Halt::barge_in
 //! ```
 //!
 //! Stages share a [`Ctx`] (spec, halt, events, error budget) and report
@@ -17,12 +18,12 @@
 
 pub mod chorus;
 pub mod echo;
+pub mod fillers;
 pub mod frame;
 pub mod ledger;
 pub mod oracle;
 pub mod pulse;
 pub mod scribe;
-pub mod verdict;
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;

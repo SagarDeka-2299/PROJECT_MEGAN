@@ -12,8 +12,9 @@ all speak the **OpenAI-compatible API**, so any provider plugs in by URL.
 - ⚡ **Barge-in that can't be missed**: interruption is a level-triggered
   epoch, and every turn runs as its own cancellable task.
 - 🧠 **System 1 + system 2**: a small, fast *turn judge* decides on every pause
-  whether the user is done and offers a filler ("Let me check.") that is spoken
-  at once, while the main LLM writes the real reply.
+  whether the user is done. Done → the main LLM starts without waiting for the
+  silence timer. Not done → a pre-voiced backchannel ("Mm-hmm.") plays while
+  the user goes on.
 - 📚 **Context engine**: pluggable context sources assembled under a token
   budget; history keeps what the user *heard*, not what was generated.
 - 🛡️ **Resilient**: per-call deadlines, retries, provider failover, stage
@@ -30,7 +31,7 @@ Cargo.toml                    workspace: one dependency table, MSRV 1.87
 src/                          ── vesper (core library) ──────────────────────
 ├── traits/                   one contract per task (VAD, STT, TurnJudge, LLM, TTS)
 ├── session/                  NexusSession::awaken → SessionIo · supervisor
-├── stages/                   frame · pulse · scribe · verdict · oracle · chorus · echo · ledger
+├── stages/                   frame · pulse · scribe · oracle · chorus · echo · fillers · ledger
 ├── context/                  ContextEngine · pluggable sources · assembly · summary · recall · charter
 ├── resilience.rs             deadlines · retries · provider failover
 ├── interrupt/halt.rs         barge-in epoch + kill switch
@@ -56,34 +57,36 @@ the core sees a `TurnVerdict { complete, filler }`.
 ## 🔄 How a turn flows
 
 ```
-mic PCM ─► frame ─► pulse ─┬─► scribe ─► [query slot] ─┐
-            (chunk) (VAD,   │   (ASR, turn judge)         ▼
-                     pause, │                         verdict ──► oracle ──► turn task: filler ▸ compose ▸ LLM ▸ Clause
-                     timer) │                        (AND gate)  (settle,        │ sentences
-                            └─► Halt::barge_in                    commit)        ▼
-                                  (epoch++)                                chorus (TTS ▸ resample) ─► echo (pacing, heard-ledger) ─► speaker PCM
+mic PCM ─► frame ─► pulse ──────► scribe ─────────────────┬──────────► oracle ──► turn task: compose ▸ LLM ▸ Clause
+           (chunk)  (VAD, pause    (ASR ▸ turn judge)      │ timeout OR  (settle,        │ sentences
+                     flush,         │                      │ complete    commit)         ▼
+                     timeout)       │ not complete ▸ filler                        chorus (TTS ▸ resample)
+                       │            └──► fillers (phrase → speech, pre-voiced) ──► echo (pacing, heard-ledger) ─► speaker PCM
+                       └─► Halt::barge_in (epoch++)
 ```
 
 1. **frame** re-cuts arbitrary mic chunks into fixed VAD frames.
 2. **pulse** classifies speech (Silero). A short pause (`pause_flush_ms`) sends
    the speech so far to ASR without ending the turn; `silence_timeout_ms` of
-   silence ends it (slow path). Speech during an assistant turn fires
-   **barge-in**.
-3. **scribe** transcribes and merges segments into one query slot, then asks
-   the **turn judge** (system 1) about the whole query, with the conversation
-   from the context engine. A ruling is kept only if the query hasn't grown.
-4. **verdict** is the `&` gate. It fires once all segments are transcribed
-   **and** either the silence timer expired (slow) or the judge ruled the turn
-   complete while the user is quiet (fast).
-5. **oracle** starts the turn as its own task. If the judge gave a **filler**,
-   it is spoken first and the LLM is told it was said. Then it composes the
-   prompt, streams the LLM (system 2) and splits sentences with `Clause`. It
-   settles when the turn **completes**, is **interrupted** (aborted within a
-   teardown deadline), or the session dies.
-6. **chorus** synthesises sentences in order, coalescing short ones, and
+   silence sends the rest marked *end of turn*. Speech during an assistant
+   turn fires **barge-in**.
+3. **scribe** transcribes and merges segments into one query slot. The turn
+   ends on **either** trigger — no AND gate:
+   - **silence timeout** → the brain starts (the queue is FIFO, so every
+     earlier segment is already transcribed);
+   - **turn judge** (system 1), asked after each transcript with the
+     conversation from the context engine: *complete* → the brain starts now;
+     *not complete* → its filler phrase is looked up in the **filler bank**
+     (phrase → speech, voiced once at call start) and pushed straight to
+     playback. A ruling counts only if the user said nothing newer meanwhile.
+4. **oracle** starts the turn as its own task: composes the prompt, streams
+   the LLM (system 2) and splits sentences with `Clause`. It settles when the
+   turn **completes**, is **interrupted** (aborted within a teardown
+   deadline), or the session dies.
+5. **chorus** synthesises sentences in order, coalescing short ones, and
    resamples to the output rate. **echo** paces audio at most `output_lead_ms`
    ahead of real time and records when each sentence becomes audible.
-7. On barge-in, the context engine commits only the **heard prefix**, plus the
+6. On barge-in, the context engine commits only the **heard prefix**, plus the
    unspoken rest as a note. If nothing was heard yet, the query goes back to
    the slot and merges with what the user says next.
 
@@ -98,7 +101,7 @@ with `SessionEvent::Fatal` instead of crash-looping.
 | Per-call deadline (STT, TTS, VAD, turn judge, LLM first token + inter-token stall) | `resilience.rs` | `*_timeout_ms` |
 | Retry of transient failures (timeouts, 408/429/5xx, network) | `resilience.rs` | `retry_attempts`, `retry_backoff_ms` |
 | Provider failover with cooldown (LLM only before the first token, so nothing is spoken twice) | `resilience.rs` | `[stt\|llm\|tts] fallbacks`, `provider_cooldown_ms` |
-| A slow or failing turn judge never blocks a turn (the silence timer remains) | `resilience.rs`, `stages/verdict.rs` | `judge_timeout_ms` |
+| A slow or failing turn judge never blocks a turn (the silence timer remains) | `resilience.rs`, `stages/scribe.rs` | `judge_timeout_ms` |
 | Error budget: repeated failed turns end the call | `stages/mod.rs` | `max_consecutive_failures` |
 | Stage restart + stall watchdog | `session/supervisor.rs` | `stage_stall_timeout_ms`, `max_stage_restarts` |
 | Barge-in teardown deadline | `stages/oracle.rs` | `bargein_teardown_timeout_ms` |
@@ -202,7 +205,7 @@ let backends = Backends {
     stt: vec![Arc::new(EchoStt)],                 // primary first, then fallbacks
     llm: vec![llm],
     tts: vec![Arc::new(SineSynth::default())],
-    turn_judge: None,                              // Some(..) enables the fast path + fillers
+    turn_judge: None,                              // Some(..) enables early end of turn + fillers
 };
 let (session, mut io) = NexusSession::awaken(Spec::default(), backends, context)?;
 // io.input_tx  ← i16 LE mono mic PCM      io.output_rx → speaker PCM

@@ -1,7 +1,8 @@
 //! # `traits::turn_judge` — TurnJudge (the system-1 brain)
 //!
-//! A fast, cheap judgement made while the user pauses: *are they done?* and,
-//! if so, *what can be said right away* while the main LLM (system 2) thinks.
+//! A fast, cheap judgement made while the user pauses: *are they done?* If so
+//! the main LLM (system 2) starts at once; if not, the judge may offer a short
+//! backchannel ("Mm-hmm.") that is played while the user goes on.
 //! How it decides — a small LLM, a classifier service, rules — is entirely the
 //! implementation's business; the core only sees the verdict.
 
@@ -14,8 +15,8 @@ use crate::traits::ChatPrompt;
 pub struct TurnVerdict {
     /// The user has finished their turn; the reply may start now.
     pub complete: bool,
-    /// A short phrase to speak immediately (e.g. "Sure, one sec.") while the
-    /// main reply is generated. Used only when `complete` is true.
+    /// A short backchannel to play while the user continues (e.g. "Go on.").
+    /// Used only when `complete` is false.
     pub filler: Option<String>,
 }
 
@@ -29,4 +30,10 @@ pub trait TurnJudge: Send + Sync + 'static {
     /// Mark retry-safe failures with [`crate::error::transient`]. A failure
     /// never blocks a turn: the silence timer still ends it.
     async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict>;
+
+    /// Every filler this judge may return, so the session can voice them
+    /// ahead of time (phrase → speech). Others are voiced on first use.
+    fn fillers(&self) -> Vec<String> {
+        Vec::new()
+    }
 }

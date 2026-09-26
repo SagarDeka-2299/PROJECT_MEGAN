@@ -241,40 +241,57 @@ async fn invalid_config_is_rejected_before_anything_starts() {
     assert!(s.validate().is_err());
 }
 
-/// A system-1 judge that always rules the turn complete and offers a filler.
-struct Sure;
+/// A system-1 judge: complete once the user said "done", else backchannels.
+struct Judge;
 #[async_trait]
-impl TurnJudge for Sure {
-    async fn judge(&self, _: &ChatPrompt, _: &str) -> anyhow::Result<TurnVerdict> {
-        Ok(TurnVerdict { complete: true, filler: Some("Let me check.".into()) })
+impl TurnJudge for Judge {
+    async fn judge(&self, _: &ChatPrompt, said: &str) -> anyhow::Result<TurnVerdict> {
+        let complete = said.contains("done");
+        Ok(TurnVerdict { complete, filler: (!complete).then(|| "Mm-hmm.".into()) })
+    }
+    fn fillers(&self) -> Vec<String> {
+        vec!["Mm-hmm.".into()]
     }
 }
 
+fn judged(words: &'static str, s: Spec) -> Rig {
+    start_with(
+        Backends {
+            vad: Arc::new(EnergyVad::default()),
+            stt: vec![Arc::new(Words(words))],
+            llm: vec![Arc::new(EchoLlm)],
+            tts: vec![Arc::new(LongTone(0.1))],
+            turn_judge: Some(Arc::new(Judge)),
+        },
+        s,
+    )
+}
+
 #[tokio::test]
-async fn a_complete_ruling_fires_the_fast_path_and_speaks_the_filler_first() {
+async fn a_complete_ruling_ends_the_turn_before_the_silence_timeout() {
     // The silence timer alone would wait 3 s; the judge rules after the short pause.
-    let s = Spec { silence_timeout_ms: 3_000, pause_flush_ms: 150, ..spec() };
-    let backends = Backends {
-        vad: Arc::new(EnergyVad::default()),
-        stt: vec![Arc::new(Words("what time is it"))],
-        llm: vec![Arc::new(EchoLlm)],
-        tts: vec![Arc::new(LongTone(0.1))],
-        turn_judge: Some(Arc::new(Sure)),
-    };
-    let mut rig = start_with(backends, s);
+    let mut rig = judged("I am done", Spec { silence_timeout_ms: 3_000, pause_flush_ms: 150, ..spec() });
     say(&rig.io, 300).await;
     let started = Instant::now();
-    let (mut fired, mut first_sentence) = (None, None);
-    while started.elapsed() < Duration::from_millis(1_500) && first_sentence.is_none() {
+    let mut fired = None;
+    while started.elapsed() < Duration::from_millis(1_500) && fired.is_none() {
         let _ = rig.io.input_tx.try_send(pcm(30, 0.0));
-        match tokio::time::timeout(Duration::from_millis(30), rig.io.events_rx.recv()).await {
-            Ok(Some(SessionEvent::GateFired { path })) => fired = Some((path, started.elapsed())),
-            Ok(Some(SessionEvent::AssistantSentence(s))) => first_sentence = Some(s),
-            _ => {}
+        if let Ok(Some(SessionEvent::GateFired { path })) = tokio::time::timeout(Duration::from_millis(30), rig.io.events_rx.recv()).await {
+            fired = Some(path);
         }
     }
-    let (path, after) = fired.expect("the gate never fired within 1.5 s — fast path is dead");
-    assert_eq!(path, vesper::GatePath::Fast, "fired after {after:?}");
-    assert_eq!(first_sentence.as_deref(), Some("Let me check."), "the filler is spoken first");
+    assert_eq!(fired, Some(vesper::GatePath::Fast), "the fast path never fired within 1.5 s");
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn an_incomplete_ruling_plays_the_filler_and_the_timeout_still_ends_the_turn() {
+    let mut rig = judged("I want to", Spec { silence_timeout_ms: 1_000, pause_flush_ms: 150, ..spec() });
+    say(&rig.io, 300).await;
+    let items = timeline(&mut rig, Duration::from_millis(2_000)).await;
+    let first_audio = items.iter().position(|i| matches!(i, Item::Audio(_))).expect("the filler never played");
+    let fired = items.iter().position(|i| matches!(i, Item::Event(SessionEvent::GateFired { .. }))).expect("the timeout never ended the turn");
+    assert!(first_audio < fired, "the filler must play while the user may still go on");
+    assert!(matches!(items[fired], Item::Event(SessionEvent::GateFired { path: vesper::GatePath::Slow })));
     rig.session.decommission().await;
 }

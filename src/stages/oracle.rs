@@ -13,9 +13,7 @@
 //!
 //! The turn task composes the prompt, streams the LLM through [`Clause`] and
 //! feeds sentences to the Chorus via a per-turn queue; dropping that queue is
-//! Python's "clear the text queue". If the turn judge supplied a **filler**
-//! for this exact query, it is spoken first while the LLM thinks, and the LLM
-//! is told it was already said.
+//! Python's "clear the text queue".
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +28,7 @@ use crate::events::{Phase, SessionEvent};
 use crate::context::{ContextEngine, TurnRecord};
 use crate::resilience::Llm;
 use crate::stages::ledger::Ledger;
-use crate::stages::scribe::{QuerySlot, VerdictTx};
+use crate::stages::scribe::QuerySlot;
 use crate::stages::{Ctx, Owned};
 
 /// One assistant reply handed to the Chorus.
@@ -53,8 +51,6 @@ pub struct OracleIo {
     pub brain: Arc<Notify>,
     pub slot: QuerySlot,
     pub turn_tx: mpsc::Sender<Turn>,
-    /// The turn judge's latest ruling (read for the filler, then cleared).
-    pub verdict: VerdictTx,
 }
 
 enum Outcome {
@@ -74,12 +70,6 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
         let Some(query) = io.slot.lock().unwrap_or_else(|p| p.into_inner()).take() else {
             continue; // silent / phantom fire
         };
-        let filler = io
-            .verdict
-            .send_replace(None)
-            .filter(|j| j.query == query && j.verdict.complete)
-            .and_then(|j| j.verdict.filler)
-            .filter(|f| !f.trim().is_empty());
 
         let epoch = ctx.halt.epoch();
         ctx.halt.begin_turn();
@@ -91,7 +81,7 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
         if io.turn_tx.send(Turn { epoch, sentences, ledger: ledger.clone() }).await.is_err() {
             break;
         }
-        let mut gen = Owned(tokio::spawn(think(ctx.clone(), llm.clone(), context.clone(), query.clone(), filler, sentence_tx, ledger.clone())));
+        let mut gen = Owned(tokio::spawn(think(ctx.clone(), llm.clone(), context.clone(), query.clone(), sentence_tx, ledger.clone())));
         let (outcome, gen_err) = settle(&ctx, epoch, &mut gen, &ledger).await;
         let (heard, unspoken) = ledger.split_at(Instant::now());
 
@@ -180,14 +170,12 @@ async fn sleep_until(t: Option<Instant>) {
     }
 }
 
-/// The turn task: filler → compose → stream LLM → split sentences → Chorus queue.
-#[allow(clippy::too_many_arguments)]
+/// The turn task: compose → stream LLM → split sentences → Chorus queue.
 async fn think(
     ctx: Ctx,
     llm: Arc<Llm>,
     context: ContextEngine,
     query: String,
-    filler: Option<String>,
     sentence_tx: mpsc::Sender<String>,
     ledger: Arc<Ledger>,
 ) -> anyhow::Result<()> {
@@ -199,14 +187,7 @@ async fn think(
             tx.send(s).await.is_ok()
         }
     };
-    let mut prompt = context.compose(&query).await;
-    if let Some(f) = filler {
-        // Speak it now; the LLM continues from it instead of repeating it.
-        prompt.system.push_str(&format!(
-            "\n\nYou have already said to the user: \"{f}\". Continue naturally from there without repeating it."
-        ));
-        send(f).await;
-    }
+    let prompt = context.compose(&query).await;
     let mut stream = llm.generate(&prompt).await?;
     ctx.events.emit(SessionEvent::LlmStreaming(true));
     let mut clause = Clause::new(ctx.spec.str_accumulator_min_len, ctx.spec.str_accumulator_max_len);

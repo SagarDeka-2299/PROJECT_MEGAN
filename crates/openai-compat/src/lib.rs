@@ -23,7 +23,7 @@ mod stt;
 mod tts;
 
 pub use endpoint::Endpoint;
-pub use judge::{JudgeConfig, OpenAiJudge};
+pub use judge::{default_fillers, JudgeConfig, OpenAiJudge};
 pub use llm::{LlmConfig, OpenAiLlm};
 pub use stt::{OpenAiStt, SttConfig};
 pub use tts::{OpenAiTts, TtsConfig};

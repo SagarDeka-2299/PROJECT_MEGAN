@@ -10,7 +10,7 @@
 //!          │  Backends / Spec / ContextConfig
 //!  ┌───────▼──────────────────────────────────────────────────────────┐
 //!  │ session   NexusSession::awaken → supervised stages + SessionIo    │
-//!  │ stages    frame ▸ pulse ▸ scribe ▸ verdict ▸ oracle ▸ chorus ▸ echo│
+//!  │ stages    frame ▸ pulse ▸ scribe ▸ oracle ▸ chorus ▸ echo  (+fillers)│
 //!  │ resilience deadlines · retries · provider failover                │
 //!  │ context   ContextEngine (sources → ChatPrompt, heard turns, summary)│
 //!  │ interrupt Halt (barge-in epoch, kill switch) · events · audio     │

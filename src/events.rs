@@ -13,15 +13,13 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 
-/// Which condition fired the [`crate::stages::verdict`] gate.
+/// What ended the user's turn (either one wakes the brain).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatePath {
-    /// ASR done + silence timer expired.
+    /// The silence timer expired.
     Slow,
-    /// ASR done + the turn judge ruled the turn complete.
+    /// The turn judge ruled the turn complete.
     Fast,
-    /// Both at once.
-    Both,
 }
 
 impl GatePath {
@@ -29,7 +27,6 @@ impl GatePath {
         match self {
             GatePath::Slow => "slow",
             GatePath::Fast => "fast",
-            GatePath::Both => "both",
         }
     }
 }

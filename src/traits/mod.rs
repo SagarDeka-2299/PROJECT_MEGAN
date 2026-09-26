@@ -6,7 +6,7 @@
 //! |---|---|---|---|
 //! | [`VoiceActivation`] | voice activity (embedded model) | pulse | `EnergyVad` |
 //! | [`SpeechDecoder`] | speech → text | scribe | `EchoStt` |
-//! | [`TurnJudge`] | end of turn + filler (system 1) | scribe → verdict | — (optional) |
+//! | [`TurnJudge`] | end of turn + filler (system 1) | scribe | — (optional) |
 //! | [`ThinkingEngine`] | reply generation (system 2) | oracle | `EchoLlm` |
 //! | [`SpeechSynth`] | text → speech | chorus | `SineSynth` |
 

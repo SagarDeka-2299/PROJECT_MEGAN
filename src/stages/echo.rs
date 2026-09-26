@@ -54,7 +54,9 @@ pub async fn echo_loop(ctx: Ctx, io: EchoIo) {
         if seg.epoch != epoch {
             continue;
         }
-        ctx.events.phase(Phase::Speaking);
+        if ctx.halt.is_turn_active() {
+            ctx.events.phase(Phase::Speaking); // not for a filler between turns
+        }
 
         let start = audible_until.max(Instant::now() + latency);
         let dur = Duration::from_secs_f64(seg.pcm.len() as f64 / rate);
