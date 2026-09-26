@@ -1,7 +1,8 @@
 //! `vesper` — TUI for managing VESPER config and running voice calls.
 //!
-//! Logs go to `$XDG_DATA_HOME/vesper/vesper.log` to keep the TUI clean.
-//! Override the config location with `VESPER_CONFIG=/path cargo run -p vesper-cli`.
+//! Logs go to `<data dir>/vesper/vesper.log` to keep the TUI clean.
+//! Override the config location with `VESPER_CONFIG=/path`; validate a config
+//! without starting the TUI with `vesper --check-config`.
 
 mod app_config;
 mod audio;
@@ -21,6 +22,14 @@ use tracing_subscriber::EnvFilter;
 use crate::app_config::AppConfig;
 
 fn main() -> Result<()> {
+    // `vesper --check-config`: validate the config file and exit (no TUI).
+    if std::env::args().any(|a| a == "--check-config") {
+        let path = AppConfig::default_path();
+        let cfg = AppConfig::load(&path)?;
+        cfg.validate()?;
+        println!("✅ {} is valid", path.display());
+        return Ok(());
+    }
     init_logging();
     redirect_stderr_to_log();
     // Before the runtime spawns threads (`set_var` is not thread-safe) and

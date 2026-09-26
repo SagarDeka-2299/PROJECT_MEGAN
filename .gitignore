@@ -3,6 +3,8 @@ temp/
 
 # Local runtime config (committed as config.example.toml)
 /config.toml
+/config.toml.bak
+*.toml.tmp
 
 # ML model files — download separately, never commit
 /models/

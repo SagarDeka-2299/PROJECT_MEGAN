@@ -38,9 +38,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            // The speaker path adds ~100 ms (playback ring + device buffer) after
-            // audio is handed over; calibrates the heard-prefix on barge-in.
-            blueprint: Spec { output_latency_ms: 120, ..Spec::default() },
+            blueprint: Spec::default(),
             memory: EngramConfig::default(),
             vad: VadConfig::default(),
             stt: SttConfig::default(),
@@ -594,6 +592,14 @@ mod tests {
         assert_eq!(AppConfig::load(&p).unwrap(), cfg);
         assert!(!p.with_extension("toml.tmp").exists());
         fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn the_shipped_example_matches_the_schema() {
+        let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
+        let cfg = AppConfig::load(Path::new(example)).expect("config.example.toml must parse");
+        cfg.blueprint.validate().unwrap();
+        cfg.memory.validate().unwrap();
     }
 
     #[test]

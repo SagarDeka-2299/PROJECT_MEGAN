@@ -44,7 +44,10 @@ impl SessionHandle {
 pub async fn build_session(cfg: &AppConfig) -> anyhow::Result<SessionHandle> {
     let built = factory::build(cfg).await?;
     let memory = EngramHandle::spawn(cfg.memory.clone(), built.summarizer)?;
-    let spec = cfg.blueprint.clone();
+    let mut spec = cfg.blueprint.clone();
+    // The configured value is extra device delay; add this CLI's own speaker
+    // buffering so the heard-prefix on barge-in matches what was audible.
+    spec.output_latency_ms = spec.output_latency_ms.saturating_add(crate::audio::PLAYBACK_LATENCY_MS);
     let (input_rate, output_rate) = (spec.input_sample_rate_hz, spec.output_sample_rate_hz);
     let (session, io) = NexusSession::awaken(spec, built.backends, memory)?;
     let duplex = Duplex::start(input_rate, output_rate, io.input_tx, io.output_rx)?;

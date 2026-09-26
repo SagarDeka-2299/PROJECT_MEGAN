@@ -27,6 +27,9 @@ use super::Aec;
 
 /// Playback depth kept in the ring ahead of the device.
 const PLAYBACK_RING_MS: u32 = 100;
+/// Steady-state delay from handing audio to the feeder until it is audible
+/// (a full ring plus a typical ~10 ms device buffer).
+pub const PLAYBACK_LATENCY_MS: u32 = PLAYBACK_RING_MS + 10;
 /// Silence held back at the start of a reply so a slow first chunk can't underrun.
 const PREBUFFER_MS: u32 = 40;
 /// Mic audio the capture ring can absorb if the worker stalls.

@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 
 #[cfg(feature = "aec-webrtc")]
 pub use aec::EchoCanceller as Aec;
+pub use ring::PLAYBACK_LATENCY_MS;
 
 /// No echo canceller in this build (uninhabited: `Option<Arc<Aec>>` is always `None`).
 #[cfg(not(feature = "aec-webrtc"))]
