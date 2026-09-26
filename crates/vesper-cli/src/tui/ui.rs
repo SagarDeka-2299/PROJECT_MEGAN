@@ -25,7 +25,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Screen::Blueprint => draw_blueprint(f, app, area),
         Screen::History => draw_history(f, app, area),
         Screen::HistoryDetail => draw_history_detail(f, app, area),
-        Screen::VoicePicker => draw_voice_picker(f, app, area),
         Screen::Loading => draw_loading(f, app, area),
         Screen::Call => draw_call(f, app, area),
     }
@@ -60,9 +59,9 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
         Line::from(""),
         Line::from(Span::styled(
             format!("  {}  ·  {}  ·  {}  ·  {}",
-                tag("STT", &app.config.stt.backend),
-                tag("TTS", &app.config.tts.backend),
-                tag("LLM", &app.config.llm.backend),
+                tag("STT", &app.config.stt.model),
+                tag("TTS", &app.config.tts.model),
+                tag("LLM", &app.config.llm.model),
                 tag("VAD", &app.config.vad.backend),
             ),
             Style::default().fg(Color::White),
@@ -166,7 +165,7 @@ fn draw_configure_backend(f: &mut Frame, app: &mut App, area: Rect) {
         .split(area);
 
     let section = app.current_section();
-    let backends = section.backends();
+    let backends = section.options(&app.config);
     let active = app.active_backend(section).to_string();
 
     let items: Vec<ListItem> = backends
@@ -381,67 +380,6 @@ fn draw_history_detail(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(hints, chunks[1]);
 }
 
-fn draw_voice_picker(f: &mut Frame, app: &mut App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(3)])
-        .split(area);
-
-    let section = app.current_section();
-    let backend = app.current_backend_name();
-    let presets = crate::tui::voice_catalog::presets(section, &backend);
-    let has_custom = crate::tui::voice_catalog::supports_custom(section, &backend);
-    let default_id = crate::tui::voice_catalog::default_preset(section, &backend);
-
-    let mut items: Vec<ListItem> = presets
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let is_focus = i == app.voice_picker_selected;
-            let is_default = p.id == default_id;
-            let bullet = if is_focus { "●" } else { "○" };
-            let suffix = if is_default { "  (default)" } else { "" };
-            let text = format!("  {bullet}  {}{}", p.display, suffix);
-            let style = if is_focus {
-                Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            ListItem::new(Line::from(Span::styled(text, style)))
-        })
-        .collect();
-
-    if has_custom {
-        let i = presets.len();
-        let is_focus = i == app.voice_picker_selected;
-        let bullet = if is_focus { "●" } else { "○" };
-        let style = if is_focus {
-            Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Yellow)
-        };
-        items.push(ListItem::new(Line::from(Span::styled(
-            format!("  {bullet}  custom… (supply your own voice example)"),
-            style,
-        ))));
-    }
-
-    let title = format!("{} — pick voice", backend);
-    let list = List::new(items).block(frame(&title));
-    f.render_widget(list, chunks[0]);
-
-    let hints = Paragraph::new(Line::from(vec![
-        Span::styled("  ↑↓ ", Style::default().fg(ACCENT)),
-        Span::raw("select   "),
-        Span::styled("Enter ", Style::default().fg(ACCENT)),
-        Span::raw("commit   "),
-        Span::styled("Esc ", Style::default().fg(ACCENT)),
-        Span::raw("cancel"),
-    ]))
-    .style(Style::default().fg(DIM));
-    f.render_widget(hints, chunks[1]);
-}
-
 fn draw_loading(f: &mut Frame, app: &mut App, area: Rect) {
     // Centered card with a moving gauge.
     let card_w = (area.width * 7 / 10).max(50).min(area.width);
@@ -646,81 +584,19 @@ fn draw_pipeline_lanes(f: &mut Frame, app: &mut App, area: Rect) {
         lines.push(line);
     }
 
-    // 🎧 Audio EOU — tri-state: off (stub) / listening (armed, stale) /
-    //                          🎤 talking (fresh, prob<threshold) /
-    //                          🛑 done talking (fresh, prob≥threshold)
+    // 🧠 Turn judge (system 1) — off / waiting / latest ruling (+ filler).
     {
-        let line = if !lanes.audio_eou_armed {
-            // No real detector configured (or session just spawned).
+        let line = if !lanes.judge_armed {
+            Line::from(vec![Span::raw(" 🧠  Judge     "), Span::styled("💤 off (silence timer only)".to_string(), idle)])
+        } else if let (Some(complete), true) = (lanes.judge_complete, lanes.judge_fresh.within(5000)) {
+            let filler = lanes.judge_filler.as_deref().map(|f| format!("  💬 \"{f}\"")).unwrap_or_default();
             Line::from(vec![
-                Span::raw(" 🎧  Audio EOU "),
-                Span::styled("💤 off".to_string(), idle),
-            ])
-        } else if lanes.audio_eou_fresh.within(2000)
-            && lanes.audio_eou_threshold > 0.0
-            && lanes.audio_eou_threshold.is_finite()
-        {
-            let ended = lanes.audio_eou_prob >= lanes.audio_eou_threshold;
-            let style = if ended { active } else { armed };
-            Line::from(vec![
-                Span::raw(" 🎧  Audio EOU "),
-                Span::styled(bar(lanes.audio_eou_prob, 12), style),
-                Span::raw(format!(
-                    " {:.2} / {:.2}  {}",
-                    lanes.audio_eou_prob,
-                    lanes.audio_eou_threshold,
-                    if ended { "🛑 done talking" } else { "🎤 talking…" },
-                )),
+                Span::raw(" 🧠  Judge     "),
+                Span::styled(if complete { "🛑 turn complete".to_string() } else { "🎤 still talking…".to_string() }, if complete { active } else { armed }),
+                Span::raw(filler),
             ])
         } else {
-            // Armed but no fresh prediction — between turns.
-            let threshold_str = if lanes.audio_eou_threshold > 0.0 {
-                format!(" (≥ {:.2})", lanes.audio_eou_threshold)
-            } else {
-                String::new()
-            };
-            Line::from(vec![
-                Span::raw(" 🎧  Audio EOU "),
-                Span::styled(format!("🎧 listening{threshold_str}"), armed),
-            ])
-        };
-        lines.push(line);
-    }
-
-    // 🔤 Text EOU — same tri-state, longer freshness window since text EOU
-    // only re-runs when ASR returns a transcript.
-    {
-        let line = if !lanes.text_eou_armed {
-            Line::from(vec![
-                Span::raw(" 🔤  Text EOU  "),
-                Span::styled("💤 off".to_string(), idle),
-            ])
-        } else if lanes.text_eou_fresh.within(5000)
-            && lanes.text_eou_threshold > 0.0
-            && lanes.text_eou_threshold.is_finite()
-        {
-            let ended = lanes.text_eou_prob >= lanes.text_eou_threshold;
-            let style = if ended { active } else { armed };
-            Line::from(vec![
-                Span::raw(" 🔤  Text EOU  "),
-                Span::styled(bar(lanes.text_eou_prob, 12), style),
-                Span::raw(format!(
-                    " {:.2} / {:.2}  {}",
-                    lanes.text_eou_prob,
-                    lanes.text_eou_threshold,
-                    if ended { "🛑 done talking" } else { "🎤 talking…" },
-                )),
-            ])
-        } else {
-            let threshold_str = if lanes.text_eou_threshold > 0.0 {
-                format!(" (≥ {:.2})", lanes.text_eou_threshold)
-            } else {
-                String::new()
-            };
-            Line::from(vec![
-                Span::raw(" 🔤  Text EOU  "),
-                Span::styled(format!("🔤 listening{threshold_str}"), armed),
-            ])
+            Line::from(vec![Span::raw(" 🧠  Judge     "), Span::styled("👂 waiting for a pause".to_string(), armed)])
         };
         lines.push(line);
     }
@@ -835,9 +711,9 @@ fn draw_pipeline_lanes(f: &mut Frame, app: &mut App, area: Rect) {
         Span::styled(
             format!(
                 "  stt={} · tts={} · llm={} · vad={}",
-                app.config.stt.backend,
-                app.config.tts.backend,
-                app.config.llm.backend,
+                app.config.stt.model,
+                app.config.tts.model,
+                app.config.llm.model,
                 app.config.vad.backend,
             ),
             Style::default().fg(DIM),

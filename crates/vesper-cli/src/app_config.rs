@@ -1,218 +1,288 @@
-//! The CLI's configuration: one TOML file, every provider fillable once, the
-//! active one per slot picked by `backend = "..."` (keys of inactive providers
-//! persist). Everything about *what is valid* lives here — the TUI only edits.
+//! The CLI's configuration: one TOML file. Everything about *what is valid*
+//! lives here — the TUI only edits.
+//!
+//! Silero is the only embedded model (VAD). Every other task speaks the
+//! OpenAI-compatible API, so a task is just *provider + model + options*:
 //!
 //! ```toml
-//! [blueprint]  # vesper::Spec — pipeline timing, queues, deadlines, retries
-//! [memory]     # vesper::memory::EngramConfig — system_instruction is THE system prompt
-//! [llm]        # backend, fallbacks, summarizer + per-provider blocks
-//! [stt] [tts] [vad] [audio_turn_detector] [text_turn_detector]
+//! [providers.openai]   # base_url + api_key, defined once, used by any task
+//! [blueprint]          # vesper::Spec — pipeline timing, queues, deadlines
+//! [context]            # vesper::context::ContextConfig — system prompt, budget
+//! [vad] [stt] [judge] [llm] [tts]
 //! ```
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use vesper::memory::EngramConfig;
+use vesper::context::ContextConfig;
 use vesper::Spec;
-
-/// Voice id meaning "clone / use the file at `voice_example_path`".
-pub const CUSTOM_VOICE: &str = "custom";
-
-const AUDIO_EXTS: &[&str] = &["wav", "mp3", "flac", "m4a", "ogg", "opus", "aac", "aiff"];
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
+    pub providers: BTreeMap<String, Provider>,
     pub blueprint: Spec,
-    pub memory: EngramConfig,
+    pub context: ContextConfig,
     pub vad: VadConfig,
-    pub stt: SttConfig,
-    pub tts: TtsConfig,
-    pub llm: LlmConfig,
-    pub audio_turn_detector: TurnDetectorConfig,
-    pub text_turn_detector: TurnDetectorConfig,
+    pub stt: SttTask,
+    pub judge: JudgeTask,
+    pub llm: LlmTask,
+    pub tts: TtsTask,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let providers = [
+            ("openai", "https://api.openai.com/v1"),
+            ("groq", "https://api.groq.com/openai/v1"),
+            ("openrouter", "https://openrouter.ai/api/v1"),
+            ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
+            ("together", "https://api.together.xyz/v1"),
+            ("local", "http://localhost:8000/v1"),
+        ]
+        .into_iter()
+        .map(|(name, url)| (name.to_string(), Provider { base_url: url.into(), api_key: String::new() }))
+        .collect();
         Self {
+            providers,
             blueprint: Spec::default(),
-            memory: EngramConfig::default(),
+            context: ContextConfig::default(),
             vad: VadConfig::default(),
-            stt: SttConfig::default(),
-            tts: TtsConfig::default(),
-            llm: LlmConfig::default(),
-            audio_turn_detector: TurnDetectorConfig::new("smartv3"),
-            text_turn_detector: TurnDetectorConfig::new("livekit"),
+            stt: SttTask::default(),
+            judge: JudgeTask::default(),
+            llm: LlmTask::default(),
+            tts: TtsTask::default(),
         }
     }
 }
 
-// ── Slots + the feature-aware backend catalog ────────────────────────────────
+/// One OpenAI-compatible endpoint.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Provider {
+    pub base_url: String,
+    /// May stay empty for keyless self-hosted servers.
+    pub api_key: String,
+}
 
-/// One pluggable slot of the pipeline.
+/// A fallback: the same task on another provider and model.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Route {
+    pub provider: String,
+    pub model: String,
+    /// TTS only: voice on this provider (empty = the primary's voice).
+    pub voice: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VadConfig {
+    /// `silero` (embedded model, default) | `energy` (RMS threshold, no model).
+    pub backend: String,
+    pub threshold: f32,
+    pub num_threads: u32,
+    pub energy_threshold: f32,
+}
+
+impl Default for VadConfig {
+    fn default() -> Self {
+        Self { backend: "silero".into(), threshold: 0.5, num_threads: 1, energy_threshold: 0.01 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SttTask {
+    pub provider: String,
+    pub model: String,
+    /// ISO-639-1 hint; empty = auto-detect.
+    pub language: String,
+    pub fallbacks: Vec<Route>,
+}
+
+impl Default for SttTask {
+    fn default() -> Self {
+        Self { provider: "openai".into(), model: "whisper-1".into(), language: "en".into(), fallbacks: vec![] }
+    }
+}
+
+/// The system-1 turn judge: fast path + filler phrases.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JudgeTask {
+    /// Off = only the silence timer ends a turn.
+    pub enabled: bool,
+    pub provider: String,
+    /// A small, low-latency model: it runs on every pause.
+    pub model: String,
+    pub fillers: bool,
+}
+
+impl Default for JudgeTask {
+    fn default() -> Self {
+        Self { enabled: true, provider: "openai".into(), model: "gpt-4o-mini".into(), fillers: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmTask {
+    pub provider: String,
+    pub model: String,
+    pub temperature: f32,
+    pub fallbacks: Vec<Route>,
+    /// Model for context summaries (empty provider = the LLM itself).
+    pub summarizer: Route,
+}
+
+impl Default for LlmTask {
+    fn default() -> Self {
+        Self { provider: "openai".into(), model: "gpt-4o-mini".into(), temperature: 0.7, fallbacks: vec![], summarizer: Route::default() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TtsTask {
+    pub provider: String,
+    pub model: String,
+    pub voice: String,
+    pub speed: f32,
+    /// Rate of the raw PCM the provider returns (OpenAI: 24000).
+    pub sample_rate: u32,
+    pub fallbacks: Vec<Route>,
+}
+
+impl Default for TtsTask {
+    fn default() -> Self {
+        Self { provider: "openai".into(), model: "gpt-4o-mini-tts".into(), voice: "alloy".into(), speed: 1.0, sample_rate: 24_000, fallbacks: vec![] }
+    }
+}
+
+// ── Sections the TUI edits ───────────────────────────────────────────────────
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
-    Stt,
-    Tts,
-    Llm,
+    Providers,
     Vad,
-    AudioTurn,
-    TextTurn,
+    Stt,
+    Judge,
+    Llm,
+    Tts,
 }
 
 impl Slot {
-    pub const ALL: [Slot; 6] = [Slot::Stt, Slot::Tts, Slot::Llm, Slot::Vad, Slot::AudioTurn, Slot::TextTurn];
+    pub const ALL: [Slot; 6] = [Slot::Providers, Slot::Vad, Slot::Stt, Slot::Judge, Slot::Llm, Slot::Tts];
 
     pub fn title(self) -> &'static str {
         match self {
+            Slot::Providers => "Providers  (API endpoints + keys)",
+            Slot::Vad => "VAD  (embedded voice activity)",
             Slot::Stt => "STT  (Speech → Text)",
+            Slot::Judge => "Turn judge  (system 1: end of turn + filler)",
+            Slot::Llm => "LLM  (system 2: the reply)",
             Slot::Tts => "TTS  (Text → Speech)",
-            Slot::Llm => "LLM  (Brain)",
-            Slot::Vad => "VAD  (Voice activity)",
-            Slot::AudioTurn => "Audio turn detection",
-            Slot::TextTurn => "Text turn detection",
         }
     }
 
-    /// Backends compiled into this binary, in display order. The same list the
-    /// factory can build — nothing is offered that would fail as "not compiled".
-    pub fn backends(self) -> Vec<&'static str> {
-        let all: &[(&str, bool)] = match self {
-            Slot::Stt => &[("whisper", cfg!(feature = "whisper")), ("sensevoice", cfg!(feature = "sensevoice")), ("deepgram", true)],
-            Slot::Tts => &[
-                ("supertonic", cfg!(feature = "supertonic")),
-                ("kokoro", cfg!(feature = "kokoro")),
-                ("deepgram", true),
-                ("elevenlabs", true),
-            ],
-            Slot::Llm => &[("local", cfg!(feature = "local-llm")), ("openai", true), ("gemini", true)],
-            Slot::Vad => &[("silero", cfg!(feature = "silero")), ("earshot", cfg!(feature = "earshot")), ("energy", true)],
-            Slot::AudioTurn => &[("off", true), ("smartv3", cfg!(feature = "smartv3"))],
-            Slot::TextTurn => &[("off", true), ("livekit", cfg!(feature = "livekit-turn"))],
-        };
-        all.iter().filter(|(_, on)| *on).map(|(n, _)| *n).collect()
+    /// The choices on this section's list: providers for API tasks.
+    pub fn options(self, cfg: &AppConfig) -> Vec<String> {
+        match self {
+            Slot::Vad => vec!["silero".into(), "energy".into()],
+            Slot::Judge => std::iter::once("off".to_string()).chain(cfg.providers.keys().cloned()).collect(),
+            _ => cfg.providers.keys().cloned().collect(),
+        }
     }
 }
 
 impl AppConfig {
-    pub fn backend(&self, slot: Slot) -> &str {
-        match slot {
-            Slot::Stt => &self.stt.backend,
-            Slot::Tts => &self.tts.backend,
-            Slot::Llm => &self.llm.backend,
+    /// The option currently active in `slot` (`None` for Providers).
+    pub fn active(&self, slot: Slot) -> Option<&str> {
+        Some(match slot {
+            Slot::Providers => return None,
             Slot::Vad => &self.vad.backend,
-            Slot::AudioTurn => &self.audio_turn_detector.backend,
-            Slot::TextTurn => &self.text_turn_detector.backend,
-        }
+            Slot::Stt => &self.stt.provider,
+            Slot::Judge if !self.judge.enabled => "off",
+            Slot::Judge => &self.judge.provider,
+            Slot::Llm => &self.llm.provider,
+            Slot::Tts => &self.tts.provider,
+        })
     }
 
-    pub fn set_backend(&mut self, slot: Slot, name: &str) {
+    pub fn activate(&mut self, slot: Slot, option: &str) {
         let target = match slot {
-            Slot::Stt => &mut self.stt.backend,
-            Slot::Tts => &mut self.tts.backend,
-            Slot::Llm => &mut self.llm.backend,
+            Slot::Providers => return,
             Slot::Vad => &mut self.vad.backend,
-            Slot::AudioTurn => &mut self.audio_turn_detector.backend,
-            Slot::TextTurn => &mut self.text_turn_detector.backend,
+            Slot::Judge if option == "off" => {
+                self.judge.enabled = false;
+                return;
+            }
+            Slot::Judge => {
+                self.judge.enabled = true;
+                &mut self.judge.provider
+            }
+            Slot::Stt => &mut self.stt.provider,
+            Slot::Llm => &mut self.llm.provider,
+            Slot::Tts => &mut self.tts.provider,
         };
-        *target = name.to_string();
+        *target = option.to_string();
     }
 
-    fn fallbacks(&self, slot: Slot) -> &[String] {
-        match slot {
-            Slot::Stt => &self.stt.fallbacks,
-            Slot::Tts => &self.tts.fallbacks,
-            Slot::Llm => &self.llm.fallbacks,
-            _ => &[],
-        }
-    }
-
-    /// Create the provider block for `name` with defaults if it's missing.
-    pub fn ensure_block(&mut self, slot: Slot, name: &str) {
-        fn init<T: Default>(o: &mut Option<T>) {
-            o.get_or_insert_with(T::default);
-        }
-        match (slot, name) {
-            (Slot::Stt, "deepgram") => init(&mut self.stt.deepgram),
-            (Slot::Stt, "sensevoice") => init(&mut self.stt.sensevoice),
-            (Slot::Stt, "whisper") => init(&mut self.stt.whisper),
-            (Slot::Tts, "deepgram") => init(&mut self.tts.deepgram),
-            (Slot::Tts, "elevenlabs") => init(&mut self.tts.elevenlabs),
-            (Slot::Tts, "supertonic") => init(&mut self.tts.supertonic),
-            (Slot::Tts, "kokoro") => init(&mut self.tts.kokoro),
-            (Slot::Llm, "local") => init(&mut self.llm.local),
-            (Slot::Llm, "openai") => init(&mut self.llm.openai),
-            (Slot::Llm, "gemini") => init(&mut self.llm.gemini),
-            (Slot::Vad, "earshot") => init(&mut self.vad.earshot),
-            (Slot::Vad, "silero") => init(&mut self.vad.silero),
-            _ => {}
-        }
+    /// The provider named `name`, or an error naming the known ones.
+    pub fn provider(&self, name: &str) -> anyhow::Result<&Provider> {
+        self.providers.get(name).ok_or_else(|| {
+            anyhow::anyhow!("unknown provider `{name}` (defined: {})", self.providers.keys().cloned().collect::<Vec<_>>().join(", "))
+        })
     }
 
     // ── Validation ──────────────────────────────────────────────────────────
 
-    /// Everything a call needs, checked before any model is loaded.
+    /// Everything a call needs, checked before anything is contacted.
     pub fn validate(&self) -> anyhow::Result<()> {
         self.blueprint.validate()?;
-        self.memory.validate()?;
-        for slot in Slot::ALL {
-            self.validate_backend(slot, self.backend(slot)).map_err(|e| anyhow::anyhow!("{}: {e}", slot.title()))?;
-            for fb in self.fallbacks(slot) {
-                anyhow::ensure!(fb != self.backend(slot), "{}: fallback `{fb}` is also the primary", slot.title());
-                self.validate_backend(slot, fb).map_err(|e| anyhow::anyhow!("{} fallback: {e}", slot.title()))?;
-            }
+        self.context.validate()?;
+        anyhow::ensure!(matches!(self.vad.backend.as_str(), "silero" | "energy"), "vad.backend must be `silero` or `energy`");
+        for (name, p) in &self.providers {
+            anyhow::ensure!(!p.base_url.trim().is_empty(), "provider `{name}` has an empty base_url");
         }
-        if !self.llm.summarizer.is_empty() {
-            self.validate_backend(Slot::Llm, &self.llm.summarizer).map_err(|e| anyhow::anyhow!("llm.summarizer: {e}"))?;
+        let route = |task: &str, provider: &str, model: &str| -> anyhow::Result<()> {
+            self.provider(provider).with_context(|| task.to_string())?;
+            anyhow::ensure!(!model.trim().is_empty(), "{task}: model is empty");
+            Ok(())
+        };
+        route("stt", &self.stt.provider, &self.stt.model)?;
+        route("llm", &self.llm.provider, &self.llm.model)?;
+        route("tts", &self.tts.provider, &self.tts.model)?;
+        anyhow::ensure!(!self.tts.voice.trim().is_empty(), "tts: voice is empty");
+        anyhow::ensure!(self.tts.sample_rate >= 8_000, "tts: sample_rate must be >= 8000");
+        if self.judge.enabled {
+            route("judge", &self.judge.provider, &self.judge.model)?;
+        }
+        if !self.llm.summarizer.provider.is_empty() {
+            route("llm.summarizer", &self.llm.summarizer.provider, &self.llm.summarizer.model)?;
+        }
+        for (task, fbs) in [("stt", &self.stt.fallbacks), ("llm", &self.llm.fallbacks), ("tts", &self.tts.fallbacks)] {
+            for f in fbs {
+                route(&format!("{task} fallback"), &f.provider, &f.model)?;
+            }
         }
         Ok(())
     }
 
-    /// Can `backend` be activated in `slot` with the current settings?
-    pub fn validate_backend(&self, slot: Slot, backend: &str) -> Result<(), String> {
-        if !slot.backends().contains(&backend) {
-            return Err(format!(
-                "`{backend}` is not available in this build (choose from: {})",
-                slot.backends().join(", ")
-            ));
+    /// Can `option` be activated in `slot` right now?
+    pub fn check(&self, slot: Slot, option: &str) -> Result<(), String> {
+        if matches!(slot, Slot::Vad | Slot::Providers) || option == "off" {
+            return Ok(());
         }
-        let key = |k: Option<&str>, who: &str| match k {
-            Some(k) if !k.trim().is_empty() => Ok(()),
-            _ => Err(format!("{who} needs an api_key")),
-        };
-        match (slot, backend) {
-            (Slot::Stt, "deepgram") => key(self.stt.deepgram.as_ref().map(|d| d.api_key.as_str()), "Deepgram STT"),
-            (Slot::Tts, "deepgram") => key(self.tts.deepgram.as_ref().map(|d| d.api_key.as_str()), "Deepgram TTS"),
-            (Slot::Llm, "openai") => {
-                // Keyless local gateways (Ollama, vLLM) are fine; just need a model.
-                let o = self.llm.openai.as_ref().ok_or("OpenAI-compatible block missing")?;
-                if o.model.trim().is_empty() {
-                    return Err("OpenAI-compatible LLM needs a model".into());
-                }
-                Ok(())
-            }
-            (Slot::Llm, "gemini") => key(self.llm.gemini.as_ref().map(|g| g.api_key.as_str()), "Gemini"),
-            (Slot::Tts, "elevenlabs") => {
-                let e = self.tts.elevenlabs.as_ref().ok_or("ElevenLabs block missing")?;
-                key(Some(&e.api_key), "ElevenLabs")?;
-                if e.voice == CUSTOM_VOICE {
-                    check_voice_file(&e.voice_example_path, "an audio sample", AUDIO_EXTS)?;
-                }
-                Ok(())
-            }
-            (Slot::Tts, "supertonic") => {
-                let s = self.tts.supertonic.as_ref().ok_or("Supertonic block missing")?;
-                if s.voice == CUSTOM_VOICE {
-                    // Upstream ships no voice encoder: only style descriptors work.
-                    check_voice_file(&s.voice_example_path, "a voice_styles/*.json descriptor", &["json"])?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+        let p = self.provider(option).map_err(|e| e.to_string())?;
+        if p.api_key.trim().is_empty() && !is_local(&p.base_url) {
+            return Err(format!("provider `{option}` has no api_key — set it under Providers"));
         }
+        Ok(())
     }
 
     // ── Persistence ─────────────────────────────────────────────────────────
@@ -253,303 +323,8 @@ impl AppConfig {
     }
 }
 
-fn check_voice_file(path: &str, what: &str, exts: &[&str]) -> Result<(), String> {
-    if path.trim().is_empty() {
-        return Err(format!("voice 'custom' needs {what} — set voice_example_path or pick a preset"));
-    }
-    let p = vesper::model_path::expand_tilde(path.trim());
-    if !p.is_file() {
-        return Err(format!("voice_example_path does not exist: {}", p.display()));
-    }
-    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
-    if !exts.contains(&ext.as_str()) {
-        return Err(format!("voice 'custom' needs {what} (got .{ext})"));
-    }
-    Ok(())
-}
-
-// ── VAD ──────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct VadConfig {
-    /// `silero` (default) | `earshot` | `energy` (RMS threshold, no model).
-    pub backend: String,
-    pub energy_threshold: f32,
-    pub earshot: Option<ThresholdConfig>,
-    pub silero: Option<SileroConfig>,
-}
-
-impl Default for VadConfig {
-    fn default() -> Self {
-        Self { backend: "silero".into(), energy_threshold: 0.01, earshot: None, silero: Some(SileroConfig::default()) }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ThresholdConfig {
-    pub threshold: f32,
-}
-
-impl Default for ThresholdConfig {
-    fn default() -> Self {
-        Self { threshold: 0.5 }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct SileroConfig {
-    pub threshold: f32,
-    pub num_threads: u32,
-}
-
-impl Default for SileroConfig {
-    fn default() -> Self {
-        Self { threshold: 0.5, num_threads: 1 }
-    }
-}
-
-// ── STT ──────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct SttConfig {
-    /// `whisper` (default) | `sensevoice` | `deepgram`.
-    pub backend: String,
-    /// Tried in order when the primary fails (e.g. `["deepgram"]`).
-    pub fallbacks: Vec<String>,
-    pub deepgram: Option<stt_deepgram::DeepgramSttBackendConfig>,
-    pub sensevoice: Option<SensevoiceConfig>,
-    pub whisper: Option<WhisperConfig>,
-}
-
-impl Default for SttConfig {
-    fn default() -> Self {
-        Self { backend: "whisper".into(), fallbacks: vec![], deepgram: None, sensevoice: None, whisper: Some(WhisperConfig::default()) }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct SensevoiceConfig {
-    /// Model / tokens overrides; empty = the build-provisioned files.
-    pub model: String,
-    pub tokens: String,
-    pub num_threads: u32,
-    /// `auto` | `zh` | `en` | `yue` | `ja` | `ko`.
-    pub language: String,
-    pub use_itn: bool,
-}
-
-impl Default for SensevoiceConfig {
-    fn default() -> Self {
-        Self { model: String::new(), tokens: String::new(), num_threads: 2, language: "auto".into(), use_itn: true }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WhisperConfig {
-    /// GGML override; empty = the build-provisioned whisper-small.
-    pub model: String,
-    /// 0 = whisper.cpp default.
-    pub num_threads: u32,
-    /// ISO-639-1 code; empty = auto-detect.
-    pub language: String,
-    pub translate: bool,
-    /// Use Metal/CUDA when compiled in (whisper.cpp falls back to CPU).
-    pub use_gpu: bool,
-}
-
-impl Default for WhisperConfig {
-    fn default() -> Self {
-        Self { model: String::new(), num_threads: 0, language: "en".into(), translate: false, use_gpu: true }
-    }
-}
-
-// ── TTS ──────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TtsConfig {
-    /// `supertonic` (default) | `kokoro` | `deepgram` | `elevenlabs`.
-    pub backend: String,
-    pub fallbacks: Vec<String>,
-    pub deepgram: Option<DeepgramTtsConfig>,
-    pub elevenlabs: Option<ElevenLabsConfig>,
-    pub supertonic: Option<SupertonicConfig>,
-    pub kokoro: Option<KokoroConfig>,
-}
-
-impl Default for TtsConfig {
-    fn default() -> Self {
-        Self {
-            backend: "supertonic".into(),
-            fallbacks: vec![],
-            deepgram: None,
-            elevenlabs: None,
-            supertonic: Some(SupertonicConfig::default()),
-            kokoro: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct DeepgramTtsConfig {
-    pub api_key: String,
-    /// Aura voice id (e.g. `aura-asteria-en`).
-    pub voice: String,
-    /// 16000 / 22050 / 24000 / 32000 / 48000.
-    pub sample_rate: u32,
-}
-
-impl Default for DeepgramTtsConfig {
-    fn default() -> Self {
-        Self { api_key: String::new(), voice: "aura-asteria-en".into(), sample_rate: 24_000 }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ElevenLabsConfig {
-    pub api_key: String,
-    /// Preset voice id, or `custom` to clone `voice_example_path` (cached by hash).
-    pub voice: String,
-    pub voice_example_path: String,
-    pub voice_prompt: String,
-    pub model_id: String,
-}
-
-impl Default for ElevenLabsConfig {
-    fn default() -> Self {
-        Self {
-            api_key: String::new(),
-            voice: "21m00Tcm4TlvDq8ikWAM".into(), // Rachel
-            voice_example_path: String::new(),
-            voice_prompt: String::new(),
-            model_id: "eleven_flash_v2_5".into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct SupertonicConfig {
-    /// `F1`…`F2`, `M1`…`M4`, or `custom` (a `voice_styles/*.json` at `voice_example_path`).
-    pub voice: String,
-    pub voice_example_path: String,
-    /// Playback speed (upstream default 1.05).
-    pub speed: f32,
-}
-
-impl Default for SupertonicConfig {
-    fn default() -> Self {
-        Self { voice: "F1".into(), voice_example_path: String::new(), speed: 1.05 }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct KokoroConfig {
-    /// One of the 54 preset voices (e.g. `af_heart`).
-    pub voice: String,
-    /// Upstream phonemizer language code (`a` American English, `b` British, …).
-    pub lang: String,
-    pub speed: f32,
-}
-
-impl Default for KokoroConfig {
-    fn default() -> Self {
-        Self { voice: "af_heart".into(), lang: "a".into(), speed: 1.0 }
-    }
-}
-
-// ── LLM ──────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LlmConfig {
-    /// `local` (default, on-device Gemma) | `openai` (any OpenAI-compatible
-    /// gateway: OpenAI, OpenRouter, Groq, Ollama…) | `gemini`.
-    pub backend: String,
-    pub fallbacks: Vec<String>,
-    /// Backend used for memory summarisation; empty = the conversation LLM.
-    pub summarizer: String,
-    pub local: Option<LocalLlmConfig>,
-    pub openai: Option<llm_openai::OpenAiBackendConfig>,
-    pub gemini: Option<GeminiConfig>,
-}
-
-impl Default for LlmConfig {
-    fn default() -> Self {
-        Self {
-            backend: "local".into(),
-            fallbacks: vec![],
-            summarizer: String::new(),
-            local: Some(LocalLlmConfig::default()),
-            openai: None,
-            gemini: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LocalLlmConfig {
-    /// GGUF override; empty = the build-provisioned model.
-    pub model_path: String,
-    pub n_ctx: u32,
-    pub max_tokens: i32,
-    pub n_gpu_layers: u32,
-}
-
-impl Default for LocalLlmConfig {
-    fn default() -> Self {
-        Self { model_path: String::new(), n_ctx: 4096, max_tokens: 512, n_gpu_layers: 999 }
-    }
-}
-
-/// Gemini through its OpenAI-compatible endpoint (mapped onto `llm-openai`).
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct GeminiConfig {
-    pub api_key: String,
-    pub model: String,
-    pub temperature: f32,
-}
-
-impl Default for GeminiConfig {
-    fn default() -> Self {
-        let g = llm_openai::OpenAiBackendConfig::gemini();
-        Self { api_key: String::new(), model: g.model, temperature: g.temperature }
-    }
-}
-
-// ── Turn detectors ──────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TurnDetectorConfig {
-    /// `off`, or the detector name (`smartv3` / `livekit`).
-    pub backend: String,
-    /// Model override; empty = the build-provisioned files.
-    pub model: String,
-    pub num_threads: u32,
-}
-
-impl TurnDetectorConfig {
-    fn new(backend: &str) -> Self {
-        Self { backend: backend.into(), model: String::new(), num_threads: 1 }
-    }
-}
-
-impl Default for TurnDetectorConfig {
-    fn default() -> Self {
-        Self::new("off")
-    }
+fn is_local(url: &str) -> bool {
+    url.contains("://localhost") || url.contains("://127.0.0.1") || url.contains("://[::1]")
 }
 
 #[cfg(test)]
@@ -561,22 +336,17 @@ mod tests {
     }
 
     #[test]
-    fn default_roundtrips_and_validates_for_this_build() {
+    fn default_roundtrips_and_validates() {
         let cfg = AppConfig::default();
         let back: AppConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
         assert_eq!(back, cfg);
-        for slot in Slot::ALL {
-            // Every default backend is compiled into the default build.
-            if cfg!(all(feature = "silero", feature = "whisper", feature = "supertonic", feature = "local-llm")) {
-                assert!(slot.backends().contains(&cfg.backend(slot)), "{slot:?}");
-            }
-        }
+        cfg.validate().unwrap();
     }
 
     #[test]
     fn a_broken_file_is_an_error_and_is_left_untouched() {
         let p = tmp("broken.toml");
-        fs::write(&p, "[llm]\nbackend = \"openai\"\ntypo_field = 1\n").unwrap();
+        fs::write(&p, "[llm]\nprovider = \"openai\"\ntypo_field = 1\n").unwrap();
         assert!(AppConfig::load(&p).is_err(), "unknown fields must not be silently ignored");
         assert!(fs::read_to_string(&p).unwrap().contains("typo_field"));
         fs::remove_file(p).ok();
@@ -587,7 +357,7 @@ mod tests {
         let p = tmp("fresh.toml");
         assert_eq!(AppConfig::load(&p).unwrap(), AppConfig::default());
         let mut cfg = AppConfig::default();
-        cfg.memory.system_instruction = "Be brief.".into();
+        cfg.context.system_instruction = "Be brief.".into();
         cfg.save(&p).unwrap();
         assert_eq!(AppConfig::load(&p).unwrap(), cfg);
         assert!(!p.with_extension("toml.tmp").exists());
@@ -597,20 +367,17 @@ mod tests {
     #[test]
     fn the_shipped_example_matches_the_schema() {
         let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
-        let cfg = AppConfig::load(Path::new(example)).expect("config.example.toml must parse");
-        cfg.blueprint.validate().unwrap();
-        cfg.memory.validate().unwrap();
+        AppConfig::load(Path::new(example)).expect("config.example.toml must parse").validate().unwrap();
     }
 
     #[test]
-    fn cloud_backends_need_keys_and_fallbacks_are_checked() {
+    fn tasks_must_name_a_known_provider_and_cloud_providers_need_keys() {
         let mut cfg = AppConfig::default();
-        cfg.ensure_block(Slot::Llm, "gemini");
-        assert!(cfg.validate_backend(Slot::Llm, "gemini").is_err());
-        cfg.llm.gemini.as_mut().unwrap().api_key = "k".into();
-        assert!(cfg.validate_backend(Slot::Llm, "gemini").is_ok());
-        cfg.llm.fallbacks = vec![cfg.llm.backend.clone()];
-        assert!(cfg.validate().is_err(), "a fallback equal to the primary is rejected");
-        assert!(cfg.validate_backend(Slot::Llm, "not-a-backend").is_err());
+        cfg.llm.provider = "nowhere".into();
+        assert!(cfg.validate().is_err());
+        let cfg = AppConfig::default();
+        assert!(cfg.check(Slot::Llm, "openai").is_err(), "no key yet");
+        assert!(cfg.check(Slot::Llm, "local").is_ok(), "keyless localhost is fine");
+        assert!(cfg.check(Slot::Judge, "off").is_ok());
     }
 }

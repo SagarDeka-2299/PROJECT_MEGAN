@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio::sync::oneshot;
 
-use crate::app_config::{AppConfig, Slot, CUSTOM_VOICE};
+use crate::app_config::{AppConfig, Slot};
 use crate::history::{CallRecord, HistoryStore};
 use crate::session_runtime::SessionHandle;
 use crate::tui::edit::{self, EditBuffer};
-use crate::tui::{screens, voice_catalog};
+use crate::tui::screens;
 use vesper::Phase;
 
 /// Width of the speaker level sparkline.
@@ -23,7 +23,6 @@ pub enum Screen {
     Configure,
     ConfigureBackend,
     ConfigureFields,
-    VoicePicker,
     Blueprint,
     History,
     HistoryDetail,
@@ -55,7 +54,6 @@ pub struct App {
     pub config_section_selected: usize,
     pub config_backend_selected: usize,
     pub config_field_selected: usize,
-    pub voice_picker_selected: usize,
     pub edit_buffer: Option<EditBuffer>,
 
     // ── Call ──
@@ -102,7 +100,6 @@ impl App {
             config_section_selected: 0,
             config_backend_selected: 0,
             config_field_selected: 0,
-            voice_picker_selected: 0,
             edit_buffer: None,
             session_handle: None,
             session_state: Phase::Listening,
@@ -143,7 +140,6 @@ impl App {
             Screen::Configure => self.handle_configure(key),
             Screen::ConfigureBackend => self.handle_configure_backend(key),
             Screen::ConfigureFields => self.handle_configure_fields(key),
-            Screen::VoicePicker => self.handle_voice_picker(key),
             Screen::Blueprint => self.handle_blueprint(key),
             Screen::History => self.handle_history(key),
             Screen::HistoryDetail => {
@@ -198,8 +194,8 @@ impl App {
             }
             KeyCode::Enter => {
                 let slot = self.current_section();
-                self.config_backend_selected =
-                    slot.backends().iter().position(|b| *b == self.config.backend(slot)).unwrap_or(0);
+                let active = self.config.active(slot).unwrap_or_default().to_string();
+                self.config_backend_selected = slot.options(&self.config).iter().position(|o| *o == active).unwrap_or(0);
                 self.screen = Screen::ConfigureBackend;
             }
             _ => {}
@@ -208,7 +204,7 @@ impl App {
 
     fn handle_configure_backend(&mut self, key: KeyEvent) {
         let slot = self.current_section();
-        let backends = slot.backends();
+        let options = slot.options(&self.config);
         match key.code {
             KeyCode::Esc => {
                 self.call_status_msg.clear();
@@ -219,17 +215,24 @@ impl App {
                 self.call_status_msg.clear();
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.config_backend_selected = (self.config_backend_selected + 1).min(backends.len().saturating_sub(1));
+                self.config_backend_selected = (self.config_backend_selected + 1).min(options.len().saturating_sub(1));
                 self.call_status_msg.clear();
             }
             KeyCode::Char(' ') | KeyCode::Enter => {
                 let chosen = self.current_backend_name();
-                self.config.ensure_block(slot, &chosen);
                 let has_fields = !screens::fields_for(slot, &chosen, &self.config).is_empty();
                 let open_fields = key.code == KeyCode::Enter && has_fields;
-                match self.config.validate_backend(slot, &chosen) {
+                if slot == Slot::Providers {
+                    // Providers are edited, not activated.
+                    if open_fields {
+                        self.config_field_selected = 0;
+                        self.screen = Screen::ConfigureFields;
+                    }
+                    return;
+                }
+                match self.config.check(slot, &chosen) {
                     Ok(()) => {
-                        self.config.set_backend(slot, &chosen);
+                        self.config.activate(slot, &chosen);
                         self.dirty = true;
                         self.call_status_msg = format!("Activated {chosen} ({}).", slot.title());
                     }
@@ -264,9 +267,6 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.config_field_selected = (self.config_field_selected + 1).min(fields.len() - 1),
             KeyCode::Enter => {
                 let (name, shown) = fields[self.config_field_selected].clone();
-                if name == "voice" {
-                    return self.open_voice_picker();
-                }
                 let value = screens::raw_value(slot, &backend, &name, &self.config).unwrap_or(shown);
                 self.edit_buffer = Some(EditBuffer::new(
                     format!("{} · {backend} · {name}", slot.title()),
@@ -276,56 +276,6 @@ impl App {
                 ));
             }
             _ => {}
-        }
-    }
-
-    fn open_voice_picker(&mut self) {
-        let slot = self.current_section();
-        let backend = self.current_backend_name();
-        let presets = voice_catalog::presets(slot, &backend);
-        let current = self.voice(slot, &backend).unwrap_or_default();
-        self.voice_picker_selected = if current == CUSTOM_VOICE && voice_catalog::supports_custom(slot, &backend) {
-            presets.len()
-        } else {
-            presets.iter().position(|p| p.id == current).unwrap_or(0)
-        };
-        self.screen = Screen::VoicePicker;
-    }
-
-    fn handle_voice_picker(&mut self, key: KeyEvent) {
-        let slot = self.current_section();
-        let backend = self.current_backend_name();
-        let presets = voice_catalog::presets(slot, &backend);
-        let total = presets.len() + usize::from(voice_catalog::supports_custom(slot, &backend));
-        if total == 0 {
-            self.screen = Screen::ConfigureFields;
-            return;
-        }
-        self.voice_picker_selected = self.voice_picker_selected.min(total - 1);
-        match key.code {
-            KeyCode::Esc => self.screen = Screen::ConfigureFields,
-            KeyCode::Up | KeyCode::Char('k') => self.voice_picker_selected = self.voice_picker_selected.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.voice_picker_selected = (self.voice_picker_selected + 1).min(total - 1),
-            KeyCode::Enter => {
-                let id = presets.get(self.voice_picker_selected).map_or(CUSTOM_VOICE, |p| p.id).to_string();
-                if let Err(e) = screens::commit_field(&mut self.config, slot, &backend, "voice", id) {
-                    self.call_status_msg = e;
-                }
-                self.dirty = true;
-                self.screen = Screen::ConfigureFields;
-            }
-            _ => {}
-        }
-    }
-
-    fn voice(&self, slot: Slot, backend: &str) -> Option<String> {
-        let t = &self.config.tts;
-        match (slot, backend) {
-            (Slot::Tts, "deepgram") => t.deepgram.as_ref().map(|d| d.voice.clone()),
-            (Slot::Tts, "elevenlabs") => t.elevenlabs.as_ref().map(|e| e.voice.clone()),
-            (Slot::Tts, "supertonic") => t.supertonic.as_ref().map(|s| s.voice.clone()),
-            (Slot::Tts, "kokoro") => t.kokoro.as_ref().map(|k| k.voice.clone()),
-            _ => None,
         }
     }
 
@@ -403,11 +353,12 @@ impl App {
     }
 
     pub fn current_backend_name(&self) -> String {
-        let backends = self.current_section().backends();
-        backends.get(self.config_backend_selected.min(backends.len().saturating_sub(1))).copied().unwrap_or_default().to_string()
+        let options = self.current_section().options(&self.config);
+        options.get(self.config_backend_selected.min(options.len().saturating_sub(1))).cloned().unwrap_or_default()
     }
 
+    /// The active option of `slot` ("—" for Providers, which are only edited).
     pub fn active_backend(&self, slot: Slot) -> &str {
-        self.config.backend(slot)
+        self.config.active(slot).unwrap_or("—")
     }
 }

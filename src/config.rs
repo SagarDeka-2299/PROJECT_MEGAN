@@ -35,18 +35,13 @@ pub struct Spec {
     pub output_lead_ms: u32,
 
     // ── Endpointing ───────────────────────────────────────────────────────
-    /// Silence after the last speech frame that ends an utterance.
+    /// Silence after the last speech frame that ends an utterance (slow path).
     pub silence_timeout_ms: u64,
-    /// ISO-639-1 language code for the text turn detector.
-    pub language: String,
-    /// Audio end-of-turn probability that counts as "done" (fast path).
-    pub audio_eou_threshold: f32,
-    /// Rolling speech window fed to the audio turn detector.
-    pub audio_eou_window_ms: u32,
-    /// Cadence of audio turn-detector runs while the user speaks.
-    pub audio_eou_run_interval_ms: u32,
-    /// Skip the text turn detector below this transcript length (chars).
-    pub text_eou_min_chars: usize,
+    /// A pause this long sends the speech so far to ASR (and the turn judge)
+    /// without ending the turn; more speech merges into the same query.
+    pub pause_flush_ms: u64,
+    /// Don't ask the turn judge about utterances shorter than this (chars).
+    pub judge_min_chars: usize,
 
     // ── Sentence splitting + TTS coalescing ───────────────────────────────
     /// Minimum sentence length (bytes) before punctuation may split.
@@ -78,8 +73,8 @@ pub struct Spec {
     pub llm_stall_timeout_ms: u64,
     /// Deadline for one TTS call.
     pub tts_timeout_ms: u64,
-    /// Deadline for one end-of-turn detector call.
-    pub eou_timeout_ms: u64,
+    /// Deadline for one turn-judge call.
+    pub judge_timeout_ms: u64,
     /// Extra attempts for a transient failure (per provider).
     pub retry_attempts: u32,
     /// Pause between retry attempts.
@@ -113,12 +108,9 @@ impl Default for Spec {
             output_latency_ms: 0,
             output_lead_ms: 200,
 
-            silence_timeout_ms: 600,
-            language: "en".to_string(),
-            audio_eou_threshold: 0.7,
-            audio_eou_window_ms: 2_000,
-            audio_eou_run_interval_ms: 200,
-            text_eou_min_chars: 4,
+            silence_timeout_ms: 800,
+            pause_flush_ms: 250,
+            judge_min_chars: 4,
 
             str_accumulator_min_len: 20,
             str_accumulator_max_len: 150,
@@ -134,7 +126,7 @@ impl Default for Spec {
             llm_first_token_timeout_ms: 10_000,
             llm_stall_timeout_ms: 5_000,
             tts_timeout_ms: 10_000,
-            eou_timeout_ms: 1_000,
+            judge_timeout_ms: 1_500,
             retry_attempts: 1,
             retry_backoff_ms: 150,
             provider_cooldown_ms: 30_000,
@@ -190,11 +182,8 @@ impl Spec {
         if self.silence_timeout_ms == 0 {
             return bad("silence_timeout_ms must be > 0");
         }
-        if !(0.0..=1.0).contains(&self.audio_eou_threshold) {
-            return bad("audio_eou_threshold must be in [0.0, 1.0]");
-        }
-        if self.audio_eou_window_ms == 0 || self.audio_eou_run_interval_ms == 0 {
-            return bad("audio_eou_window_ms and audio_eou_run_interval_ms must be > 0");
+        if self.pause_flush_ms == 0 || self.pause_flush_ms >= self.silence_timeout_ms {
+            return bad("pause_flush_ms must be > 0 and < silence_timeout_ms");
         }
         if self.str_accumulator_min_len >= self.str_accumulator_max_len {
             return bad("str_accumulator_min_len must be < str_accumulator_max_len");
@@ -215,7 +204,7 @@ impl Spec {
             self.llm_first_token_timeout_ms,
             self.llm_stall_timeout_ms,
             self.tts_timeout_ms,
-            self.eou_timeout_ms,
+            self.judge_timeout_ms,
             self.bargein_teardown_timeout_ms,
             self.watchdog_interval_ms,
             self.stage_restart_window_ms,

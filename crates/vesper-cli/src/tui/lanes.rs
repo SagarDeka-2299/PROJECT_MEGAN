@@ -2,7 +2,7 @@
 //!
 //! `LaneState` holds the latest value of every per-stage progress event
 //! ([`vesper::SessionEvent`] variants like `VadFrame`,
-//! `AudioEou`, `TextEou`, `GateFired`, etc.). The TUI's `draw_call`
+//! `TurnJudged`, `GateFired`, etc.). The TUI's `draw_call`
 //! renders one row per lane with an emoji + bar + value, in color, so
 //! the user can SEE exactly which pipeline stage is currently the
 //! bottleneck (or where audio is being silently dropped).
@@ -48,17 +48,11 @@ pub struct LaneState {
     pub silence_remaining_ms: Option<u64>,
     pub silence_fresh: Fresh,
 
-    // 🎧 Audio EOU
-    pub audio_eou_armed: bool,
-    pub audio_eou_prob: f32,
-    pub audio_eou_threshold: f32,
-    pub audio_eou_fresh: Fresh,
-
-    // 🔤 Text EOU
-    pub text_eou_armed: bool,
-    pub text_eou_prob: f32,
-    pub text_eou_threshold: f32,
-    pub text_eou_fresh: Fresh,
+    // 🧠 Turn judge (system 1)
+    pub judge_armed: bool,
+    pub judge_complete: Option<bool>,
+    pub judge_filler: Option<String>,
+    pub judge_fresh: Fresh,
 
     // 🎙️ ASR
     pub asr_busy: bool,
@@ -112,28 +106,10 @@ impl LaneState {
                 self.silence_fresh = now;
                 true
             }
-            SessionEvent::AudioEou { prob, threshold } => {
-                self.audio_eou_armed = true;
-                self.audio_eou_prob = *prob;
-                self.audio_eou_threshold = *threshold;
-                self.audio_eou_fresh = now;
-                true
-            }
-            SessionEvent::AudioEouArmed { threshold } => {
-                self.audio_eou_armed = true;
-                self.audio_eou_threshold = *threshold;
-                true
-            }
-            SessionEvent::TextEou { prob, threshold } => {
-                self.text_eou_armed = true;
-                self.text_eou_prob = *prob;
-                self.text_eou_threshold = *threshold;
-                self.text_eou_fresh = now;
-                true
-            }
-            SessionEvent::TextEouArmed { threshold } => {
-                self.text_eou_armed = true;
-                self.text_eou_threshold = *threshold;
+            SessionEvent::TurnJudged { complete, filler } => {
+                self.judge_complete = Some(*complete);
+                self.judge_filler = filler.clone();
+                self.judge_fresh = now;
                 true
             }
             SessionEvent::AsrBusy(b) => {

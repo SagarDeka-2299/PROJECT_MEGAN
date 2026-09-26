@@ -6,7 +6,7 @@
 //! supervisor.
 //!
 //! ```text
-//! let (session, io) = NexusSession::awaken(spec, backends, memory)?;
+//! let (session, io) = NexusSession::awaken(spec, backends, context)?;
 //! io.input_tx  ← mic PCM          io.output_rx → speaker PCM
 //! io.events_rx → SessionEvent stream (UI / transcripts / errors)
 //! session.decommission().await;
@@ -23,8 +23,8 @@ use crate::config::Spec;
 use crate::error::{Fault, VesperResult};
 use crate::events::{Events, Phase, SessionEvent, SessionEventRx};
 use crate::interrupt::Halt;
-use crate::memory::EngramHandle;
-use crate::resilience::{Eou, Llm, Stt, Tts, Vad};
+use crate::context::ContextEngine;
+use crate::resilience::{Judge, Llm, Stt, Tts, Vad};
 use crate::session::supervisor::{supervise, StageFn};
 use crate::stages::{
     chorus::{chorus_loop, ChorusIo},
@@ -32,15 +32,12 @@ use crate::stages::{
     frame::frame_loop,
     oracle::{oracle_loop, OracleIo},
     pulse::{pulse_loop, PulseIo},
-    scribe::{scribe_loop, QuerySlot, ScribeIo},
+    scribe::{scribe_loop, QuerySlot, ScribeIo, VerdictTx},
     shared,
     verdict::{verdict_loop, VerdictIo},
     Ctx,
 };
-use crate::traits::{
-    AudioTurnDetector, SpeechDecoder, SpeechSynth, TextTurnDetector, ThinkingEngine,
-    VoiceActivation,
-};
+use crate::traits::{SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
 
 /// Every injected backend. Multi-provider slots are in priority order: the
 /// first is primary, the rest are runtime fallbacks.
@@ -49,9 +46,9 @@ pub struct Backends {
     pub stt: Vec<Arc<dyn SpeechDecoder>>,
     pub llm: Vec<Arc<dyn ThinkingEngine>>,
     pub tts: Vec<Arc<dyn SpeechSynth>>,
-    /// Optional fast-path end-of-turn detectors (both needed for the fast path).
-    pub audio_eou: Option<Arc<dyn AudioTurnDetector>>,
-    pub text_eou: Option<Arc<dyn TextTurnDetector>>,
+    /// Optional system-1 turn judge (fast path + filler). Without one, only
+    /// the silence timer ends a turn.
+    pub turn_judge: Option<Arc<dyn TurnJudge>>,
 }
 
 /// The consumer's side of a running session.
@@ -76,7 +73,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 impl NexusSession {
     /// Validate, wire and start the session. Must be called inside a Tokio runtime.
-    pub fn awaken(spec: Spec, backends: Backends, memory: EngramHandle) -> VesperResult<(Self, SessionIo)> {
+    pub fn awaken(spec: Spec, backends: Backends, context: ContextEngine) -> VesperResult<(Self, SessionIo)> {
         spec.validate()?;
         for (slot, n) in [("stt", backends.stt.len()), ("llm", backends.llm.len()), ("tts", backends.tts.len())] {
             if n == 0 {
@@ -93,11 +90,7 @@ impl NexusSession {
         let stt = Arc::new(Stt::new(backends.stt, &spec, events.clone()));
         let llm = Arc::new(Llm::new(backends.llm, &spec, events.clone()));
         let tts = Arc::new(Tts::new(backends.tts, &spec, events.clone()));
-        let (audio_threshold, text_threshold) = match (&backends.audio_eou, &backends.text_eou) {
-            (Some(_), Some(t)) => (spec.audio_eou_threshold, t.threshold(&spec.language)),
-            _ => (f32::INFINITY, f32::INFINITY), // fast path needs both detectors
-        };
-        let eou = Eou { audio: backends.audio_eou, text: backends.text_eou, timeout: Duration::from_millis(spec.eou_timeout_ms) };
+        let judge = Judge::new(backends.turn_judge, &spec);
 
         // ── Queues and gate signals ───────────────────────────────────────
         let (input_tx, input_rx) = mpsc::channel(256);
@@ -110,8 +103,8 @@ impl NexusSession {
             (shared(input_rx), shared(vad_rx), shared(seg_rx), shared(turn_rx), shared(audio_rx));
         let pending = Arc::new(watch::Sender::new(0usize));
         let timer = Arc::new(watch::Sender::new(false));
-        let audio_eou = Arc::new(watch::Sender::new(0.0f32));
-        let text_eou = Arc::new(watch::Sender::new(0.0f32));
+        let speaking = Arc::new(watch::Sender::new(false));
+        let verdict: VerdictTx = Arc::new(watch::Sender::new(None));
         let slot: QuerySlot = Arc::default();
         let brain = Arc::new(Notify::new());
 
@@ -122,32 +115,30 @@ impl NexusSession {
                 Box::new(move |_| Box::pin(frame_loop(ctx.clone(), input_rx.clone(), vad_tx.clone())))
             }),
             ("pulse", {
-                let (ctx, vad, eou) = (ctx.clone(), vad, eou.clone());
-                let (vad_rx, seg_tx, pending, timer, audio_eou) = (vad_rx, seg_tx, pending.clone(), timer.clone(), audio_eou.clone());
+                let (ctx, vad) = (ctx.clone(), vad);
+                let (vad_rx, seg_tx, pending, timer, speaking) = (vad_rx, seg_tx, pending.clone(), timer.clone(), speaking.clone());
                 Box::new(move |hb| {
-                    let io = PulseIo { vad_rx: vad_rx.clone(), seg_tx: seg_tx.clone(), pending: pending.clone(), timer: timer.clone(), audio_eou: audio_eou.clone() };
-                    Box::pin(pulse_loop(ctx.clone(), hb, io, vad.clone(), eou.clone()))
+                    let io = PulseIo { vad_rx: vad_rx.clone(), seg_tx: seg_tx.clone(), pending: pending.clone(), timer: timer.clone(), speaking: speaking.clone() };
+                    Box::pin(pulse_loop(ctx.clone(), hb, io, vad.clone()))
                 })
             }),
             ("scribe", {
-                let (ctx, stt, eou) = (ctx.clone(), stt, eou);
-                let (seg_rx, slot, pending, text_eou) = (seg_rx, slot.clone(), pending.clone(), text_eou.clone());
+                let (ctx, stt, judge, context) = (ctx.clone(), stt, judge, context.clone());
+                let (seg_rx, slot, pending, verdict) = (seg_rx, slot.clone(), pending.clone(), verdict.clone());
                 Box::new(move |hb| {
-                    let io = ScribeIo { seg_rx: seg_rx.clone(), slot: slot.clone(), pending: pending.clone(), text_eou: text_eou.clone() };
-                    Box::pin(scribe_loop(ctx.clone(), hb, io, stt.clone(), eou.clone()))
+                    let io = ScribeIo { seg_rx: seg_rx.clone(), slot: slot.clone(), pending: pending.clone(), verdict: verdict.clone() };
+                    Box::pin(scribe_loop(ctx.clone(), hb, io, stt.clone(), judge.clone(), context.clone()))
                 })
             }),
             ("verdict", {
                 let ctx = ctx.clone();
-                let (pending, timer, audio_eou, text_eou, brain) = (pending, timer, audio_eou, text_eou, brain.clone());
+                let (pending, timer, speaking, verdict, brain) = (pending, timer, speaking, verdict.clone(), brain.clone());
                 Box::new(move |_| {
                     let io = VerdictIo {
                         pending: pending.subscribe(),
                         timer: timer.subscribe(),
-                        audio_eou: audio_eou.subscribe(),
-                        text_eou: text_eou.subscribe(),
-                        audio_threshold,
-                        text_threshold,
+                        speaking: speaking.subscribe(),
+                        verdict: verdict.subscribe(),
                         brain: brain.clone(),
                         timer_tx: timer.clone(),
                     };
@@ -155,11 +146,11 @@ impl NexusSession {
                 })
             }),
             ("oracle", {
-                let (ctx, llm, memory) = (ctx.clone(), llm, memory);
-                let (brain, slot, turn_tx) = (brain, slot, turn_tx);
+                let (ctx, llm, context) = (ctx.clone(), llm, context);
+                let (brain, slot, turn_tx, verdict) = (brain, slot, turn_tx, verdict);
                 Box::new(move |_| {
-                    let io = OracleIo { brain: brain.clone(), slot: slot.clone(), turn_tx: turn_tx.clone() };
-                    Box::pin(oracle_loop(ctx.clone(), io, llm.clone(), memory.clone()))
+                    let io = OracleIo { brain: brain.clone(), slot: slot.clone(), turn_tx: turn_tx.clone(), verdict: verdict.clone() };
+                    Box::pin(oracle_loop(ctx.clone(), io, llm.clone(), context.clone()))
                 })
             }),
             ("chorus", {

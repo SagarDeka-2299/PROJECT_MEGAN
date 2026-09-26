@@ -1,30 +1,23 @@
-//! # `traits` — Injectable AI Backend Interfaces
+//! # `traits` — the backend contracts
 //!
-//! All four AI inference stages are expressed as async traits.
-//! This makes the pipeline fully decoupled from any specific model or
-//! inference server — swap in Triton gRPC, REST APIs, or local ONNX
-//! without touching the pipeline stages.
+//! One interface per task; the pipeline never sees a concrete provider.
 //!
-//! | Trait                | Stage                  | Stub              |
-//! |----------------------|------------------------|-------------------|
-//! | [`VoiceActivation`]  | VAD (Pulse)   | `EnergyVad`       |
-//! | [`SpeechDecoder`]    | ASR (Scribe)        | `EchoStt` |
-//! | [`ThinkingEngine`]   | LLM (Oracle)        | `EchoLlm`      |
-//! | [`SpeechSynth`]      | TTS (Chorus)        | `SineSynth` |
-//!
-//! Two optional auxiliary detectors gate the LLM on a *fast path*:
-//! | [`AudioTurnDetector`] | runs continuously after VAD on a rolling audio tail |
-//! | [`TextTurnDetector`]  | runs after STT on the rolling transcript            |
+//! | Trait | Task | Stage | Stub |
+//! |---|---|---|---|
+//! | [`VoiceActivation`] | voice activity (embedded model) | pulse | `EnergyVad` |
+//! | [`SpeechDecoder`] | speech → text | scribe | `EchoStt` |
+//! | [`TurnJudge`] | end of turn + filler (system 1) | scribe → verdict | — (optional) |
+//! | [`ThinkingEngine`] | reply generation (system 2) | oracle | `EchoLlm` |
+//! | [`SpeechSynth`] | text → speech | chorus | `SineSynth` |
 
 pub mod speech_decoder;
 pub mod speech_synth;
 pub mod thinking_engine;
-pub mod turn_detector;
+pub mod turn_judge;
 pub mod voice_activation;
 
-// Convenient re-exports
 pub use speech_decoder::{EchoStt, SpeechDecoder};
 pub use speech_synth::{SineSynth, SpeechSynth};
 pub use thinking_engine::{ChatMessage, ChatPrompt, EchoLlm, Role, ThinkingEngine, TokenStream};
-pub use turn_detector::{AudioTurnDetector, TextTurnDetector};
+pub use turn_judge::{TurnJudge, TurnVerdict};
 pub use voice_activation::{EnergyVad, VoiceActivation};

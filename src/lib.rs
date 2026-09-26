@@ -7,36 +7,35 @@
 //! ## Layers
 //! ```text
 //!  composition root (vesper-cli)   picks backends, owns devices + UI
-//!          │  Backends / Spec / EngramConfig
+//!          │  Backends / Spec / ContextConfig
 //!  ┌───────▼──────────────────────────────────────────────────────────┐
 //!  │ session   NexusSession::awaken → supervised stages + SessionIo    │
 //!  │ stages    frame ▸ pulse ▸ scribe ▸ verdict ▸ oracle ▸ chorus ▸ echo│
 //!  │ resilience deadlines · retries · provider failover                │
-//!  │ memory    Engram (compose ChatPrompt, heard-prefix turns, summary)│
+//!  │ context   ContextEngine (sources → ChatPrompt, heard turns, summary)│
 //!  │ interrupt Halt (barge-in epoch, kill switch) · events · audio     │
 //!  └───────▲──────────────────────────────────────────────────────────┘
-//!          │  traits (VoiceActivation, SpeechDecoder, ThinkingEngine, …)
-//!  backend crates (whisper, gemma, supertonic, silero, deepgram, …)
+//!          │  traits (VoiceActivation, SpeechDecoder, TurnJudge, ThinkingEngine, SpeechSynth)
+//!  backends: vad-silero (embedded) · openai-compat (STT, turn judge, LLM, TTS over HTTP)
 //! ```
 //!
 //! ## Quick start
 //! ```rust,no_run
 //! use std::sync::Arc;
-//! use vesper::{memory::{EngramConfig, EngramHandle}, session::{Backends, NexusSession}, traits::*, Spec};
+//! use vesper::{context::{ContextConfig, ContextEngine}, session::{Backends, NexusSession}, traits::*, Spec};
 //!
 //! #[tokio::main]
 //! async fn main() -> anyhow::Result<()> {
 //!     let llm: Arc<dyn ThinkingEngine> = Arc::new(EchoLlm);
-//!     let memory = EngramHandle::spawn(EngramConfig::default(), llm.clone())?;
+//!     let context = ContextEngine::spawn(ContextConfig::default(), llm.clone())?;
 //!     let backends = Backends {
 //!         vad: Arc::new(EnergyVad::default()),
 //!         stt: vec![Arc::new(EchoStt)],
 //!         llm: vec![llm],
 //!         tts: vec![Arc::new(SineSynth::default())],
-//!         audio_eou: None,
-//!         text_eou: None,
+//!         turn_judge: None,
 //!     };
-//!     let (session, mut io) = NexusSession::awaken(Spec::default(), backends, memory)?;
+//!     let (session, mut io) = NexusSession::awaken(Spec::default(), backends, context)?;
 //!     io.input_tx.send(vec![0u8; 640]).await?;          // mic PCM in
 //!     while let Some(pcm) = io.output_rx.recv().await {  // speaker PCM out
 //!         let _ = pcm;
@@ -52,7 +51,7 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod interrupt;
-pub mod memory;
+pub mod context;
 pub mod model_path;
 mod resilience;
 pub mod session;

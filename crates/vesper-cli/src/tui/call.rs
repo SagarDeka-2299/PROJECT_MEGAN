@@ -28,6 +28,7 @@ impl App {
         // Model loading is heavy and synchronous: run it on a blocking thread
         // that drives the async build on the shared runtime.
         let rt = tokio::runtime::Handle::current();
+        // Opening the audio device and loading Silero block: keep them off the UI loop.
         tokio::task::spawn_blocking(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 rt.block_on(session_runtime::build_session(&cfg))
@@ -45,8 +46,8 @@ impl App {
         });
 
         let c = &self.config;
-        self.loading_label = "Booting VESPER — loading models…".into();
-        self.loading_stack = format!("stt={}  tts={}  llm={}  vad={}", c.stt.backend, c.tts.backend, c.llm.backend, c.vad.backend);
+        self.loading_label = "Booting VESPER…".into();
+        self.loading_stack = format!("stt={}  llm={}  tts={}  vad={}", c.stt.provider, c.llm.provider, c.tts.provider, c.vad.backend);
         self.loading_tick = 0;
         self.loading_cancelled = false;
         self.loading_rx = Some(rx);
@@ -74,16 +75,17 @@ impl App {
         match result {
             Ok(handle) => {
                 self.lane_state = crate::tui::lanes::LaneState {
-                    audio_eou_armed: handle.audio_eou_threshold.is_some(),
-                    audio_eou_threshold: handle.audio_eou_threshold.unwrap_or(0.0),
-                    text_eou_armed: handle.text_eou_threshold.is_some(),
-                    text_eou_threshold: handle.text_eou_threshold.unwrap_or(0.0),
+                    judge_armed: handle.judge_armed,
                     ..Default::default()
                 };
                 self.session_handle = Some(handle);
                 let c = &self.config;
-                self.call_record =
-                    Some(CallRecord::new(c.stt.backend.clone(), c.tts.backend.clone(), c.llm.backend.clone(), c.vad.backend.clone()));
+                self.call_record = Some(CallRecord::new(
+                    format!("{}:{}", c.stt.provider, c.stt.model),
+                    format!("{}:{}", c.tts.provider, c.tts.model),
+                    format!("{}:{}", c.llm.provider, c.llm.model),
+                    c.vad.backend.clone(),
+                ));
                 self.call_assistant_buf.clear();
                 self.call_status_msg.clear();
                 self.session_state = Phase::Listening;

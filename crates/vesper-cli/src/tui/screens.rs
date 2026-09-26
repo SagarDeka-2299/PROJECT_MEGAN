@@ -5,136 +5,88 @@
 //! core setting appears automatically and edits are type-checked and
 //! validated by the core before they are accepted.
 
-use crate::app_config::{AppConfig, Slot, CUSTOM_VOICE};
+use crate::app_config::{AppConfig, Slot};
 use crate::tui::edit::FieldKind;
-use crate::tui::voice_catalog;
 
-/// Editable fields for `(slot, backend)`: `(name, displayed value)`.
-pub fn fields_for(slot: Slot, backend: &str, cfg: &AppConfig) -> Vec<(String, String)> {
+/// Editable fields for the chosen `option` of `slot`: `(name, displayed value)`.
+/// For API tasks the fields belong to the task, whichever provider is picked.
+pub fn fields_for(slot: Slot, option: &str, cfg: &AppConfig) -> Vec<(String, String)> {
     let f = |n: &str, v: String| (n.to_string(), v);
-    let voice = |id: &str| voice_catalog::display_for(slot, backend, id);
-    match (slot, backend) {
-        (Slot::Stt, "deepgram") => cfg.stt.deepgram.as_ref().map(|d| vec![f("api_key", mask(&d.api_key)), f("language", d.language.clone())]),
-        (Slot::Stt, "sensevoice") => cfg.stt.sensevoice.as_ref().map(|s| vec![f("language", s.language.clone())]),
-        (Slot::Stt, "whisper") => cfg.stt.whisper.as_ref().map(|w| vec![f("language", w.language.clone()), f("translate", w.translate.to_string())]),
-
-        (Slot::Tts, "deepgram") => cfg.tts.deepgram.as_ref().map(|d| vec![f("api_key", mask(&d.api_key)), f("voice", voice(&d.voice))]),
-        (Slot::Tts, "elevenlabs") => cfg.tts.elevenlabs.as_ref().map(|e| {
-            let mut v = vec![f("api_key", mask(&e.api_key)), f("voice", voice(&e.voice))];
-            if e.voice == CUSTOM_VOICE {
-                v.push(f("voice_example_path", e.voice_example_path.clone()));
-                v.push(f("voice_prompt", e.voice_prompt.clone()));
-            }
-            v
-        }),
-        (Slot::Tts, "supertonic") => cfg.tts.supertonic.as_ref().map(|s| {
-            let mut v = vec![f("voice", voice(&s.voice))];
-            if s.voice == CUSTOM_VOICE {
-                v.push(f("voice_example_path", s.voice_example_path.clone()));
-            }
-            v.push(f("speed", s.speed.to_string()));
-            v
-        }),
-        (Slot::Tts, "kokoro") => cfg.tts.kokoro.as_ref().map(|k| vec![f("voice", voice(&k.voice)), f("lang", k.lang.clone()), f("speed", k.speed.to_string())]),
-
-        (Slot::Llm, "local") => cfg.llm.local.as_ref().map(|l| {
-            let path = if l.model_path.is_empty() { "(build-provisioned Gemma)".into() } else { l.model_path.clone() };
-            vec![f("model_path", path), f("n_ctx", l.n_ctx.to_string()), f("max_tokens", l.max_tokens.to_string()), f("n_gpu_layers", l.n_gpu_layers.to_string())]
-        }),
-        (Slot::Llm, "openai") => cfg.llm.openai.as_ref().map(|o| vec![f("api_key", mask(&o.api_key)), f("model", o.model.clone()), f("base_url", o.base_url.clone())]),
-        (Slot::Llm, "gemini") => cfg.llm.gemini.as_ref().map(|g| vec![f("api_key", mask(&g.api_key)), f("model", g.model.clone())]),
-
-        (Slot::Vad, "energy") => Some(vec![f("threshold", cfg.vad.energy_threshold.to_string())]),
-        (Slot::Vad, "earshot") => cfg.vad.earshot.as_ref().map(|e| vec![f("threshold", e.threshold.to_string())]),
-        (Slot::Vad, "silero") => cfg.vad.silero.as_ref().map(|s| vec![f("threshold", s.threshold.to_string())]),
-        _ => None,
+    match slot {
+        Slot::Providers => cfg.providers.get(option).map(|p| vec![f("base_url", p.base_url.clone()), f("api_key", mask(&p.api_key))]).unwrap_or_default(),
+        Slot::Vad if option == "energy" => vec![f("energy_threshold", cfg.vad.energy_threshold.to_string())],
+        Slot::Vad => vec![f("threshold", cfg.vad.threshold.to_string())],
+        Slot::Stt => vec![f("model", cfg.stt.model.clone()), f("language", cfg.stt.language.clone())],
+        Slot::Judge if option == "off" => vec![],
+        Slot::Judge => vec![f("model", cfg.judge.model.clone()), f("fillers", cfg.judge.fillers.to_string())],
+        Slot::Llm => vec![f("model", cfg.llm.model.clone()), f("temperature", cfg.llm.temperature.to_string())],
+        Slot::Tts => vec![
+            f("model", cfg.tts.model.clone()),
+            f("voice", cfg.tts.voice.clone()),
+            f("speed", cfg.tts.speed.to_string()),
+            f("sample_rate", cfg.tts.sample_rate.to_string()),
+        ],
     }
-    .unwrap_or_default()
 }
 
-/// The un-masked value the editor should start from (api keys, empty model path).
-pub fn raw_value(slot: Slot, backend: &str, field: &str, cfg: &AppConfig) -> Option<String> {
-    match (slot, backend, field) {
-        (Slot::Stt, "deepgram", "api_key") => cfg.stt.deepgram.as_ref().map(|d| d.api_key.clone()),
-        (Slot::Tts, "deepgram", "api_key") => cfg.tts.deepgram.as_ref().map(|d| d.api_key.clone()),
-        (Slot::Tts, "elevenlabs", "api_key") => cfg.tts.elevenlabs.as_ref().map(|e| e.api_key.clone()),
-        (Slot::Llm, "openai", "api_key") => cfg.llm.openai.as_ref().map(|o| o.api_key.clone()),
-        (Slot::Llm, "gemini", "api_key") => cfg.llm.gemini.as_ref().map(|g| g.api_key.clone()),
-        (Slot::Llm, "local", "model_path") => cfg.llm.local.as_ref().map(|l| l.model_path.clone()),
+/// The un-masked value the editor should start from (api keys).
+pub fn raw_value(slot: Slot, option: &str, field: &str, cfg: &AppConfig) -> Option<String> {
+    match (slot, field) {
+        (Slot::Providers, "api_key") => cfg.providers.get(option).map(|p| p.api_key.clone()),
         _ => None,
     }
 }
 
 /// Write an edited value back. `Err` (shown in the editor) if it doesn't parse.
-pub fn commit_field(cfg: &mut AppConfig, slot: Slot, backend: &str, field: &str, value: String) -> Result<(), String> {
+pub fn commit_field(cfg: &mut AppConfig, slot: Slot, option: &str, field: &str, value: String) -> Result<(), String> {
     fn num<T: std::str::FromStr>(v: &str) -> Result<T, String> {
         v.trim().parse().map_err(|_| format!("`{v}` is not a valid number"))
     }
-    let v = value;
-    match (slot, backend, field) {
-        (Slot::Stt, "deepgram", "api_key") => block(&mut cfg.stt.deepgram)?.api_key = v,
-        (Slot::Stt, "deepgram", "language") => block(&mut cfg.stt.deepgram)?.language = v,
-        (Slot::Stt, "sensevoice", "language") => block(&mut cfg.stt.sensevoice)?.language = v,
-        (Slot::Stt, "whisper", "language") => block(&mut cfg.stt.whisper)?.language = v.trim().to_string(),
-        (Slot::Stt, "whisper", "translate") => block(&mut cfg.stt.whisper)?.translate = parse_bool(&v),
-
-        (Slot::Tts, "deepgram", "api_key") => block(&mut cfg.tts.deepgram)?.api_key = v,
-        (Slot::Tts, "deepgram", "voice") => block(&mut cfg.tts.deepgram)?.voice = v,
-        (Slot::Tts, "elevenlabs", "api_key") => block(&mut cfg.tts.elevenlabs)?.api_key = v,
-        (Slot::Tts, "elevenlabs", "voice") => block(&mut cfg.tts.elevenlabs)?.voice = v,
-        (Slot::Tts, "elevenlabs", "voice_example_path") => block(&mut cfg.tts.elevenlabs)?.voice_example_path = v,
-        (Slot::Tts, "elevenlabs", "voice_prompt") => block(&mut cfg.tts.elevenlabs)?.voice_prompt = v,
-        (Slot::Tts, "supertonic", "voice") => block(&mut cfg.tts.supertonic)?.voice = v,
-        (Slot::Tts, "supertonic", "voice_example_path") => block(&mut cfg.tts.supertonic)?.voice_example_path = v,
-        (Slot::Tts, "supertonic", "speed") => block(&mut cfg.tts.supertonic)?.speed = num(&v)?,
-        (Slot::Tts, "kokoro", "voice") => block(&mut cfg.tts.kokoro)?.voice = v,
-        (Slot::Tts, "kokoro", "lang") => block(&mut cfg.tts.kokoro)?.lang = v,
-        (Slot::Tts, "kokoro", "speed") => block(&mut cfg.tts.kokoro)?.speed = num(&v)?,
-
-        (Slot::Llm, "local", "model_path") => block(&mut cfg.llm.local)?.model_path = v.trim().to_string(),
-        (Slot::Llm, "local", "n_ctx") => block(&mut cfg.llm.local)?.n_ctx = num(&v)?,
-        (Slot::Llm, "local", "max_tokens") => block(&mut cfg.llm.local)?.max_tokens = num(&v)?,
-        (Slot::Llm, "local", "n_gpu_layers") => block(&mut cfg.llm.local)?.n_gpu_layers = num(&v)?,
-        (Slot::Llm, "openai", "api_key") => block(&mut cfg.llm.openai)?.api_key = v,
-        (Slot::Llm, "openai", "model") => block(&mut cfg.llm.openai)?.model = v,
-        (Slot::Llm, "openai", "base_url") => block(&mut cfg.llm.openai)?.base_url = v.trim().to_string(),
-        (Slot::Llm, "gemini", "api_key") => block(&mut cfg.llm.gemini)?.api_key = v,
-        (Slot::Llm, "gemini", "model") => block(&mut cfg.llm.gemini)?.model = v,
-
-        (Slot::Vad, "energy", "threshold") => cfg.vad.energy_threshold = num(&v)?,
-        (Slot::Vad, "earshot", "threshold") => block(&mut cfg.vad.earshot)?.threshold = num(&v)?,
-        (Slot::Vad, "silero", "threshold") => block(&mut cfg.vad.silero)?.threshold = num(&v)?,
+    let v = value.trim().to_string();
+    match (slot, field) {
+        (Slot::Providers, "base_url" | "api_key") => {
+            let p = cfg.providers.get_mut(option).ok_or_else(|| format!("unknown provider `{option}`"))?;
+            if field == "base_url" { p.base_url = v } else { p.api_key = v }
+        }
+        (Slot::Vad, "threshold") => cfg.vad.threshold = num(&v)?,
+        (Slot::Vad, "energy_threshold") => cfg.vad.energy_threshold = num(&v)?,
+        (Slot::Stt, "model") => cfg.stt.model = v,
+        (Slot::Stt, "language") => cfg.stt.language = v,
+        (Slot::Judge, "model") => cfg.judge.model = v,
+        (Slot::Judge, "fillers") => cfg.judge.fillers = parse_bool(&v),
+        (Slot::Llm, "model") => cfg.llm.model = v,
+        (Slot::Llm, "temperature") => cfg.llm.temperature = num(&v)?,
+        (Slot::Tts, "model") => cfg.tts.model = v,
+        (Slot::Tts, "voice") => cfg.tts.voice = v,
+        (Slot::Tts, "speed") => cfg.tts.speed = num(&v)?,
+        (Slot::Tts, "sample_rate") => cfg.tts.sample_rate = num(&v)?,
         _ => return Err(format!("`{field}` is not editable here")),
     }
     Ok(())
 }
 
-fn block<T: Default>(o: &mut Option<T>) -> Result<&mut T, String> {
-    Ok(o.get_or_insert_with(T::default))
-}
-
-/// How the editor validates a backend field.
+/// How the editor validates a field.
 pub fn field_kind(field: &str) -> FieldKind {
     match field {
-        "api_key" | "model" | "voice" => FieldKind::NonEmptyText,
-        "voice_example_path" => FieldKind::Path { must_exist: true },
-        "model_path" => FieldKind::Path { must_exist: false },
-        "language" | "lang" => FieldKind::ShortCode,
-        "translate" => FieldKind::Boolean,
-        "threshold" => FieldKind::FloatRange(0.0, 1.0),
+        "model" | "voice" | "base_url" => FieldKind::NonEmptyText,
+        "api_key" => FieldKind::Text,
+        "language" => FieldKind::Text,
+        "fillers" => FieldKind::Boolean,
+        "threshold" | "energy_threshold" => FieldKind::FloatRange(0.0, 1.0),
+        "temperature" => FieldKind::FloatRange(0.0, 2.0),
         "speed" => FieldKind::FloatRange(0.25, 4.0),
-        "n_ctx" | "max_tokens" | "n_gpu_layers" => FieldKind::Uint,
+        "sample_rate" => FieldKind::Uint,
         _ => FieldKind::Text,
     }
 }
 
-// ── Pipeline screen: every Spec + memory field, generated via serde ─────────
+// ── Pipeline screen: every Spec + context field, generated via serde ────────
 
-/// `(key, displayed value)` with keys like `memory.system_instruction` or
+/// `(key, displayed value)` with keys like `context.system_instruction` or
 /// `blueprint.silence_timeout_ms`. The system prompt comes first.
 pub fn pipeline_fields(cfg: &AppConfig) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for (section, table) in [("memory", to_table(&cfg.memory)), ("blueprint", to_table(&cfg.blueprint))] {
+    for (section, table) in [("context", to_table(&cfg.context)), ("blueprint", to_table(&cfg.blueprint))] {
         let mut rows: Vec<_> = table.into_iter().collect();
         // Instructions first, then alphabetical (stable, scannable).
         rows.sort_by_key(|(k, _)| (!k.ends_with("_instruction"), k.clone()));
@@ -152,7 +104,7 @@ pub fn pipeline_fields(cfg: &AppConfig) -> Vec<(String, String)> {
 /// The full (un-previewed) value to preload in the editor.
 pub fn pipeline_value(cfg: &AppConfig, key: &str) -> Option<String> {
     let (section, field) = key.split_once('.')?;
-    let table = if section == "memory" { to_table(&cfg.memory) } else { to_table(&cfg.blueprint) };
+    let table = if section == "context" { to_table(&cfg.context) } else { to_table(&cfg.blueprint) };
     Some(match table.get(field)? {
         toml::Value::String(s) => s.clone(),
         other => other.to_string(),
@@ -162,7 +114,7 @@ pub fn pipeline_value(cfg: &AppConfig, key: &str) -> Option<String> {
 /// Editor kind derived from the field's current TOML type.
 pub fn pipeline_kind(cfg: &AppConfig, key: &str) -> FieldKind {
     let Some((section, field)) = key.split_once('.') else { return FieldKind::Text };
-    let table = if section == "memory" { to_table(&cfg.memory) } else { to_table(&cfg.blueprint) };
+    let table = if section == "context" { to_table(&cfg.context) } else { to_table(&cfg.blueprint) };
     match table.get(field) {
         Some(toml::Value::Integer(_)) => FieldKind::Uint,
         Some(toml::Value::Float(_)) => FieldKind::Float,
@@ -176,10 +128,10 @@ pub fn pipeline_kind(cfg: &AppConfig, key: &str) -> FieldKind {
 pub fn commit_pipeline(cfg: &mut AppConfig, key: &str, value: &str) -> Result<(), String> {
     let (section, field) = key.split_once('.').ok_or("bad key")?;
     match section {
-        "memory" => {
-            let next: vesper::memory::EngramConfig = with_field(&cfg.memory, field, value)?;
+        "context" => {
+            let next: vesper::context::ContextConfig = with_field(&cfg.context, field, value)?;
             next.validate().map_err(|e| e.to_string())?;
-            cfg.memory = next;
+            cfg.context = next;
         }
         "blueprint" => {
             let next: vesper::Spec = with_field(&cfg.blueprint, field, value)?;
@@ -254,7 +206,7 @@ mod tests {
         assert!(commit_pipeline(&mut cfg, "blueprint.silence_timeout_ms", "abc").is_err());
         assert!(commit_pipeline(&mut cfg, "blueprint.text_queue_capacity", "0").is_err(), "core validation applies");
         assert_eq!(cfg.blueprint.text_queue_capacity, AppConfig::default().blueprint.text_queue_capacity);
-        commit_pipeline(&mut cfg, "memory.system_instruction", "Be brief.\nBe kind.").unwrap();
-        assert_eq!(pipeline_value(&cfg, "memory.system_instruction").unwrap(), "Be brief.\nBe kind.");
+        commit_pipeline(&mut cfg, "context.system_instruction", "Be brief.\nBe kind.").unwrap();
+        assert_eq!(pipeline_value(&cfg, "context.system_instruction").unwrap(), "Be brief.\nBe kind.");
     }
 }

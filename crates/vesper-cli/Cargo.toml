@@ -18,79 +18,24 @@ tar    = { workspace = true }
 zip    = { version = "0.6", default-features = false, features = ["deflate"] }
 
 [features]
-# LOCAL-FIRST DEFAULT: one local backend per slot is compiled in (VAD + STT + TTS +
-# audio-EOU + text-EOU + LLM), so the agent runs fully offline out of the box.
-# Cloud providers are wired at RUNTIME via config (no recompile). All model weights
-# are FETCHED AT BUILD TIME into the models cache and loaded (mmap) from disk at
-# runtime — never downloaded at runtime — so the binary stays small and a provider
-# change can only break a fresh build, never a running binary. Ship the binary with
-# its `models/` dir.
+# Backends are fixed: Silero is the one embedded model (VAD); STT, the turn
+# judge, the LLM and TTS are OpenAI-compatible APIs chosen in config. Only the
+# echo canceller is a build-time choice:
 #
-# Backend picks (one per slot; sensevoice/kokoro/earshot are opt-in alternates):
-#   VAD = silero · STT = whisper · TTS = supertonic · audio-EOU = smartv3 ·
-#   text-EOU = livekit-turn · LLM = local (Gemma 4 E2B). Avoids the two heaviest
-#   deps — sherpa-onnx (sensevoice) and the kokoros git dep (kokoro).
-default = ["silero", "whisper", "supertonic", "smartv3", "livekit-turn", "local-llm", "aec-vpio"]
-
-# ── acoustic echo cancellation (full-duplex) ────────────────────────────────
-# Two build-time-selectable engines; both keep the mic open while VESPER speaks
-# and cancel its own playback so the VAD only sees the user's voice (true
-# barge-in stays intact). Pick one at build time:
-#
-#   aec-vpio   (default) — macOS VoiceProcessingIO audio unit: OS-native,
-#              hardware-grade AEC + noise suppression, zero extra deps. No-op on
-#              non-macOS targets. Marker feature; code is cfg'd to macOS.
-#   aec-webrtc           — WebRTC AEC3 (cross-platform). Builds vendored C++ via
-#              meson/ninja; larger binary. Use on Linux/Windows or when you want
-#              AEC3 specifically. Takes precedence over VPIO when both are set.
-aec-vpio      = []
-aec-webrtc    = ["dep:webrtc-audio-processing"]
-
-# ── individual local backends (opt-in) ──────────────────────────────────────
-local-llm     = ["dep:llm-local"]
-sensevoice    = ["dep:asr-sensevoice"]
-whisper       = ["dep:asr-whisper"]
-all-asr       = ["sensevoice", "whisper"]
-earshot       = ["dep:vad-earshot"]
-silero        = ["dep:vad-silero"]
-all-vad       = ["earshot", "silero"]
-smartv3       = ["dep:turn-detector-smart-v3"]
-livekit-turn  = ["dep:turn-detector-livekit"]
-all-turn-detectors = ["smartv3", "livekit-turn"]
-supertonic    = ["dep:tts-supertonic"]
-kokoro        = ["dep:tts-kokoro"]
-all-tts       = ["supertonic", "kokoro"]
-
-# ── convenience bundles ──────────────────────────────────────────────────────
-# A sensible fully-local stack (one backend per slot): pure-Rust VAD + whisper.cpp
-# ASR + Supertonic TTS + audio turn-detector. Avoids the heaviest deps
-# (sherpa-onnx, kokoros git dep, the 391 MB livekit text model).
-offline = ["earshot", "whisper", "supertonic", "smartv3"]
-# Everything, for a kitchen-sink build (old default behaviour).
-all-local = ["all-vad", "all-asr", "all-turn-detectors", "all-tts"]
+#   aec-vpio   (default) — macOS VoiceProcessingIO audio unit: OS-native AEC +
+#              noise suppression, zero extra deps. No-op off macOS.
+#   aec-webrtc           — WebRTC AEC3 for the cpal backend (cross-platform;
+#              builds vendored C++ with meson + ninja). Wins over VPIO if both set.
+default    = ["aec-vpio"]
+aec-vpio   = []
+aec-webrtc = ["dep:webrtc-audio-processing"]
 
 [dependencies]
 vesper = { path = "../.." }
 
-# Local on-device LLM (Gemma 4) — optional, on by default via `local-llm`.
-llm-local       = { path = "../llm-local", optional = true }
-
-# Cloud backends — always compiled in (no model downloads required)
-stt-deepgram    = { path = "../stt-deepgram" }
-tts-deepgram    = { path = "../tts-deepgram" }
-tts-elevenlabs  = { path = "../tts-elevenlabs" }
-llm-openai      = { path = "../llm-openai" }
-
-# Optional local backends — weights are fetched at build time into the shared
-# models dir (see each crate's build.rs) and loaded from disk at runtime.
-asr-sensevoice         = { path = "../asr-sensevoice",         optional = true }
-asr-whisper            = { path = "../asr-whisper",            optional = true }
-vad-earshot            = { path = "../vad-earshot",            optional = true }
-vad-silero             = { path = "../vad-silero",             optional = true }
-turn-detector-smart-v3 = { path = "../turn-detector-smart-v3", optional = true }
-turn-detector-livekit  = { path = "../turn-detector-livekit",  optional = true }
-tts-supertonic         = { path = "../tts-supertonic",         optional = true }
-tts-kokoro             = { path = "../tts-kokoro",             optional = true }
+# Backends: the embedded VAD and every API task over the OpenAI-compatible standard.
+vad-silero    = { path = "../vad-silero" }
+openai-compat = { path = "../openai-compat" }
 
 tokio              = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs"] }
 tokio-util         = { workspace = true, features = ["rt"] }

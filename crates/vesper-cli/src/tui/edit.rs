@@ -11,18 +11,8 @@
 //! never split a grapheme on render.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::path::PathBuf;
 
 use super::app::EditTarget;
-
-fn expand_tilde(raw: &str) -> PathBuf {
-    if raw == "~" {
-        if let Some(home) = dirs::home_dir() { return home; }
-    } else if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() { return home.join(rest); }
-    }
-    PathBuf::from(raw)
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldKind {
@@ -30,17 +20,12 @@ pub enum FieldKind {
     Text,
     /// Non-empty string.
     NonEmptyText,
-    /// Single character / short identifier (used for things like Kokoro
-    /// language codes which are one char wide).
-    ShortCode,
     /// Unsigned 64-bit integer.
     Uint,
     /// Floating point, no range constraint.
     Float,
     /// Floating point inside [min, max] inclusive.
     FloatRange(f64, f64),
-    /// File system path. When `must_exist = true`, the path is checked.
-    Path { must_exist: bool },
     /// Boolean (true/false/yes/no/on/off/1/0).
     Boolean,
 }
@@ -55,15 +40,6 @@ impl FieldKind {
             FieldKind::NonEmptyText => {
                 if trimmed.is_empty() {
                     Err("must not be empty".into())
-                } else {
-                    Ok(())
-                }
-            }
-            FieldKind::ShortCode => {
-                if trimmed.is_empty() {
-                    Err("must not be empty".into())
-                } else if trimmed.len() > 16 {
-                    Err(format!("too long ({} chars; max 16)", trimmed.len()))
                 } else {
                     Ok(())
                 }
@@ -83,18 +59,6 @@ impl FieldKind {
                 }
                 Ok(_) => Ok(()),
             },
-            FieldKind::Path { must_exist } => {
-                if trimmed.is_empty() {
-                    return Err("path must not be empty".into());
-                }
-                if *must_exist {
-                    let expanded = expand_tilde(trimmed);
-                    if !expanded.exists() {
-                        return Err(format!("path does not exist: {}", expanded.display()));
-                    }
-                }
-                Ok(())
-            }
             FieldKind::Boolean => match trimmed.to_ascii_lowercase().as_str() {
                 "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0" | "y" | "n" => Ok(()),
                 _ => Err(format!(
@@ -109,12 +73,9 @@ impl FieldKind {
         match self {
             FieldKind::Text => "text",
             FieldKind::NonEmptyText => "text (required)",
-            FieldKind::ShortCode => "short code",
             FieldKind::Uint => "integer ≥ 0",
             FieldKind::Float => "number",
             FieldKind::FloatRange(_, _) => "number (bounded)",
-            FieldKind::Path { must_exist: true } => "path to an existing file",
-            FieldKind::Path { must_exist: false } => "filesystem path",
             FieldKind::Boolean => "true / false",
         }
     }

@@ -1,27 +1,15 @@
 [workspace]
 members = [
-    "crates/llm-local",
-    "crates/tts-supertonic",
-    "crates/tts-kokoro",
-    "crates/asr-sensevoice",
-    "crates/asr-whisper",
-    "crates/stt-deepgram",
-    "crates/tts-deepgram",
-    "crates/tts-elevenlabs",
-    "crates/llm-openai",
-    "crates/vad-earshot",
     "crates/vad-silero",
-    "crates/turn-detector-smart-v3",
-    "crates/turn-detector-livekit",
-    "crates/vesper-cli",
+    "crates/openai-compat",
     "crates/vesper-build",
-    "crates/vesper-ort",
+    "crates/vesper-cli",
 ]
 default-members = ["crates/vesper-cli"]
 resolver        = "2"
 
 [workspace.package]
-# One MSRV for every crate: earshot (vad-earshot) requires 1.87.
+# One MSRV for every crate (the code uses APIs stabilised in 1.87).
 rust-version = "1.87"
 
 [workspace.dependencies]
@@ -33,10 +21,8 @@ futures = "0.3"
 libc = "0.2"
 ndarray = "=0.17"
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "half", "ndarray"] }
-regex = "1.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rubato = "0.16"
-rustfft = "6.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -45,7 +31,6 @@ thiserror = "1"
 tokio = "1"
 tokio-util = "0.7"
 tracing = "0.1"
-unicode-normalization = "0.1"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [package]

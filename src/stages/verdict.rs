@@ -5,9 +5,10 @@
 //! speech segment has been transcribed (`pending == 0`) **and** either
 //!
 //! - **slow path** — the silence timer expired, or
-//! - **fast path** — the audio *and* text end-of-turn detectors both agree.
+//! - **fast path** — the turn judge ruled the query complete while the user is
+//!   quiet (a fresh ruling, made after the previous fire).
 //!
-//! A fire consumes the timer/probabilities, so each user turn fires once.
+//! A fire consumes the timer and the ruling, so each user turn fires once.
 
 use std::sync::Arc;
 
@@ -15,36 +16,29 @@ use tokio::sync::{watch, Notify};
 use tracing::info;
 
 use crate::events::{GatePath, SessionEvent};
+use crate::stages::scribe::Judged;
 use crate::stages::Ctx;
 
 pub struct VerdictIo {
     pub pending: watch::Receiver<usize>,
     pub timer: watch::Receiver<bool>,
-    pub audio_eou: watch::Receiver<f32>,
-    pub text_eou: watch::Receiver<f32>,
-    /// `INFINITY` disables the fast path (a detector is not configured).
-    pub audio_threshold: f32,
-    pub text_threshold: f32,
+    /// `true` while the VAD hears the user.
+    pub speaking: watch::Receiver<bool>,
+    pub verdict: watch::Receiver<Option<Judged>>,
     pub brain: Arc<Notify>,
     /// Consumes the timer after a fire.
     pub timer_tx: Arc<watch::Sender<bool>>,
 }
 
 pub async fn verdict_loop(ctx: Ctx, mut io: VerdictIo) {
-    info!(target: "verdict", audio = io.audio_threshold, text = io.text_threshold, "🔒 Verdict armed");
-    // A detector vote only counts if it arrived after the previous fire.
-    let (mut audio_fresh, mut text_fresh) = (false, false);
+    info!(target: "verdict", "🔒 Verdict armed");
+    // A ruling only counts if it arrived after the previous fire.
+    let mut fresh = false;
     loop {
         let asr_done = *io.pending.borrow() == 0;
-        let timer = *io.timer.borrow();
-        let audio = *io.audio_eou.borrow();
-        let text = *io.text_eou.borrow();
-        let slow = asr_done && timer;
-        let fast = asr_done
-            && audio_fresh
-            && text_fresh
-            && audio >= io.audio_threshold
-            && text >= io.text_threshold;
+        let slow = asr_done && *io.timer.borrow();
+        let complete = io.verdict.borrow().as_ref().is_some_and(|j| j.verdict.complete);
+        let fast = asr_done && fresh && complete && !*io.speaking.borrow();
 
         if slow || fast {
             let path = match (slow, fast) {
@@ -52,10 +46,10 @@ pub async fn verdict_loop(ctx: Ctx, mut io: VerdictIo) {
                 (true, false) => GatePath::Slow,
                 _ => GatePath::Fast,
             };
-            info!(target: "verdict", path = path.label(), audio, text, "🟢 gate fired");
+            info!(target: "verdict", path = path.label(), "🟢 gate fired");
             ctx.events.emit(SessionEvent::GateFired { path });
             io.timer_tx.send_replace(false);
-            (audio_fresh, text_fresh) = (false, false);
+            fresh = false;
             io.brain.notify_one();
         }
 
@@ -64,8 +58,8 @@ pub async fn verdict_loop(ctx: Ctx, mut io: VerdictIo) {
             _ = ctx.halt.killed() => break,
             r = io.pending.changed() => if r.is_err() { break },
             r = io.timer.changed() => if r.is_err() { break },
-            r = io.audio_eou.changed() => if r.is_err() { break } else { audio_fresh = true },
-            r = io.text_eou.changed() => if r.is_err() { break } else { text_fresh = true },
+            r = io.speaking.changed() => if r.is_err() { break },
+            r = io.verdict.changed() => if r.is_err() { break } else { fresh = true },
         }
     }
     info!(target: "verdict", "🔇 Verdict stopped");
@@ -77,69 +71,65 @@ mod tests {
     use crate::config::Spec;
     use crate::events::Events;
     use crate::interrupt::Halt;
+    use crate::traits::TurnVerdict;
     use std::time::Duration;
 
-    #[tokio::test]
-    async fn fast_path_needs_fresh_votes_from_both_detectors() {
+    struct Rig {
+        ctx: Ctx,
+        pending: watch::Sender<usize>,
+        timer: Arc<watch::Sender<bool>>,
+        speaking: watch::Sender<bool>,
+        verdict: watch::Sender<Option<Judged>>,
+        brain: Arc<Notify>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn rig(pending: usize) -> Rig {
         let (events, _rx) = Events::channel(256);
         let ctx = Ctx::new(Arc::new(Spec::default()), Arc::new(Halt::new()), events);
-        let (audio_tx, audio_eou) = watch::channel(0.0f32);
-        let (text_tx, text_eou) = watch::channel(0.0f32);
-        let timer_tx = Arc::new(watch::channel(false).0);
+        let (pending_tx, pending) = watch::channel(pending);
+        let timer = Arc::new(watch::channel(false).0);
+        let (speaking_tx, speaking) = watch::channel(false);
+        let (verdict_tx, verdict) = watch::channel(None);
         let brain = Arc::new(Notify::new());
-        let (_pending_tx, pending) = watch::channel(0usize);
-        let io = VerdictIo {
-            pending,
-            timer: timer_tx.subscribe(),
-            audio_eou,
-            text_eou,
-            audio_threshold: 0.7,
-            text_threshold: 0.5,
-            brain: brain.clone(),
-            timer_tx,
-        };
-        let h = tokio::spawn(verdict_loop(ctx.clone(), io));
-        let quick = Duration::from_millis(80);
-        audio_tx.send_replace(0.9);
-        assert!(tokio::time::timeout(quick, brain.notified()).await.is_err(), "fired on one vote");
-        text_tx.send_replace(0.8);
-        assert!(tokio::time::timeout(quick, brain.notified()).await.is_ok(), "fast path did not fire");
-        // Same high values, no new votes → no re-fire.
-        assert!(tokio::time::timeout(quick, brain.notified()).await.is_err(), "re-fired on stale votes");
-        ctx.halt.decommission();
-        h.await.unwrap();
+        let io = VerdictIo { pending, timer: timer.subscribe(), speaking, verdict, brain: brain.clone(), timer_tx: timer.clone() };
+        let task = tokio::spawn(verdict_loop(ctx.clone(), io));
+        Rig { ctx, pending: pending_tx, timer, speaking: speaking_tx, verdict: verdict_tx, brain, task }
+    }
+
+    fn ruling(complete: bool) -> Option<Judged> {
+        Some(Judged { query: "q".into(), verdict: TurnVerdict { complete, filler: None } })
+    }
+
+    async fn fires(brain: &Notify) -> bool {
+        tokio::time::timeout(Duration::from_millis(80), brain.notified()).await.is_ok()
     }
 
     #[tokio::test]
-    async fn fires_once_per_timer_edge_and_waits_for_pending_asr() {
-        let (events, _rx) = Events::channel(256);
-        let ctx = Ctx::new(Arc::new(Spec::default()), Arc::new(Halt::new()), events);
-        let (pending_tx, pending) = watch::channel(1usize);
-        let timer_tx = Arc::new(watch::channel(false).0);
-        let brain = Arc::new(Notify::new());
-        let (_audio_tx, audio_eou) = watch::channel(0.0);
-        let (_text_tx, text_eou) = watch::channel(0.0);
-        let io = VerdictIo {
-            pending,
-            timer: timer_tx.subscribe(),
-            audio_eou,
-            text_eou,
-            audio_threshold: f32::INFINITY,
-            text_threshold: f32::INFINITY,
-            brain: brain.clone(),
-            timer_tx: timer_tx.clone(),
-        };
-        let h = tokio::spawn(verdict_loop(ctx.clone(), io));
-        let quick = Duration::from_millis(80);
+    async fn a_complete_ruling_fires_the_fast_path_once_and_only_while_quiet() {
+        let r = rig(0);
+        r.speaking.send_replace(true);
+        r.verdict.send_replace(ruling(true));
+        assert!(!fires(&r.brain).await, "fired while the user was speaking");
+        r.speaking.send_replace(false);
+        assert!(fires(&r.brain).await, "fast path did not fire");
+        assert!(!fires(&r.brain).await, "re-fired on a stale ruling");
+        r.verdict.send_replace(ruling(false));
+        assert!(!fires(&r.brain).await, "fired on an incomplete ruling");
+        r.ctx.halt.decommission();
+        r.task.await.unwrap();
+    }
 
-        timer_tx.send_replace(true);
-        assert!(tokio::time::timeout(quick, brain.notified()).await.is_err(), "fired while ASR pending");
-        pending_tx.send_replace(0);
-        assert!(tokio::time::timeout(quick, brain.notified()).await.is_ok(), "did not fire");
-        assert!(tokio::time::timeout(quick, brain.notified()).await.is_err(), "double fire");
-        assert!(!*timer_tx.borrow(), "timer not consumed");
-
-        ctx.halt.decommission();
-        h.await.unwrap();
+    #[tokio::test]
+    async fn slow_path_fires_once_per_timer_edge_and_waits_for_pending_asr() {
+        let r = rig(1);
+        r.timer.send_replace(true);
+        assert!(!fires(&r.brain).await, "fired while ASR pending");
+        r.pending.send_replace(0);
+        assert!(fires(&r.brain).await, "did not fire");
+        assert!(!fires(&r.brain).await, "double fire");
+        assert!(!*r.timer.borrow(), "timer not consumed");
+        r.ctx.halt.decommission();
+        r.task.await.unwrap();
     }
 }

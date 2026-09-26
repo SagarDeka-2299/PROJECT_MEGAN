@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::time::{sleep, Instant};
-use vesper::memory::{EngramConfig, EngramHandle};
+use vesper::context::{ContextConfig, ContextEngine};
 use vesper::traits::*;
 use vesper::{Backends, NexusSession, SessionEvent, SessionIo, Spec};
 
 fn spec() -> Spec {
     Spec {
         silence_timeout_ms: 120,
+        pause_flush_ms: 60,
         stt_timeout_ms: 500,
         tts_timeout_ms: 500,
         llm_first_token_timeout_ms: 500,
@@ -47,15 +48,15 @@ async fn silence(io: &SessionIo, ms: usize) {
 struct Rig {
     session: NexusSession,
     io: SessionIo,
-    memory: EngramHandle,
+    memory: ContextEngine,
 }
 
 fn start(stt: Arc<dyn SpeechDecoder>, llm: Vec<Arc<dyn ThinkingEngine>>, tts: Arc<dyn SpeechSynth>, spec: Spec) -> Rig {
-    start_with(Backends { vad: Arc::new(EnergyVad::default()), stt: vec![stt], llm, tts: vec![tts], audio_eou: None, text_eou: None }, spec)
+    start_with(Backends { vad: Arc::new(EnergyVad::default()), stt: vec![stt], llm, tts: vec![tts], turn_judge: None }, spec)
 }
 
 fn start_with(backends: Backends, spec: Spec) -> Rig {
-    let memory = EngramHandle::spawn(EngramConfig::default(), backends.llm[0].clone()).unwrap();
+    let memory = ContextEngine::spawn(ContextConfig::default(), backends.llm[0].clone()).unwrap();
     let (session, io) = NexusSession::awaken(spec, backends, memory.clone()).unwrap();
     Rig { session, io, memory }
 }
@@ -233,54 +234,47 @@ async fn false_start_restores_the_query_and_merges_the_continuation() {
 
 #[tokio::test]
 async fn invalid_config_is_rejected_before_anything_starts() {
-    let memory = EngramHandle::spawn(EngramConfig::default(), Arc::new(EchoLlm)).unwrap();
-    let backends = Backends { vad: Arc::new(EnergyVad::default()), stt: vec![], llm: vec![Arc::new(EchoLlm)], tts: vec![Arc::new(SineSynth::default())], audio_eou: None, text_eou: None };
+    let memory = ContextEngine::spawn(ContextConfig::default(), Arc::new(EchoLlm)).unwrap();
+    let backends = Backends { vad: Arc::new(EnergyVad::default()), stt: vec![], llm: vec![Arc::new(EchoLlm)], tts: vec![Arc::new(SineSynth::default())], turn_judge: None };
     assert!(NexusSession::awaken(Spec::default(), backends, memory).is_err());
     let s = Spec { text_queue_capacity: 0, ..Spec::default() };
     assert!(s.validate().is_err());
 }
 
-/// End-of-turn detectors that are always confident.
+/// A system-1 judge that always rules the turn complete and offers a filler.
 struct Sure;
 #[async_trait]
-impl AudioTurnDetector for Sure {
-    async fn predict(&self, _: &[f32]) -> anyhow::Result<f32> {
-        Ok(0.95)
-    }
-}
-#[async_trait]
-impl TextTurnDetector for Sure {
-    async fn predict(&self, _: &[String], _: &str) -> anyhow::Result<f32> {
-        Ok(0.95)
-    }
-    fn threshold(&self, _: &str) -> f32 {
-        0.5
+impl TurnJudge for Sure {
+    async fn judge(&self, _: &ChatPrompt, _: &str) -> anyhow::Result<TurnVerdict> {
+        Ok(TurnVerdict { complete: true, filler: Some("Let me check.".into()) })
     }
 }
 
 #[tokio::test]
-async fn confident_detectors_fire_the_fast_path_before_the_silence_timeout() {
-    // The silence timer alone would wait 3 s; both detectors agree much sooner.
-    let s = Spec { silence_timeout_ms: 3_000, audio_eou_run_interval_ms: 60, ..spec() };
+async fn a_complete_ruling_fires_the_fast_path_and_speaks_the_filler_first() {
+    // The silence timer alone would wait 3 s; the judge rules after the short pause.
+    let s = Spec { silence_timeout_ms: 3_000, pause_flush_ms: 150, ..spec() };
     let backends = Backends {
         vad: Arc::new(EnergyVad::default()),
         stt: vec![Arc::new(Words("what time is it"))],
         llm: vec![Arc::new(EchoLlm)],
         tts: vec![Arc::new(LongTone(0.1))],
-        audio_eou: Some(Arc::new(Sure)),
-        text_eou: Some(Arc::new(Sure)),
+        turn_judge: Some(Arc::new(Sure)),
     };
     let mut rig = start_with(backends, s);
     say(&rig.io, 300).await;
     let started = Instant::now();
-    let mut fired = None;
-    while started.elapsed() < Duration::from_millis(1_500) && fired.is_none() {
+    let (mut fired, mut first_sentence) = (None, None);
+    while started.elapsed() < Duration::from_millis(1_500) && first_sentence.is_none() {
         let _ = rig.io.input_tx.try_send(pcm(30, 0.0));
-        if let Ok(Some(SessionEvent::GateFired { path })) = tokio::time::timeout(Duration::from_millis(30), rig.io.events_rx.recv()).await {
-            fired = Some((path, started.elapsed()));
+        match tokio::time::timeout(Duration::from_millis(30), rig.io.events_rx.recv()).await {
+            Ok(Some(SessionEvent::GateFired { path })) => fired = Some((path, started.elapsed())),
+            Ok(Some(SessionEvent::AssistantSentence(s))) => first_sentence = Some(s),
+            _ => {}
         }
     }
     let (path, after) = fired.expect("the gate never fired within 1.5 s — fast path is dead");
     assert_eq!(path, vesper::GatePath::Fast, "fired after {after:?}");
+    assert_eq!(first_sentence.as_deref(), Some("Let me check."), "the filler is spoken first");
     rig.session.decommission().await;
 }

@@ -8,6 +8,5 @@ pub mod lanes;
 mod run;
 mod screens;
 mod ui;
-pub mod voice_catalog;
 
 pub use run::run;

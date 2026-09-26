@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 pub enum GatePath {
     /// ASR done + silence timer expired.
     Slow,
-    /// ASR done + audio and text end-of-turn detectors agree.
+    /// ASR done + the turn judge ruled the turn complete.
     Fast,
     /// Both at once.
     Both,
@@ -63,10 +63,8 @@ pub enum SessionEvent {
 
     // ── Telemetry (sheddable) ─────────────────────────────────────────────
     VadFrame { is_speech: bool, rms: f32 },
-    AudioEou { prob: f32, threshold: f32 },
-    AudioEouArmed { threshold: f32 },
-    TextEou { prob: f32, threshold: f32 },
-    TextEouArmed { threshold: f32 },
+    /// The turn judge (system 1) ruled on the user's utterance so far.
+    TurnJudged { complete: bool, filler: Option<String> },
     SilenceCountdown { remaining_ms: u64 },
     AsrBusy(bool),
     GateFired { path: GatePath },
@@ -83,8 +81,6 @@ impl SessionEvent {
         matches!(
             self,
             SessionEvent::VadFrame { .. }
-                | SessionEvent::AudioEou { .. }
-                | SessionEvent::TextEou { .. }
                 | SessionEvent::SilenceCountdown { .. }
                 | SessionEvent::AssistantToken(_)
                 | SessionEvent::LlmTokenCount(_)

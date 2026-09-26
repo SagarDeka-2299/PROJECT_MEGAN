@@ -16,7 +16,6 @@ vesper = { path = "../.." }
 
 # ONNX Runtime: the workspace pin (load-dynamic; the CLI sets ORT_DYLIB_PATH).
 ort     = { workspace = true }
-vesper-ort = { path = "../vesper-ort" }
 ndarray = { workspace = true }
 
 # Async + trait glue

@@ -68,7 +68,8 @@ impl SileroVad {
         }
 
         let model_path = vesper::resolve_model!(SILERO_FILE, None)?;
-        let session = vesper_ort::cpu(cfg.num_threads as usize)?
+        let session = Session::builder()?
+            .with_intra_threads(cfg.num_threads.max(1) as usize)?
             .commit_from_file(&model_path)?;
 
         let frame_samples: usize = if cfg.sample_rate == 16_000 { 512 } else { 256 };

@@ -3,16 +3,19 @@
 **VESPER — Voice Exchange & Synchronous Perception-Expression Runtime.**
 
 A real-time, full-duplex voice assistant in Rust + Tokio: a supervised cascade
-(VAD → ASR → end-of-turn gate → LLM → TTS → speaker) where every backend is a
-plug-in, the default stack runs **fully on-device**, and cloud providers are a
-config change away.
+(VAD → ASR → end-of-turn gate → LLM → TTS → speaker). **Silero VAD is the only
+embedded model**; speech-to-text, the turn judge, the LLM and text-to-speech
+all speak the **OpenAI-compatible API**, so any provider plugs in by URL.
 
 - 🧱 **Layered**: a backend-agnostic core library (`vesper`), one crate per
   backend, and a thin composition root (`vesper-cli`).
 - ⚡ **Barge-in that can't be missed**: interruption is a level-triggered
   epoch, and every turn runs as its own cancellable task.
-- 🧠 **Honest memory**: the history stores what the user *heard*, not what was
-  generated. Old turns are summarised in the background.
+- 🧠 **System 1 + system 2**: a small, fast *turn judge* decides on every pause
+  whether the user is done and offers a filler ("Let me check.") that is spoken
+  at once, while the main LLM writes the real reply.
+- 📚 **Context engine**: pluggable context sources assembled under a token
+  budget; history keeps what the user *heard*, not what was generated.
 - 🛡️ **Resilient**: per-call deadlines, retries, provider failover, stage
   supervision and a stall watchdog.
 - 🎙️ **Real-time-safe audio**: device callbacks never lock, allocate or log;
@@ -25,11 +28,11 @@ config change away.
 ```
 Cargo.toml                    workspace: one dependency table, MSRV 1.87
 src/                          ── vesper (core library) ──────────────────────
-├── traits/                   the plug-in contracts (VAD, STT, LLM, TTS, EOU)
+├── traits/                   one contract per task (VAD, STT, TurnJudge, LLM, TTS)
 ├── session/                  NexusSession::awaken → SessionIo · supervisor
 ├── stages/                   frame · pulse · scribe · verdict · oracle · chorus · echo · ledger
+├── context/                  ContextEngine · pluggable sources · assembly · summary · recall · charter
 ├── resilience.rs             deadlines · retries · provider failover
-├── memory/                   Engram actor · ChatPrompt compose · summary · recall · charter
 ├── interrupt/halt.rs         barge-in epoch + kill switch
 ├── events.rs                 bounded SessionEvent stream + Phase
 ├── audio/                    PCM utils · Clause sentence splitter · band-limited resampler
@@ -37,25 +40,16 @@ src/                          ── vesper (core library) ───────
 └── model_path.rs             runtime model resolver (resolve_model!)
 tests/session.rs              end-to-end orchestration tests
 crates/
-├── vesper-cli/               composition root: TUI, config, factory, audio devices
-├── vesper-build/             build-time model fetch (streamed, size + SHA-256 pinned)
-├── vesper-ort/               shared ONNX Runtime setup (CoreML / CUDA provider)
-├── llm-local                 Gemma 4 GGUF via llama.cpp          (default LLM)
-├── llm-openai                any OpenAI-compatible API (OpenAI, Gemini, OpenRouter, Groq, Ollama…)
-├── asr-whisper               whisper.cpp small                   (default STT)
-├── asr-sensevoice            sherpa-onnx SenseVoice
-├── stt-deepgram              Deepgram (cloud)
-├── tts-supertonic            Supertonic 3 ONNX                   (default TTS)
-├── tts-kokoro                Kokoro-82M ONNX
-├── tts-deepgram · tts-elevenlabs   cloud TTS
-├── vad-silero                Silero v6 ONNX                      (default VAD)
-├── vad-earshot               pure-Rust VAD
-├── turn-detector-smart-v3    audio end-of-turn                   (default)
-└── turn-detector-livekit     text end-of-turn                    (default)
+├── vesper-cli/               composition root: TUI, config, factory, audio devices (transport)
+├── openai-compat/            STT · turn judge · LLM · TTS over the OpenAI-compatible API
+├── vad-silero/               Silero v6 ONNX — the one embedded model
+└── vesper-build/             build-time fetch (Silero copy, ONNX Runtime; hash-pinned)
 ```
 
 Dependency direction is strictly one-way: backends depend only on `vesper`,
-the CLI depends on everything, and the core depends on no backend.
+the CLI depends on everything, and the core depends on no backend. How the
+turn judge decides (which model, which prompt) lives only in `openai-compat`;
+the core sees a `TurnVerdict { complete, filler }`.
 
 ---
 
@@ -63,33 +57,35 @@ the CLI depends on everything, and the core depends on no backend.
 
 ```
 mic PCM ─► frame ─► pulse ─┬─► scribe ─► [query slot] ─┐
-            (chunk) (VAD,   │   (ASR, text EOU)          ▼
-                     timer, │                         verdict ──► oracle ──► turn task: compose ▸ LLM ▸ Clause
-                     audio  │                        (AND gate)  (settle,        │ sentences
-                     EOU)   └─► Halt::barge_in                    commit)        ▼
+            (chunk) (VAD,   │   (ASR, turn judge)         ▼
+                     pause, │                         verdict ──► oracle ──► turn task: filler ▸ compose ▸ LLM ▸ Clause
+                     timer) │                        (AND gate)  (settle,        │ sentences
+                            └─► Halt::barge_in                    commit)        ▼
                                   (epoch++)                                chorus (TTS ▸ resample) ─► echo (pacing, heard-ledger) ─► speaker PCM
 ```
 
 1. **frame** re-cuts arbitrary mic chunks into fixed VAD frames.
-2. **pulse** classifies speech, keeps the utterance, and after
-   `silence_timeout_ms` of silence hands it to ASR and trips the silence timer.
-   If the user speaks while the assistant turn is active, it fires **barge-in**.
-3. **scribe** transcribes and merges segments into one query slot. It
-   optionally runs the text end-of-turn model.
+2. **pulse** classifies speech (Silero). A short pause (`pause_flush_ms`) sends
+   the speech so far to ASR without ending the turn; `silence_timeout_ms` of
+   silence ends it (slow path). Speech during an assistant turn fires
+   **barge-in**.
+3. **scribe** transcribes and merges segments into one query slot, then asks
+   the **turn judge** (system 1) about the whole query, with the conversation
+   from the context engine. A ruling is kept only if the query hasn't grown.
 4. **verdict** is the `&` gate. It fires once all segments are transcribed
-   **and** either the silence timer expired (slow path) or the audio and text
-   end-of-turn models agree (fast path).
-5. **oracle** starts the turn as its own task: compose the prompt from memory,
-   stream the LLM, and split sentences with `Clause`. It then waits until the
-   turn **completes** (last audio played), is **interrupted** (task aborted
-   within a teardown deadline), or the session dies.
+   **and** either the silence timer expired (slow) or the judge ruled the turn
+   complete while the user is quiet (fast).
+5. **oracle** starts the turn as its own task. If the judge gave a **filler**,
+   it is spoken first and the LLM is told it was said. Then it composes the
+   prompt, streams the LLM (system 2) and splits sentences with `Clause`. It
+   settles when the turn **completes**, is **interrupted** (aborted within a
+   teardown deadline), or the session dies.
 6. **chorus** synthesises sentences in order, coalescing short ones, and
-   resamples to the output rate. **echo** paces audio out at most
-   `output_lead_ms` ahead of real time and records when each sentence becomes
-   audible.
-7. On barge-in, memory commits only the **heard prefix**, plus the unspoken
-   rest as a note. If nothing was heard yet, the query goes back to the slot
-   and merges with what the user says next.
+   resamples to the output rate. **echo** paces audio at most `output_lead_ms`
+   ahead of real time and records when each sentence becomes audible.
+7. On barge-in, the context engine commits only the **heard prefix**, plus the
+   unspoken rest as a note. If nothing was heard yet, the query goes back to
+   the slot and merges with what the user says next.
 
 Every stage runs under the **supervisor**, which restarts a stage that panics
 or stays busy past `stage_stall_timeout_ms`. Budgets end the session cleanly
@@ -99,26 +95,32 @@ with `SessionEvent::Fatal` instead of crash-looping.
 
 | Mechanism | Where | Config |
 |---|---|---|
-| Per-call deadline (STT, TTS, VAD, EOU, LLM first token + inter-token stall) | `resilience.rs` | `*_timeout_ms` |
+| Per-call deadline (STT, TTS, VAD, turn judge, LLM first token + inter-token stall) | `resilience.rs` | `*_timeout_ms` |
 | Retry of transient failures (timeouts, 408/429/5xx, network) | `resilience.rs` | `retry_attempts`, `retry_backoff_ms` |
-| Provider failover with cooldown (LLM only before the first token, so nothing is spoken twice) | `resilience.rs` | `[stt\|tts\|llm] fallbacks`, `provider_cooldown_ms` |
+| Provider failover with cooldown (LLM only before the first token, so nothing is spoken twice) | `resilience.rs` | `[stt\|llm\|tts] fallbacks`, `provider_cooldown_ms` |
+| A slow or failing turn judge never blocks a turn (the silence timer remains) | `resilience.rs`, `stages/verdict.rs` | `judge_timeout_ms` |
 | Error budget: repeated failed turns end the call | `stages/mod.rs` | `max_consecutive_failures` |
 | Stage restart + stall watchdog | `session/supervisor.rs` | `stage_stall_timeout_ms`, `max_stage_restarts` |
 | Barge-in teardown deadline | `stages/oracle.rs` | `bargein_teardown_timeout_ms` |
 | Bounded queues everywhere; telemetry is shed before lifecycle events | `events.rs`, `session/` | `*_queue_capacity` |
 
-### Memory (Engram)
+### Context engine
 
-One actor per session. It commits settled turns and composes a structured
-`ChatPrompt`:
+One actor per session (`context::ContextEngine`). It commits settled turns and
+builds every prompt:
 
-- **system**: charter ▸ talking contract ▸ your `system_instruction` ▸
-  session overlay ▸ rolling summary ▸ recalled excerpts
-- **messages**: recent turns (oldest trimmed to budget) ▸ the current query
+- **system block**: one section per `ContextSource`, in order: charter ▸ your
+  `system_instruction` ▸ session overlay ▸ *your own sources* ▸ rolling summary
+  ▸ recalled excerpts ▸ interruption note
+- **messages**: recent turns (oldest trimmed to `compose_budget_tokens`) ▸ the
+  current query
+- **history()**: the same without a current query, for the turn judge
 
-LLM backends are stateless, so a fallback provider sees the exact same
-context. Summarisation runs off the actor loop, and a failed summary loses
-nothing. `[llm] summarizer` can point it at a different (e.g. cheaper) model.
+Add a source (user profile, retrieved documents, device state…) by
+implementing `ContextSource` and passing it to `ContextEngine::spawn_with`.
+LLMs are stateless, so a fallback provider sees the exact same context.
+Summarisation runs off the actor loop and a failed summary loses nothing;
+`[llm.summarizer]` can point it at a cheaper model.
 
 ---
 
@@ -128,27 +130,24 @@ nothing. `[llm] summarizer` can point it at a different (e.g. cheaper) model.
 cp config.example.toml config.toml
 ```
 
+Paste an API key under `[providers.openai]` (or point the tasks at another
+provider), then:
+
 ```bash
 cargo run --release -p vesper-cli
 ```
 
-The **first build fetches the default models** (Gemma 4 E2B, Whisper small,
-Supertonic 3, Smart-Turn v3, LiveKit turn detector, ONNX Runtime; ~4.2 GB)
-into `~/.cache/vesper-models`. Each file is streamed to disk and checked
-against a pinned size and SHA-256. Nothing is ever embedded in the binary or
-downloaded at runtime.
+The build copies the Silero model and fetches the ONNX Runtime library it runs
+on into `~/.cache/vesper-models` (size + SHA-256 checked, never embedded in the
+binary). Nothing else is downloaded.
 
 | Env var | Effect |
 |---|---|
-| `VESPER_MODEL_CACHE_DIR` | where builds put models (default `~/.cache/vesper-models`) |
-| `VESPER_SKIP_MODEL_FETCH=1` | skip fetching (fast `cargo check` / CI) |
-| `VESPER_MODEL_DIR` | extra runtime search dir (also `<exe dir>/models/`) |
 | `VESPER_CONFIG` | config file path |
+| `VESPER_MODEL_CACHE_DIR` | where the build puts Silero + ONNX Runtime |
+| `VESPER_SKIP_MODEL_FETCH=1` | skip the fetch (fast `cargo check` / CI) |
+| `VESPER_MODEL_DIR` | extra runtime search dir (also `<exe dir>/models/`) |
 | `ORT_DYLIB_PATH` | use your own ONNX Runtime |
-
-**Shipping a binary**: copy the models dir next to it as `models/`.
-
-Useful commands:
 
 ```bash
 cargo run -p vesper-cli -- --check-config
@@ -158,34 +157,16 @@ cargo run -p vesper-cli -- --check-config
 VESPER_SKIP_MODEL_FETCH=1 cargo test --workspace
 ```
 
-Model-loading tests are `#[ignore]`d; run them with `-- --ignored` once
-models are fetched. Logs go to `<data dir>/vesper/vesper.log`
-(`RUST_LOG=debug` for more).
-
-### Build features (`vesper-cli`)
-
-Default: `silero whisper supertonic smartv3 livekit-turn local-llm aec-vpio`.
-Cloud providers (Deepgram, ElevenLabs, OpenAI-compatible, Gemini) are always
-compiled in.
-
-| Feature | Adds |
-|---|---|
-| `kokoro`, `sensevoice`, `earshot` | alternative local TTS / STT / VAD |
-| `gemma-e4b` (on `llm-local`) | the larger Gemma 4 E4B |
-| `aec-webrtc` | WebRTC AEC3 echo cancellation for the cpal backend (needs meson + ninja) |
-| `offline`, `all-local` | bundles |
-
-`--no-default-features` gives a cloud-only binary with an RMS energy VAD. The
-TUI only offers backends that are compiled in.
+Logs go to `<data dir>/vesper/vesper.log` (`RUST_LOG=debug` for more).
 
 ### Echo cancellation (full duplex)
 
 The mic stays open while VESPER speaks, so barge-in works mid-sentence.
 - **macOS default (`aec-vpio`)**: the VoiceProcessingIO unit owns mic and
   speaker and removes VESPER's voice in the OS.
-- **Elsewhere**: cpal streams, optionally with WebRTC AEC3. The reference is
-  fed as audio enters a shallow (~100 ms) playback ring, so it lines up with
-  what actually plays.
+- **Elsewhere**: cpal streams, optionally with WebRTC AEC3 (`aec-webrtc`, needs
+  meson + ninja). The reference is fed as audio enters a shallow (~100 ms)
+  playback ring, so it lines up with what actually plays.
 
 Either way, device callbacks only touch lock-free rings.
 
@@ -197,11 +178,14 @@ See [`config.example.toml`](config.example.toml): every field, its default
 and what it does. Unknown keys are rejected. A config that fails to load is
 never overwritten; the TUI runs on defaults and says why.
 
-- `[memory] system_instruction` is **the** system prompt, for every LLM.
-- `backend = "…"` picks the active provider per slot. `fallbacks = […]` lists
-  the ones to fail over to.
-- The **Pipeline** screen in the TUI edits every `[blueprint]` and `[memory]`
-  field, with the core's validation applied before anything is saved.
+- `[providers.<name>]` holds a `base_url` + `api_key`, defined once. Presets
+  for OpenAI, Groq, OpenRouter, Gemini, Together and a local server ship in
+  the defaults.
+- `[stt]`, `[judge]`, `[llm]`, `[tts]` each pick `provider` + `model` (+ task
+  options) and may list `fallbacks`.
+- `[context] system_instruction` is **the** system prompt, for every LLM.
+- The TUI's **Pipeline** screen edits every `[blueprint]` and `[context]`
+  field, validated by the core before anything is saved.
 
 ---
 
@@ -209,40 +193,35 @@ never overwritten; the TUI runs on defaults and says why.
 
 ```rust
 use std::sync::Arc;
-use vesper::{memory::{EngramConfig, EngramHandle}, traits::*, Backends, NexusSession, SessionEvent, Spec};
+use vesper::{context::{ContextConfig, ContextEngine}, traits::*, Backends, NexusSession, Spec};
 
 let llm: Arc<dyn ThinkingEngine> = Arc::new(EchoLlm);
-let memory = EngramHandle::spawn(EngramConfig::default(), llm.clone())?;
+let context = ContextEngine::spawn(ContextConfig::default(), llm.clone())?;
 let backends = Backends {
     vad: Arc::new(EnergyVad::default()),
     stt: vec![Arc::new(EchoStt)],                 // primary first, then fallbacks
     llm: vec![llm],
     tts: vec![Arc::new(SineSynth::default())],
-    audio_eou: None,
-    text_eou: None,
+    turn_judge: None,                              // Some(..) enables the fast path + fillers
 };
-let (session, mut io) = NexusSession::awaken(Spec::default(), backends, memory)?;
+let (session, mut io) = NexusSession::awaken(Spec::default(), backends, context)?;
 // io.input_tx  ← i16 LE mono mic PCM      io.output_rx → speaker PCM
 // io.events_rx → SessionEvent (on BargeIn: drop any audio you still buffer)
 session.decommission().await;
 ```
 
-### Writing a backend
+### The task contracts
 
-Implement one trait from `vesper::traits`:
-
-| Trait | Method | Notes |
+| Trait | Method | Implemented by |
 |---|---|---|
-| `VoiceActivation` | `is_speech(&[f32]) -> Result<bool>` | errors are surfaced, never a silent `false` |
-| `SpeechDecoder` | `transcribe(&[f32]) -> Result<Option<String>>` | one finished utterance |
-| `ThinkingEngine` | `generate(&ChatPrompt) -> Result<TokenStream>` | stateless; `Err` items = truncated stream |
-| `SpeechSynth` | `synthesize(&str) -> Result<Vec<f32>>`, `sample_rate_hz()` | native rate; the core resamples |
-| `AudioTurnDetector` / `TextTurnDetector` | `predict(…) -> Result<f32>` | fast-path end-of-turn |
+| `VoiceActivation` | `is_speech(&[f32]) -> Result<bool>` | `vad-silero` (embedded), `EnergyVad` |
+| `SpeechDecoder` | `transcribe(&[f32]) -> Result<Option<String>>` | `openai-compat::OpenAiStt` |
+| `TurnJudge` | `judge(&history, user_said) -> Result<TurnVerdict { complete, filler }>` | `openai-compat::OpenAiJudge` |
+| `ThinkingEngine` | `generate(&ChatPrompt) -> Result<TokenStream>` (stateless) | `openai-compat::OpenAiLlm` |
+| `SpeechSynth` | `synthesize(&str) -> Result<Vec<f32>>`, `sample_rate_hz()` | `openai-compat::OpenAiTts` |
 
-Mark retry-safe failures with `vesper::error::transient`. For HTTP there is
-`vesper::error::http_error`, which treats 408/429/5xx as transient. For
-weights, fetch them in `build.rs` with `vesper_build::provide(&[Model { … }])`
-and locate them at runtime with `vesper::resolve_model!("file", override)`.
+Mark retry-safe failures with `vesper::error::transient` (`http_error` does it
+for 408/429/5xx).
 
 ---
 
@@ -253,13 +232,12 @@ and locate them at runtime with `vesper::resolve_model!("file", override)`.
 | **VESPER** | Voice Exchange & Synchronous Perception-Expression Runtime | the whole runtime |
 | **NexusSession** | Network of EXchanges Unifying Stages | one conversation |
 | **Frame** | Frame Reassembly & Audio Metering Engine | input chunking |
-| **Pulse** | Perceptual Utterance & Loudness Speech Estimator | VAD, silence timer, barge-in |
-| **Scribe** | Speech-to-Character Recognition & Inference Back-End | ASR + text EOU |
+| **Pulse** | Perceptual Utterance & Loudness Speech Estimator | VAD, pause flush, silence timer, barge-in |
+| **Scribe** | Speech-to-Character Recognition & Inference Back-End | ASR + turn judge |
 | **Verdict** | Voice End-of-turn Resolution & Dialogue-Initiation Controller | the `&` gate |
 | **Oracle** | Online Reasoning And Conversational Language Engine | turn controller |
 | **Chorus** | Character-to-Harmonic Output & Resynthesis Unit-System | TTS |
 | **Echo** | Egress Conversion & Handoff Output | playback pacing |
-| **Engram** | Encoded Narrative & Grounded Recall Augmentation Module | memory |
 | **Halt** | Handler for Asynchronous Lifecycle & Termination | barge-in epoch + kill switch |
 | **Clause** | Chunked LLM-token Aggregation & Utterance Sentence Emitter | sentence splitter |
 | **Spec** / **Fault** | System Parameter & Endpointing Configuration / Failure & Abnormal-state Unified Logging Type | config / errors |
@@ -270,7 +248,7 @@ and locate them at runtime with `vesper::resolve_model!("file", override)`.
 
 - [ ] WebSocket / WebRTC transport (the session is already transport-agnostic)
 - [ ] Streaming STT (partial transcripts into the gate)
-- [ ] Durable memory store behind `Recall` (vector / graph)
+- [ ] Durable store behind `Recall` / a retrieval `ContextSource` (vector / graph)
 - [ ] OpenTelemetry per-stage latency metrics
 
 ## 📜 License

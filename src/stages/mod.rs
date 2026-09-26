@@ -6,10 +6,10 @@
 //!
 //! ```text
 //!  mic PCM ─► frame ─► pulse ─┬─► scribe ─► [query slot] ─┐
-//!             (chunk)  (VAD,  │   (ASR,      pending/eou   ▼
-//!                      timer, │   text EOU) ─────────► verdict ─► oracle ─► turn(LLM) ─► chorus ─► echo ─► speaker PCM
-//!                      audio  │                        (AND gate)  (settle,   sentences   (TTS,     (pacing,
-//!                      EOU)   └─► Halt::barge_in ──────────────────► commit)             resample)  heard-ledger)
+//!             (chunk)  (VAD,  │   (ASR,      pending/judge ▼
+//!                      pause, │   turn judge) ────────► verdict ─► oracle ─► turn(filler ▸ LLM) ─► chorus ─► echo ─► speaker PCM
+//!                      timer) │                        (AND gate)  (settle,   sentences           (TTS,     (pacing,
+//!                             └─► Halt::barge_in ──────────────────► commit)                     resample)  heard-ledger)
 //! ```
 //!
 //! Stages share a [`Ctx`] (spec, halt, events, error budget) and report

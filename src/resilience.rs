@@ -27,8 +27,8 @@ use crate::config::Spec;
 use crate::error::{is_transient, transient};
 use crate::events::{Events, SessionEvent};
 use crate::traits::{
-    AudioTurnDetector, ChatPrompt, SpeechDecoder, SpeechSynth, TextTurnDetector, ThinkingEngine,
-    TokenStream, VoiceActivation,
+    ChatPrompt, SpeechDecoder, SpeechSynth, ThinkingEngine, TokenStream, TurnJudge, TurnVerdict,
+    VoiceActivation,
 };
 
 /// Deadline + retry budget for one kind of call.
@@ -249,24 +249,26 @@ impl Vad {
     }
 }
 
-/// End-of-turn detectors with a per-call deadline (a hung detector can never
-/// wedge the fast path; the slow path always remains).
+/// The optional turn judge with a per-call deadline. A slow or failing judge
+/// can never wedge a turn: the silence timer always remains.
 #[derive(Clone)]
-pub struct Eou {
-    pub audio: Option<Arc<dyn AudioTurnDetector>>,
-    pub text: Option<Arc<dyn TextTurnDetector>>,
-    pub timeout: Duration,
+pub struct Judge {
+    inner: Option<Arc<dyn TurnJudge>>,
+    timeout: Duration,
 }
 
-impl Eou {
-    pub async fn audio(&self, tail: &[f32]) -> anyhow::Result<f32> {
-        let det = self.audio.as_ref().ok_or_else(|| anyhow::anyhow!("no audio detector"))?;
-        deadline(self.timeout, "audio eou", det.predict(tail)).await
+impl Judge {
+    pub fn new(inner: Option<Arc<dyn TurnJudge>>, spec: &Spec) -> Self {
+        Self { inner, timeout: Spec::ms(spec.judge_timeout_ms) }
     }
 
-    pub async fn text(&self, turns: &[String], lang: &str) -> anyhow::Result<f32> {
-        let det = self.text.as_ref().ok_or_else(|| anyhow::anyhow!("no text detector"))?;
-        deadline(self.timeout, "text eou", det.predict(turns, lang)).await
+    pub fn armed(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    pub async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict> {
+        let judge = self.inner.as_ref().ok_or_else(|| anyhow::anyhow!("no turn judge"))?;
+        deadline(self.timeout, "turn judge", judge.judge(history, user_said)).await
     }
 }
 
