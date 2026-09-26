@@ -51,8 +51,11 @@ struct Rig {
 }
 
 fn start(stt: Arc<dyn SpeechDecoder>, llm: Vec<Arc<dyn ThinkingEngine>>, tts: Arc<dyn SpeechSynth>, spec: Spec) -> Rig {
-    let memory = EngramHandle::spawn(EngramConfig::default(), llm[0].clone()).unwrap();
-    let backends = Backends { vad: Arc::new(EnergyVad::default()), stt: vec![stt], llm, tts: vec![tts], audio_eou: None, text_eou: None };
+    start_with(Backends { vad: Arc::new(EnergyVad::default()), stt: vec![stt], llm, tts: vec![tts], audio_eou: None, text_eou: None }, spec)
+}
+
+fn start_with(backends: Backends, spec: Spec) -> Rig {
+    let memory = EngramHandle::spawn(EngramConfig::default(), backends.llm[0].clone()).unwrap();
     let (session, io) = NexusSession::awaken(spec, backends, memory.clone()).unwrap();
     Rig { session, io, memory }
 }
@@ -235,4 +238,49 @@ async fn invalid_config_is_rejected_before_anything_starts() {
     assert!(NexusSession::awaken(Spec::default(), backends, memory).is_err());
     let s = Spec { text_queue_capacity: 0, ..Spec::default() };
     assert!(s.validate().is_err());
+}
+
+/// End-of-turn detectors that are always confident.
+struct Sure;
+#[async_trait]
+impl AudioTurnDetector for Sure {
+    async fn predict(&self, _: &[f32]) -> anyhow::Result<f32> {
+        Ok(0.95)
+    }
+}
+#[async_trait]
+impl TextTurnDetector for Sure {
+    async fn predict(&self, _: &[String], _: &str) -> anyhow::Result<f32> {
+        Ok(0.95)
+    }
+    fn threshold(&self, _: &str) -> f32 {
+        0.5
+    }
+}
+
+#[tokio::test]
+async fn confident_detectors_fire_the_fast_path_before_the_silence_timeout() {
+    // The silence timer alone would wait 3 s; both detectors agree much sooner.
+    let s = Spec { silence_timeout_ms: 3_000, audio_eou_run_interval_ms: 60, ..spec() };
+    let backends = Backends {
+        vad: Arc::new(EnergyVad::default()),
+        stt: vec![Arc::new(Words("what time is it"))],
+        llm: vec![Arc::new(EchoLlm)],
+        tts: vec![Arc::new(LongTone(0.1))],
+        audio_eou: Some(Arc::new(Sure)),
+        text_eou: Some(Arc::new(Sure)),
+    };
+    let mut rig = start_with(backends, s);
+    say(&rig.io, 300).await;
+    let started = Instant::now();
+    let mut fired = None;
+    while started.elapsed() < Duration::from_millis(1_500) && fired.is_none() {
+        let _ = rig.io.input_tx.try_send(pcm(30, 0.0));
+        if let Ok(Some(SessionEvent::GateFired { path })) = tokio::time::timeout(Duration::from_millis(30), rig.io.events_rx.recv()).await {
+            fired = Some((path, started.elapsed()));
+        }
+    }
+    let (path, after) = fired.expect("the gate never fired within 1.5 s — fast path is dead");
+    assert_eq!(path, vesper::GatePath::Fast, "fired after {after:?}");
+    rig.session.decommission().await;
 }

@@ -5,6 +5,12 @@
 //! utterance to ASR after `silence_timeout_ms` of silence, and fire barge-in
 //! the moment the user speaks over an active assistant turn.
 //!
+//! **Early flush (fast path).** When the audio end-of-turn model is confident
+//! during a pause, the utterance so far goes to ASR *without* tripping the
+//! silence timer. Scribe then transcribes and runs the text detector, so the
+//! Verdict's fast path can fire before `silence_timeout_ms`. If the user keeps
+//! talking instead, the next segment merges into the same query.
+//!
 //! Gate signals it owns:
 //! - `pending` (+1 per segment sent to ASR; Scribe does −1 when done), so the
 //!   Verdict only fires once every segment of the utterance is transcribed;
@@ -51,6 +57,8 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
     let mut speech: Vec<f32> = Vec::with_capacity(max_samples);
     let mut tail: Vec<f32> = Vec::with_capacity(if detector { tail_cap } else { 0 });
     let mut talking = false;
+    // Last frame was speech / speech arrived since the last flush to ASR.
+    let (mut last_speech, mut unsent_speech) = (false, false);
     let mut deadline: Option<Instant> = None;
     let mut last_eou: Option<Instant> = None;
     let mut eou_task: JoinSet<anyhow::Result<f32>> = JoinSet::new();
@@ -67,8 +75,12 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                 deadline = None;
                 talking = false;
                 ctx.events.phase(Phase::Listening);
-                if !send_segment(&io, &mut speech).await {
-                    break;
+                if std::mem::take(&mut unsent_speech) {
+                    if !send_segment(&io, &mut speech).await {
+                        break;
+                    }
+                } else {
+                    speech.clear(); // only trailing silence since an early flush
                 }
                 let _ = io.timer.send(true);
                 tail.clear();
@@ -79,6 +91,15 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
             // Audio EOU prediction finished (at most one in flight).
             Some(done) = eou_task.join_next() => match done {
                 Ok(Ok(prob)) => {
+                    // Confident end of turn during a pause: let ASR + the text
+                    // detector start now instead of after the silence timeout.
+                    if prob >= spec.audio_eou_threshold && talking && !last_speech && unsent_speech {
+                        debug!(target: "pulse", prob, "early flush to ASR (fast path)");
+                        unsent_speech = false;
+                        if !send_segment(&io, &mut speech).await {
+                            break;
+                        }
+                    }
                     let _ = io.audio_eou.send(prob);
                     ctx.events.emit(SessionEvent::AudioEou { prob, threshold: spec.audio_eou_threshold });
                 }
@@ -88,7 +109,9 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
 
             chunk = vad_rx.recv() => {
                 let Some(chunk) = chunk else {
-                    send_segment(&io, &mut speech).await;
+                    if unsent_speech {
+                        send_segment(&io, &mut speech).await;
+                    }
                     break;
                 };
                 let _busy = hb.busy();
@@ -110,6 +133,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                     }
                 };
                 ctx.events.emit(SessionEvent::VadFrame { is_speech, rms: rms(&chunk) });
+                last_speech = is_speech;
 
                 if is_speech {
                     if !talking {
@@ -121,6 +145,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         ctx.events.phase(Phase::HearingUser);
                     }
                     talking = true;
+                    unsent_speech = true;
                     deadline = Some(Instant::now() + silence);
                     let room = max_samples - speech.len();
                     speech.extend_from_slice(&chunk[..chunk.len().min(room)]);
@@ -131,6 +156,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         // Forced flush of an over-long utterance: ASR gets the
                         // segment but the silence gate is NOT tripped.
                         debug!(target: "pulse", "max segment length reached — forced flush");
+                        unsent_speech = false;
                         if !send_segment(&io, &mut speech).await {
                             break;
                         }
