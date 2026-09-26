@@ -114,7 +114,7 @@ pub async fn oracle_loop(
         memory.ingest(NeuralImpression::UserTranscript(query.clone())).await;
 
         // ── Launch LLM stream ──────────────────────────────────────────────
-        let stream_result = llm.generate(&context).await;
+        let stream_result = llm.generate(&crate::traits::ChatPrompt::single("", context)).await;
         let mut token_stream = match stream_result {
             Ok(s) => s,
             Err(e) => {
@@ -180,7 +180,13 @@ pub async fn oracle_loop(
                             emit(&events_tx, SessionEvent::LlmTokenCount(token_count));
                             break 'streaming;
                         }
-                        Some(token) => {
+                        Some(Err(e)) => {
+                            warn!(target: "oracle", "LLM stream error: {e:#}");
+                            emit(&events_tx, SessionEvent::Error(format!("LLM: {e:#}")));
+                            emit(&events_tx, SessionEvent::LlmStreaming(false));
+                            break 'streaming;
+                        }
+                        Some(Ok(token)) => {
                             debug!(target: "oracle", token = %token, "🔡 token");
                             emit(&events_tx, SessionEvent::AssistantToken(token.clone()));
                             full_response.push_str(&token);

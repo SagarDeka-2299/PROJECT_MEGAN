@@ -25,6 +25,6 @@ pub mod voice_activation;
 // Convenient re-exports
 pub use speech_decoder::{EchoStt, SpeechDecoder};
 pub use speech_synth::{SineSynth, SpeechSynth};
-pub use thinking_engine::{EchoLlm, ThinkingEngine};
+pub use thinking_engine::{ChatMessage, ChatPrompt, EchoLlm, Role, ThinkingEngine, TokenStream};
 pub use turn_detector::{AudioTurnDetector, TextTurnDetector};
 pub use voice_activation::{EnergyVad, VoiceActivation};

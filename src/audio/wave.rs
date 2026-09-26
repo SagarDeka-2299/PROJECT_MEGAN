@@ -55,18 +55,13 @@ pub fn f32_to_i16_bytes(samples: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Generate a silent (zero-valued) f32 audio buffer of `num_samples` length.
-/// Used for padding VAD/ASR chunks to exact sizes.
+/// Root-mean-square level of `samples` (0.0 for an empty slice).
 #[inline]
-pub fn silent_f32(num_samples: usize) -> Vec<f32> {
-    vec![0.0_f32; num_samples]
-}
-
-/// Generate a silent i16 PCM byte buffer of `num_bytes` length.
-/// `num_bytes` should be even.
-#[inline]
-pub fn silent_i16_bytes(num_bytes: usize) -> Vec<u8> {
-    vec![0u8; num_bytes]
+pub fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
 // ── Unit Tests ────────────────────────────────────────────────────────────────
@@ -93,8 +88,8 @@ mod tests {
     }
 
     #[test]
-    fn silent_buffers_have_correct_length() {
-        assert_eq!(silent_f32(100).len(), 100);
-        assert_eq!(silent_i16_bytes(40).len(), 40);
+    fn rms_of_constant_signal() {
+        assert_eq!(rms(&[]), 0.0);
+        assert!((rms(&[0.5, -0.5, 0.5]) - 0.5).abs() < 1e-6);
     }
 }

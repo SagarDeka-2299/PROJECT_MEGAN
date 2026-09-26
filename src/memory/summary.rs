@@ -14,7 +14,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 
-use crate::traits::ThinkingEngine;
+use crate::traits::{ChatPrompt, ThinkingEngine};
 
 /// Folds a batch of turns into a compact summary string.
 #[async_trait]
@@ -45,17 +45,17 @@ impl Summarizer for LlmSummarizer {
         if turns.is_empty() {
             return Ok(String::new());
         }
-        let body = turns.join("\n");
-        let prompt = format!(
-            "Summarize the following conversation history into at most ~{} characters. \
+        let system = format!(
+            "Summarize the conversation history you are given into at most ~{} characters. \
              Preserve names, facts, decisions, and open threads; drop pleasantries. \
-             Write a dense third-person summary, no preamble.\n\n{body}",
+             Write a dense third-person summary, no preamble.",
             self.target_chars
         );
+        let prompt = ChatPrompt::single(system, turns.join("\n"));
         let mut stream = self.engine.generate(&prompt).await?;
         let mut out = String::new();
         while let Some(tok) = stream.next().await {
-            out.push_str(&tok);
+            out.push_str(&tok?);
         }
         Ok(out.trim().to_string())
     }

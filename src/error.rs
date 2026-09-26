@@ -3,42 +3,71 @@
 //! Project-wide error type for VESPER.
 //! **FAULT — Failure & Abnormal-state Unified Logging Type.**
 //!
-//! Every pipeline stage wraps its failures into one of the variants below so
-//! the session orchestrator (`NexusSession`) can handle them uniformly.
+//! Backends return `anyhow::Error`; the resilience layer only needs one bit of
+//! classification — *is this failure worth retrying / failing over?* Backends
+//! set it with [`transient`]; everything unmarked is treated as permanent
+//! (bad key, malformed request, model load failure), which is never retried.
 
 use thiserror::Error;
 
-/// The single error type for the entire VESPER pipeline.
-///
-/// Each variant is a distinct failure mode — from a closed channel to a
-/// backend inference error.
+/// The single error type for the VESPER pipeline's own (non-backend) failures.
 #[derive(Debug, Error)]
 pub enum Fault {
-    /// An async MPSC or oneshot channel was closed unexpectedly.
-    /// Analogous to VESPER losing a communication link.
-    #[error("channel closed: {0}")]
-    ChannelClosed(String),
-
-    /// A spawned Tokio task was aborted via the KillSwitch or barge-in.
-    /// This is expected during clean interruption — not always fatal.
-    #[error("task aborted: {0}")]
-    TaskAborted(String),
-
-    /// A generic error from within a pipeline stage.
-    /// Carries the stage name and a human-readable description.
-    #[error("stage error in `{stage}`: {detail}")]
-    StageError { stage: &'static str, detail: String },
-
-    /// The `Spec` contains invalid or contradictory parameters.
-    /// VESPER refuses to boot with a bad blueprint.
-    #[error("invalid blueprint config: {0}")]
+    /// The `Spec` / `EngramConfig` contains invalid parameters.
+    #[error("invalid config: {0}")]
     ConfigInvalid(String),
 
-    /// An error bubbled up from an injected trait implementation
-    /// (VAD, ASR, TTS, or LLM).  Wraps `anyhow::Error` for flexibility.
-    #[error("inference backend error: {0:#}")]
-    InferenceError(#[from] anyhow::Error),
+    /// A session lifecycle misuse (e.g. `awaken` twice).
+    #[error("session error: {0}")]
+    Session(String),
 }
 
 /// Convenience alias used throughout the pipeline.
 pub type VesperResult<T> = Result<T, Fault>;
+
+/// Context marker: the wrapped failure is transient (timeout, connection reset,
+/// HTTP 408/429/5xx) and safe to retry or fail over.
+#[derive(Debug, Clone, Copy)]
+pub struct Transient;
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("transient")
+    }
+}
+
+/// Mark `err` as transient (retry-safe).
+pub fn transient(err: impl Into<anyhow::Error>) -> anyhow::Error {
+    err.into().context(Transient)
+}
+
+/// `true` if `err` (or anything it wraps) was marked with [`transient`].
+pub fn is_transient(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Transient>().is_some()
+}
+
+/// Classify an HTTP status the standard way: 408, 429 and 5xx are transient.
+pub fn is_transient_status(status: u16) -> bool {
+    status == 408 || status == 429 || (500..=599).contains(&status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_marker_roundtrips() {
+        let e = transient(anyhow::anyhow!("503 upstream"));
+        assert!(is_transient(&e));
+        assert!(format!("{e:#}").contains("503 upstream"));
+        assert!(!is_transient(&anyhow::anyhow!("401 bad key")));
+        // survives further context layers
+        assert!(is_transient(&e.context("calling openai")));
+    }
+
+    #[test]
+    fn status_classification() {
+        assert!(is_transient_status(429) && is_transient_status(503) && is_transient_status(408));
+        assert!(!is_transient_status(400) && !is_transient_status(401) && !is_transient_status(200));
+    }
+}

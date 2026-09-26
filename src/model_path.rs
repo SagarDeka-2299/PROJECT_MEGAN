@@ -69,3 +69,13 @@ pub fn cache_dir() -> PathBuf {
     }
     std::env::temp_dir().join("vesper-models")
 }
+
+/// Expand a leading `~` / `~/` to `$HOME` (config paths are user-typed).
+pub fn expand_tilde(path: &str) -> PathBuf {
+    match (path.strip_prefix('~'), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+            PathBuf::from(home).join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(path),
+    }
+}

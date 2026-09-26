@@ -171,7 +171,13 @@ pub async fn pulse_loop(
                 };
 
                 let chunk_f32 = i16_bytes_to_f32(&raw);
-                let is_speech = vad.is_speech(&chunk_f32).await;
+                let is_speech = match vad.is_speech(&chunk_f32).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!(target: "pulse", "VAD error: {e:#}");
+                        false
+                    }
+                };
 
                 // Publish a VadFrame for every evaluated chunk so the
                 // TUI can render a live VAD lane. RMS is cheap; compute

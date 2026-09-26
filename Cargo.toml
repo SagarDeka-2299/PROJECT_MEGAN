@@ -59,11 +59,10 @@ thiserror = "1"
 anyhow    = "1"
 
 # Structured logging — every stage announces itself on its own target
-tracing            = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing = "0.1"
 
-# Zero-copy byte buffers
-bytes = "1"
+# Band-limited resampling (TTS rate → output rate, fallback TTS rate matching)
+rubato = "0.16"
 
 # Config (de)serialization — Spec is loadable from TOML
 serde = { version = "1", features = ["derive"] }

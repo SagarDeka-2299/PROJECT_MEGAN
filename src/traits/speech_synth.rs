@@ -1,38 +1,30 @@
 //! # `traits::speech_synth` — SpeechSynth (TTS interface)
 //!
-//! **SpeechSynth** is the text-to-speech interface — it converts text into
-//! spoken audio. Defined as an async trait so any TTS backend (Triton,
-//! ElevenLabs, Kokoro, etc.) can be injected.
+//! **SpeechSynth** converts one sentence of text into spoken audio.
 
 use async_trait::async_trait;
 
 /// Injectable TTS interface.
-///
-/// Implement this to plug in a real speech synthesis backend.
-/// The `synthesize` method receives a text sentence and returns
-/// a `Vec<f32>` of audio samples at the configured TTS sample rate.
 #[async_trait]
 pub trait SpeechSynth: Send + Sync + 'static {
-    /// Synthesize speech from a text sentence.
+    /// Synthesize one sentence (already split by [`Clause`]).
     ///
-    /// # Arguments
-    /// * `text` — a single sentence (already split by [`Clause`])
-    ///
-    /// # Returns
-    /// * `Ok(samples)` — normalised f32 audio at the TTS sample rate
-    /// * `Err(_)`      — backend error
+    /// Returns normalised f32 mono audio at [`Self::sample_rate_hz`].
+    /// Mark retry-safe failures with [`crate::error::transient`].
     ///
     /// [`Clause`]: crate::audio::Clause
     async fn synthesize(&self, text: &str) -> anyhow::Result<Vec<f32>>;
+
+    /// Native output rate of [`Self::synthesize`]. The pipeline resamples to
+    /// `Spec::output_sample_rate_hz` itself, so backends never resample.
+    fn sample_rate_hz(&self) -> u32;
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────
 
-/// A stub TTS that generates a short low-amplitude sine burst to simulate audio
-/// output.  Use this during development to hear the pipeline "fire" without a
-/// real TTS backend.
+/// A stub TTS that emits a short, quiet 440 Hz tone per sentence so the
+/// pipeline audibly "fires" without a real backend.
 pub struct SineSynth {
-    /// Sample rate this stub pretends to produce (matches `Spec::tts_sample_rate_hz`).
     pub sample_rate_hz: u32,
 }
 
@@ -48,15 +40,14 @@ impl SpeechSynth for SineSynth {
         if text.trim().is_empty() {
             return Ok(vec![]);
         }
-        // Produce 100 ms of very quiet pseudo-noise (deterministic, not truly random)
-        let num_samples = (self.sample_rate_hz as f32 * 0.1) as usize;
-        let samples: Vec<f32> = (0..num_samples)
-            .map(|i| {
-                // Simple 440 Hz sine wave at 5% amplitude — audible but not jarring
-                let t = i as f32 / self.sample_rate_hz as f32;
-                0.05 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
-            })
-            .collect();
-        Ok(samples)
+        let sr = self.sample_rate_hz as f32;
+        let n = (sr * 0.1) as usize;
+        Ok((0..n)
+            .map(|i| 0.05 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr).sin())
+            .collect())
+    }
+
+    fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
     }
 }

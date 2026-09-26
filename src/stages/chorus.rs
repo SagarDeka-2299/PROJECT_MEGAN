@@ -287,16 +287,12 @@ pub async fn chorus_loop(
                 }
 
                 // ── Optional resampling (placeholder identity) ──
-                let resampled = if config.tts_sample_rate_hz != config.output_sample_rate_hz {
-                    warn!(
-                        target: "chorus",
-                        tts_rate = config.tts_sample_rate_hz,
-                        out_rate = config.output_sample_rate_hz,
-                        "⚠️ sample rate mismatch — stub resampling (identity for now)"
-                    );
-                    samples
-                } else {
-                    samples
+                let resampled = match crate::audio::resample(&samples, tts.sample_rate_hz(), config.output_sample_rate_hz) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!(target: "chorus", "resample failed: {e:#}");
+                        samples
+                    }
                 };
 
                 let pcm_bytes = f32_to_i16_bytes(&resampled);

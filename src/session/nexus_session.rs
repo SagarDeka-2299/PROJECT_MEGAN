@@ -209,10 +209,7 @@ impl NexusSession {
     /// Panics if called a second time (the internal channels are consumed on first call).
     pub async fn awaken(&mut self) -> crate::error::VesperResult<()> {
         if self.tasks.is_some() {
-            return Err(crate::error::Fault::StageError {
-                stage: "NexusSession::awaken",
-                detail: "already awake".into(),
-            });
+            return Err(crate::error::Fault::Session("already awake".into()));
         }
 
         self.config.validate()?;

@@ -3963,14 +3963,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "bytes",
  "futures",
+ "rubato",
  "serde",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
