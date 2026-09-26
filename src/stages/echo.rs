@@ -1,99 +1,82 @@
-//! # Stage 9 — `echo` — Playback Output Loop
+//! # Stage 9 — `echo` — playback egress
 //!
-//! **ECHO — Egress Conversion & Handoff Output.** The final stage: the point
-//! where synthesized audio leaves the pipeline and reaches the client. In a real
-//! deployment this loop streams i16 PCM bytes to the client WebSocket / WebRTC sink.
+//! **ECHO — Egress Conversion & Handoff Output.** Cuts each synthesized
+//! segment into `output_chunk_duration_ms` PCM chunks for the consumer
+//! (Python: `tts_speech_output_accumulator`), and records in the turn's
+//! [`Ledger`](crate::stages::ledger::Ledger) when each segment becomes audible
+//! (real-time pacing + `output_latency_ms`).
 //!
-//! In this crate, `echo_loop` is deliberately thin: it forwards
-//! audio bytes from the jitter buffer channel to whatever output sink the
-//! caller provides (a `mpsc::Sender<Vec<u8>>` exposed on `NexusSession`).
-//!
-//! ## Role in Pipeline
-//! ```text
-//! audio_out_tx (from chorus) ──► echo_loop ──► output_tx (to caller / WS sink)
-//! ```
-//!
-//! ## Jitter Buffer
-//! The bounded `audio_out_tx` channel serves as the jitter buffer.
-//! `echo_loop` drains it at whatever rate the caller can accept.
-//! Natural back-pressure propagates upstream to `chorus_loop`.
+//! Output is paced to stay at most `output_lead_ms` ahead of real time, so on
+//! a barge-in only that much audio is in flight (the consumer drains it on
+//! `SessionEvent::BargeIn`). Segments from a stale epoch are dropped and a
+//! barge-in stops a segment mid-way.
 
-use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tokio::time::Instant;
+use tracing::info;
 
-use crate::interrupt::Halt;
-use crate::session::events::{emit, SessionEvent, SessionEventTx};
+use crate::audio::f32_to_i16_bytes;
+use crate::events::{Phase, SessionEvent};
+use crate::stages::chorus::Segment;
+use crate::stages::{Ctx, Shared};
 
-/// Stage 9 loop: forward buffered audio chunks to the output sink.
-///
-/// # Arguments
-/// * `audio_in_rx`  — receives i16 PCM byte chunks from [`chorus_loop`]
-/// * `output_tx`    — caller-provided sink (e.g. WebSocket frame sender)
-/// * `halt`       — shared interrupt bus
-///
-/// [`chorus_loop`]: crate::stages::chorus::chorus_loop
-pub async fn echo_loop(
-    mut audio_in_rx: mpsc::Receiver<Vec<u8>>,
-    output_tx: mpsc::Sender<Vec<u8>>,
-    halt: Arc<Halt>,
-    events_tx: Option<SessionEventTx>,
-) {
-    info!(target: "echo", "🔊 Echo loop active — VESPER speaks");
+pub struct EchoIo {
+    pub seg_rx: Shared<mpsc::Receiver<Segment>>,
+    pub output_tx: mpsc::Sender<Vec<u8>>,
+}
 
-    // Lifetime-of-session byte counter so the TUI can show "is any audio
-    // actually reaching the speaker sink at all?". Resets on session.
-    let mut total_bytes: u64 = 0;
+pub async fn echo_loop(ctx: Ctx, io: EchoIo) {
+    let spec = ctx.spec.clone();
+    let mut seg_rx = io.seg_rx.lock().await;
+    let rate = spec.output_sample_rate_hz as f64;
+    let chunk = spec.output_chunk_samples();
+    let latency = Duration::from_millis(spec.output_latency_ms as u64);
+    let lead = Duration::from_millis(spec.output_lead_ms as u64);
+    let mut audible_until = Instant::now();
+    let mut epoch_seen = ctx.halt.epoch();
+    let mut total: u64 = 0;
 
+    info!(target: "echo", "🔊 Echo online");
     loop {
-        tokio::select! {
+        let seg = tokio::select! {
             biased;
+            _ = ctx.halt.killed() => break,
+            s = seg_rx.recv() => match s { Some(s) => s, None => break },
+        };
+        let epoch = ctx.halt.epoch();
+        if epoch != epoch_seen {
+            // A barge-in cut the previous turn: nothing scheduled is playing.
+            epoch_seen = epoch;
+            audible_until = Instant::now();
+        }
+        if seg.epoch != epoch {
+            continue;
+        }
+        ctx.events.phase(Phase::Speaking);
 
-            _ = halt.kill_switch.cancelled() => {
-                info!(target: "echo", "🔇 Echo decommissioned");
-                break;
+        let start = audible_until.max(Instant::now() + latency);
+        let dur = Duration::from_secs_f64(seg.pcm.len() as f64 / rate);
+        audible_until = start + dur;
+        seg.ledger.scheduled(&seg.text, start, dur);
+
+        for (i, piece) in seg.pcm.chunks(chunk).enumerate() {
+            let due = start + Duration::from_secs_f64((i * chunk) as f64 / rate);
+            let bytes = f32_to_i16_bytes(piece);
+            let n = bytes.len();
+            tokio::select! {
+                biased;
+                _ = ctx.halt.killed() => return,
+                _ = ctx.halt.interrupted(seg.epoch) => break,
+                r = async {
+                    tokio::time::sleep_until(due.checked_sub(lead + latency).unwrap_or(due)).await;
+                    io.output_tx.send(bytes).await
+                } => if r.is_err() { return },
             }
-
-            // Diagram: handle_interruption → on_interrupt_clear_speech →
-            // playback queue. Drain any audio that hasn't been forwarded
-            // to the output sink yet so the user doesn't hear a tail of
-            // the previous reply after they've interrupted it.
-            _ = halt.barge_in.notified() => {
-                let mut drained = 0;
-                while audio_in_rx.try_recv().is_ok() { drained += 1; }
-                info!(target: "echo", drained, "⚡ BARGE-IN — drained playback queue");
-                continue;
-            }
-
-            maybe_chunk = audio_in_rx.recv() => {
-                let chunk = match maybe_chunk {
-                    Some(c) => c,
-                    None => {
-                        info!(target: "echo", "📵 audio stream ended");
-                        break;
-                    }
-                };
-
-                let bytes = chunk.len();
-                debug!(
-                    target: "echo",
-                    bytes,
-                    "🎵 forwarding audio chunk"
-                );
-
-                if output_tx.send(chunk).await.is_err() {
-                    warn!(target: "echo", "output sink closed — stopping Echo");
-                    break;
-                }
-                total_bytes = total_bytes.saturating_add(bytes as u64);
-                emit(
-                    &events_tx,
-                    SessionEvent::PlaybackQueued { bytes, total_so_far: total_bytes },
-                );
-            }
+            total += n as u64;
+            ctx.events.emit(SessionEvent::PlaybackQueued { bytes: n, total_so_far: total });
         }
     }
-
-    info!(target: "echo", "🔕 Echo silent");
+    info!(target: "echo", "🔇 Echo stopped");
 }

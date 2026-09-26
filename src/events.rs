@@ -1,0 +1,240 @@
+//! # `events` — `SessionEvent` outbound stream + phase tracking
+//!
+//! The session reports what it is doing on one **bounded** channel so a
+//! consumer (TUI, WebSocket adapter, logger) can observe transcripts, tokens,
+//! lifecycle phases and failures without reaching into stage tasks.
+//!
+//! Back-pressure policy: high-rate telemetry (VAD frames, countdowns, tokens,
+//! playback counters) is shed first when the consumer falls behind; lifecycle
+//! events keep a reserved slice of the buffer so a slow UI never misses a
+//! phase change, barge-in or error.
+
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::mpsc;
+
+/// Which condition fired the [`crate::stages::verdict`] gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatePath {
+    /// ASR done + silence timer expired.
+    Slow,
+    /// ASR done + audio and text end-of-turn detectors agree.
+    Fast,
+    /// Both at once.
+    Both,
+}
+
+impl GatePath {
+    pub fn label(self) -> &'static str {
+        match self {
+            GatePath::Slow => "slow",
+            GatePath::Fast => "fast",
+            GatePath::Both => "both",
+        }
+    }
+}
+
+/// One observable event from a running session.
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    // ── Lifecycle ──────────────────────────────────────────────────────────
+    /// Coarse phase transition (always a legal edge of [`Phase`]).
+    State(Phase),
+    /// ASR finished one utterance segment.
+    UserTranscript(String),
+    /// One streamed LLM token.
+    AssistantToken(String),
+    /// One sentence split off for synthesis.
+    AssistantSentence(String),
+    /// The user spoke over the agent; the turn was cancelled and queued audio
+    /// dropped. Consumers must flush any audio they still buffer.
+    BargeIn,
+    /// A recoverable failure (after retries/fallbacks). The session continues.
+    Error(String),
+    /// A non-fatal notice worth surfacing (e.g. TTS returned no audio).
+    Warn(String),
+    /// A provider failed and the next one in the chain took over.
+    ProviderFailover { slot: &'static str, from: usize, to: usize, reason: String },
+    /// The supervisor restarted a crashed or stalled stage.
+    StageRestarted { stage: &'static str },
+    /// The session gave up (error budget or restart budget exhausted). It is
+    /// shutting down; the consumer should end the call.
+    Fatal(String),
+
+    // ── Telemetry (sheddable) ─────────────────────────────────────────────
+    VadFrame { is_speech: bool, rms: f32 },
+    AudioEou { prob: f32, threshold: f32 },
+    AudioEouArmed { threshold: f32 },
+    TextEou { prob: f32, threshold: f32 },
+    TextEouArmed { threshold: f32 },
+    SilenceCountdown { remaining_ms: u64 },
+    AsrBusy(bool),
+    GateFired { path: GatePath },
+    LlmStreaming(bool),
+    LlmTokenCount(usize),
+    TtsActive { sentence_idx: usize, chars: usize },
+    TtsSynthesized { sentence_idx: usize, samples: usize },
+    PlaybackQueued { bytes: usize, total_so_far: u64 },
+}
+
+impl SessionEvent {
+    /// High-rate telemetry that may be dropped under back-pressure.
+    fn sheddable(&self) -> bool {
+        matches!(
+            self,
+            SessionEvent::VadFrame { .. }
+                | SessionEvent::AudioEou { .. }
+                | SessionEvent::TextEou { .. }
+                | SessionEvent::SilenceCountdown { .. }
+                | SessionEvent::AssistantToken(_)
+                | SessionEvent::LlmTokenCount(_)
+                | SessionEvent::PlaybackQueued { .. }
+                | SessionEvent::TtsActive { .. }
+                | SessionEvent::TtsSynthesized { .. }
+                | SessionEvent::AsrBusy(_)
+        )
+    }
+}
+
+/// Coarse session phase that drives consumer UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// Waiting for the user.
+    Listening,
+    /// VAD reports speech.
+    HearingUser,
+    /// The gate fired; the LLM is working.
+    Thinking,
+    /// Assistant audio is being produced / played.
+    Speaking,
+}
+
+impl Phase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Phase::Listening => "Listening",
+            Phase::HearingUser => "HearingUser",
+            Phase::Thinking => "Thinking",
+            Phase::Speaking => "Speaking",
+        }
+    }
+
+    /// The legal state graph: `Listening → HearingUser → Thinking → Speaking →
+    /// Listening`, plus barge-in returns and the gate firing straight from
+    /// `Listening` (ASR finished after the silence flush).
+    pub fn can_transition_to(self, next: Phase) -> bool {
+        use Phase::*;
+        self == next
+            || matches!(
+                (self, next),
+                (Listening, HearingUser)
+                    | (Listening, Thinking)
+                    | (HearingUser, Listening)
+                    | (HearingUser, Thinking)
+                    | (Thinking, Speaking)
+                    | (Thinking, Listening)
+                    | (Thinking, HearingUser)
+                    | (Speaking, Listening)
+                    | (Speaking, HearingUser)
+            )
+    }
+}
+
+/// Cloneable event sink shared by all stages. Also owns the single phase
+/// tracker so every phase change is validated and de-duplicated in one place.
+#[derive(Clone)]
+pub struct Events {
+    tx: mpsc::Sender<SessionEvent>,
+    reserve: usize,
+    phase: Arc<Mutex<Phase>>,
+}
+
+/// Receiver side, handed to the consumer in `SessionIo`.
+pub type SessionEventRx = mpsc::Receiver<SessionEvent>;
+
+impl Events {
+    pub fn channel(capacity: usize) -> (Self, SessionEventRx) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let events = Self {
+            tx,
+            reserve: capacity / 4,
+            phase: Arc::new(Mutex::new(Phase::Listening)),
+        };
+        (events, rx)
+    }
+
+    /// Send without blocking. Telemetry is shed when less than a quarter of
+    /// the buffer is free; lifecycle events use the reserved quarter.
+    pub fn emit(&self, ev: SessionEvent) {
+        if ev.sheddable() && self.tx.capacity() <= self.reserve {
+            return;
+        }
+        let _ = self.tx.try_send(ev);
+    }
+
+    /// Move to `next` if it is a legal, different phase; emit it once.
+    pub fn phase(&self, next: Phase) {
+        let mut cur = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if *cur != next && cur.can_transition_to(next) {
+            *cur = next;
+            drop(cur);
+            self.emit(SessionEvent::State(next));
+        }
+    }
+
+    pub fn current_phase(&self) -> Phase {
+        *self.phase.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Phase::*;
+
+    #[test]
+    fn phase_graph() {
+        assert!(Listening.can_transition_to(HearingUser));
+        assert!(HearingUser.can_transition_to(Thinking));
+        assert!(Thinking.can_transition_to(Speaking));
+        assert!(Speaking.can_transition_to(HearingUser));
+        assert!(!Listening.can_transition_to(Speaking));
+        assert!(!HearingUser.can_transition_to(Speaking));
+    }
+
+    #[tokio::test]
+    async fn phase_tracker_dedupes_and_blocks_illegal_edges() {
+        let (ev, mut rx) = Events::channel(64);
+        ev.phase(Listening); // same phase → nothing
+        ev.phase(Speaking); // illegal from Listening → nothing
+        ev.phase(HearingUser);
+        ev.phase(HearingUser);
+        drop(ev);
+        let mut got = vec![];
+        while let Some(e) = rx.recv().await {
+            got.push(format!("{e:?}"));
+        }
+        assert_eq!(got, vec!["State(HearingUser)"]);
+    }
+
+    #[tokio::test]
+    async fn telemetry_is_shed_but_lifecycle_kept_under_backpressure() {
+        let (ev, mut rx) = Events::channel(64);
+        for _ in 0..200 {
+            ev.emit(SessionEvent::VadFrame { is_speech: false, rms: 0.0 });
+        }
+        ev.emit(SessionEvent::BargeIn);
+        drop(ev);
+        let mut frames = 0;
+        let mut barge = false;
+        while let Some(e) = rx.recv().await {
+            match e {
+                SessionEvent::VadFrame { .. } => frames += 1,
+                SessionEvent::BargeIn => barge = true,
+                _ => {}
+            }
+        }
+        assert!(frames <= 48, "telemetry not shed: {frames}");
+        assert!(barge, "lifecycle event lost");
+    }
+}

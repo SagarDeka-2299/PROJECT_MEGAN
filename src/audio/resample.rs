@@ -19,6 +19,8 @@ pub struct Resampler {
     input_rate: u32,
     output_rate: u32,
     inner: Option<SincFixedIn<f32>>,
+    /// Input carried over between [`Resampler::process_chunk`] calls.
+    pending: Vec<f32>,
 }
 
 impl Resampler {
@@ -42,7 +44,7 @@ impl Resampler {
                 1,
             )?)
         };
-        Ok(Self { input_rate, output_rate, inner })
+        Ok(Self { input_rate, output_rate, inner, pending: Vec::with_capacity(CHUNK * 2) })
     }
 
     pub fn input_rate(&self) -> u32 {
@@ -87,6 +89,27 @@ impl Resampler {
     }
 }
 
+impl Resampler {
+    /// Streaming variant for live audio (e.g. mic capture in 10–20 ms chunks):
+    /// keeps filter state and leftover input between calls and appends the
+    /// resampled output to `out`. Do not mix with [`Resampler::process`] on the
+    /// same instance (that one resets state per call).
+    pub fn process_chunk(&mut self, src: &[f32], out: &mut Vec<f32>) -> Result<()> {
+        let Some(r) = self.inner.as_mut() else {
+            out.extend_from_slice(src);
+            return Ok(());
+        };
+        self.pending.extend_from_slice(src);
+        let mut used = 0;
+        while self.pending.len() - used >= CHUNK {
+            out.extend_from_slice(&r.process(&[&self.pending[used..used + CHUNK]], None)?[0]);
+            used += CHUNK;
+        }
+        self.pending.drain(..used);
+        Ok(())
+    }
+}
+
 /// One-shot convenience: resample `src` from `from` Hz to `to` Hz.
 pub fn resample(src: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
     Resampler::new(from, to)?.process(src)
@@ -114,6 +137,22 @@ mod tests {
         assert_eq!(y.len(), 8_000);
         let (ex, ey) = (crate::audio::wave::rms(&x), crate::audio::wave::rms(&y[800..7_200]));
         assert!((ex - ey).abs() < 0.05, "rms {ex} vs {ey}");
+    }
+
+    #[test]
+    fn streaming_matches_rate_over_many_small_chunks() {
+        let x = tone(48_000, 440.0, 1.0);
+        let mut r = Resampler::new(48_000, 16_000).unwrap();
+        let mut out = Vec::new();
+        for c in x.chunks(480) {
+            r.process_chunk(c, &mut out).unwrap();
+        }
+        // All but < one internal chunk of input has been converted.
+        assert!((15_600..=16_000).contains(&out.len()), "{}", out.len());
+        let mut id = Resampler::new(16_000, 16_000).unwrap();
+        let mut same = Vec::new();
+        id.process_chunk(&[0.5; 7], &mut same).unwrap();
+        assert_eq!(same, vec![0.5; 7]);
     }
 
     #[test]

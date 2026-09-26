@@ -73,8 +73,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 # ── BUILD PROFILES ───────────────────────────────────────────────────────────
 # Two-axis strategy: fast iteration in `dev`, hard-optimized + small in `release`.
 # Nothing here trades away realtime runtime perf — release keeps opt-level 3 on the
-# audio hot paths; the size/speed wins come from LTO, stripping, abort-on-panic,
-# and (separately) one-local-backend-per-slot + runtime model loading.
+# audio hot paths; the size/speed wins come from LTO, stripping, and (separately)
+# one-local-backend-per-slot + runtime model loading.
 
 [profile.dev]
 opt-level       = 0
@@ -91,5 +91,6 @@ opt-level = 2
 opt-level     = 3              # keep realtime/DSP paths fast — do NOT size-opt these
 lto           = "thin"         # smaller + faster, modest build cost
 codegen-units = 1
-panic         = "abort"        # drop unwind tables: smaller binary, slightly faster
+panic         = "unwind"       # keep unwinding: the session supervisor restarts a
+                               # panicked stage instead of the whole process dying
 strip         = true           # strip symbols from the final image

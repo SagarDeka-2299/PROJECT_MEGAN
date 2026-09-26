@@ -1,112 +1,99 @@
-//! # `interrupt::halt` — Barge-In Interrupt Bus
+//! # `interrupt::halt` — Barge-In + KillSwitch control plane
 //!
 //! ## HALT — Handler for Asynchronous Lifecycle & Termination
 //!
-//! **Halt** is the pipeline's shared control-plane bus. Any stage can trigger it
-//! to immediately cancel the active thinking and speech-generation tasks (the
-//! barge-in path), and the orchestrator uses it to tear the whole session down
-//! (the kill-switch path). It is the one place all stages watch for "stop now"
-//! signals, broadcast rather than point-to-point so a single fire reaches every
-//! consumer.
+//! Two signals every stage can observe:
 //!
-//! ## Signals
+//! | Signal       | Primitive                  | Meaning                                    |
+//! |--------------|----------------------------|--------------------------------------------|
+//! | barge-in     | `watch<u64>` epoch counter | the user spoke over the agent — drop the turn |
+//! | kill switch  | `CancellationToken`        | the session is shutting down                  |
 //!
-//! | Signal          | Type                  | Meaning                                          |
-//! |-----------------|-----------------------|--------------------------------------------------|
-//! | `barge_in`      | `tokio::sync::Notify` | User started speaking; cancel Brain + TTS now    |
-//! | `kill_switch`   | `CancellationToken`   | Entire session is shutting down (decommission)   |
+//! Barge-in is **level-triggered**: it bumps an epoch instead of pulsing a
+//! `Notify`, so a task that is busy (awaiting the LLM, a send, a TTS call) when
+//! it fires still sees it the moment it looks. Every turn and every queued
+//! audio segment is tagged with the epoch it was created in; anything tagged
+//! with an older epoch is stale and gets dropped. Nothing can be missed.
 //!
-//! ## Usage Pattern
-//!
-//! ```rust,ignore
-//! // In pulse (VAD loop), when speech is detected while TTS is active:
-//! halt.trigger_barge_in();
-//!
-//! // In oracle loop, racing LLM stream against barge-in:
-//! tokio::select! {
-//!     _ = brain_task => { /* generation complete */ }
-//!     _ = halt.barge_in.notified() => {
-//!         brain_task.abort();
-//!         halt.reset_barge_in();
-//!     }
-//! }
-//! ```
+//! A barge-in only fires while an assistant turn is *active* (from gate fire
+//! until its audio has finished playing), and at most once per turn.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use tokio::sync::Notify;
+
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-/// The barge-in interrupt bus for a single [`NexusSession`].
-///
-/// Shared (via `Arc`) across all pipeline stage tasks.  All signals are
-/// non-blocking to fire, safe to call from any async context.
-///
-/// [`NexusSession`]: crate::session::NexusSession
 #[derive(Debug)]
 pub struct Halt {
-    /// **KillSwitch** — signals full session termination.
-    ///
-    /// When cancelled, every stage loop should detect it via
-    /// `kill_switch.is_cancelled()` or `kill_switch.cancelled().await`
-    /// and exit cleanly.
-    pub kill_switch: CancellationToken,
-
-    /// **Barge-In Notify** — fires when the user speaks while the AI is talking.
-    ///
-    /// Stages that must abort on barge-in `select!` on this notifier.
-    /// After handling, call [`reset_barge_in`] to arm it again.
-    ///
-    /// [`reset_barge_in`]: Halt::reset_barge_in
-    pub barge_in: Arc<Notify>,
-
-    /// Atomic flag set `true` while a barge-in is actively being processed.
-    /// Prevents double-triggers before the pipeline has reset.
-    barge_in_active: Arc<AtomicBool>,
+    kill: CancellationToken,
+    epoch: watch::Sender<u64>,
+    assistant_active: AtomicBool,
 }
 
 impl Halt {
-    /// Create a fresh, armed `Halt` for a new session.
     pub fn new() -> Self {
         Self {
-            kill_switch: CancellationToken::new(),
-            barge_in: Arc::new(Notify::new()),
-            barge_in_active: Arc::new(AtomicBool::new(false)),
+            kill: CancellationToken::new(),
+            epoch: watch::Sender::new(0),
+            assistant_active: AtomicBool::new(false),
         }
     }
 
-    /// Fire the barge-in signal.
-    ///
-    /// Sets the `barge_in_active` flag and notifies all waiters.
-    /// Safe to call redundantly — will not double-trigger if already active.
-    pub fn trigger_barge_in(&self) {
-        if !self.barge_in_active.swap(true, Ordering::SeqCst) {
-            tracing::debug!(target: "halt", "⚡ BARGE-IN triggered");
-            self.barge_in.notify_waiters();
-        }
-    }
+    // ── Kill switch ───────────────────────────────────────────────────────
 
-    /// Reset the barge-in state after the pipeline has handled the interruption.
-    ///
-    /// Must be called by the session orchestrator after the Brain and TTS
-    /// tasks have been cleanly cancelled and queues have been flushed.
-    pub fn reset_barge_in(&self) {
-        self.barge_in_active.store(false, Ordering::SeqCst);
-        tracing::debug!(target: "halt", "🔄 BARGE-IN reset — listening again");
-    }
-
-    /// Returns `true` if a barge-in is currently being processed.
-    #[inline]
-    pub fn is_barge_in_active(&self) -> bool {
-        self.barge_in_active.load(Ordering::SeqCst)
-    }
-
-    /// Trigger the KillSwitch — initiate full session shutdown.
-    ///
-    /// All tasks `select!`-ing on `kill_switch.cancelled()` will unblock.
+    /// Begin full session shutdown.
     pub fn decommission(&self) {
         tracing::info!(target: "halt", "🔴 KillSwitch activated — session decommissioning");
-        self.kill_switch.cancel();
+        self.kill.cancel();
+    }
+
+    pub fn is_killed(&self) -> bool {
+        self.kill.is_cancelled()
+    }
+
+    /// Resolves once the session is shutting down.
+    pub async fn killed(&self) {
+        self.kill.cancelled().await
+    }
+
+    // ── Barge-in ──────────────────────────────────────────────────────────
+
+    /// Current barge-in epoch. Stamp new turns / segments with it.
+    pub fn epoch(&self) -> u64 {
+        *self.epoch.borrow()
+    }
+
+    /// Mark an assistant turn as active (called when the gate fires).
+    pub fn begin_turn(&self) {
+        self.assistant_active.store(true, Ordering::SeqCst);
+    }
+
+    /// Mark the active turn as finished (its audio has played out).
+    pub fn end_turn(&self) {
+        self.assistant_active.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_turn_active(&self) -> bool {
+        self.assistant_active.load(Ordering::SeqCst)
+    }
+
+    /// User speech detected. If an assistant turn is active, cancel it by
+    /// bumping the epoch. Returns `true` only for the call that fired.
+    pub fn barge_in(&self) -> bool {
+        if self.assistant_active.swap(false, Ordering::SeqCst) {
+            self.epoch.send_modify(|e| *e += 1);
+            tracing::debug!(target: "halt", epoch = self.epoch(), "⚡ BARGE-IN");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resolves once the epoch differs from `since` (i.e. a barge-in happened
+    /// after the caller stamped `since`). Resolves immediately if it already has.
+    pub async fn interrupted(&self, since: u64) {
+        let mut rx = self.epoch.subscribe();
+        let _ = rx.wait_for(|e| *e != since).await;
     }
 }
 
@@ -116,48 +103,39 @@ impl Default for Halt {
     }
 }
 
-// ── Unit Tests ────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
-    fn barge_in_sets_active_flag() {
-        let proto = Halt::new();
-        assert!(!proto.is_barge_in_active());
-        proto.trigger_barge_in();
-        assert!(proto.is_barge_in_active());
-    }
-
-    #[test]
-    fn reset_clears_active_flag() {
-        let proto = Halt::new();
-        proto.trigger_barge_in();
-        proto.reset_barge_in();
-        assert!(!proto.is_barge_in_active());
-    }
-
-    #[test]
-    fn kill_switch_propagates() {
-        let proto = Halt::new();
-        let child = proto.kill_switch.child_token();
-        assert!(!child.is_cancelled());
-        proto.decommission();
-        assert!(child.is_cancelled());
+    fn barge_in_only_fires_during_an_active_turn_and_once() {
+        let h = Halt::new();
+        assert!(!h.barge_in(), "no turn active");
+        h.begin_turn();
+        assert!(h.barge_in());
+        assert!(!h.barge_in(), "second speech frame must not re-fire");
+        assert_eq!(h.epoch(), 1);
     }
 
     #[tokio::test]
-    async fn barge_in_notify_wakes_waiter() {
-        let proto = Arc::new(Halt::new());
-        let clone = proto.clone();
+    async fn interruption_is_level_triggered() {
+        // The waiter subscribes AFTER the barge-in fired — it must still see it.
+        let h = Arc::new(Halt::new());
+        let stamp = h.epoch();
+        h.begin_turn();
+        h.barge_in();
+        tokio::time::timeout(Duration::from_millis(100), h.interrupted(stamp))
+            .await
+            .expect("late observer missed the barge-in");
+    }
 
-        let waiter = tokio::spawn(async move {
-            clone.barge_in.notified().await;
-        });
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-        proto.trigger_barge_in();
-        waiter.await.expect("waiter should complete");
+    #[tokio::test]
+    async fn kill_switch_propagates() {
+        let h = Halt::new();
+        h.decommission();
+        assert!(h.is_killed());
+        tokio::time::timeout(Duration::from_millis(100), h.killed()).await.unwrap();
     }
 }

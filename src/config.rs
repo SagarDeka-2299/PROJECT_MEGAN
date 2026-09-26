@@ -1,205 +1,279 @@
 //! # `config` — Spec
 //!
-//! **SPEC — System Parameter & Endpointing Configuration.** Captures every
-//! tunable parameter of the cascade pipeline so callers have a single, validated
-//! configuration surface rather than scattered magic numbers. Must validate
-//! before a session can be awakened.
+//! **SPEC — System Parameter & Endpointing Configuration.** Every tunable of
+//! the cascade in one validated place. A session refuses to awaken on an
+//! invalid Spec, so no stage ever has to defend against nonsense values.
 
-/// Pipeline-wide configuration for a single [`crate::session::NexusSession`].
+use std::time::Duration;
+
+use crate::error::{Fault, VesperResult};
+
+/// Pipeline-wide configuration for one [`crate::session::NexusSession`].
 ///
-/// All sample rates are in **Hz** (samples per second).
-/// All durations are in **milliseconds** unless noted.
-///
-/// # Example
-/// ```rust
-/// use vesper::config::Spec;
-/// let cfg = Spec::default();
-/// ```
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-#[serde(default)]
+/// Sample rates are in Hz, durations in milliseconds.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Spec {
     // ── Audio I/O ─────────────────────────────────────────────────────────
-
-    /// Sample rate of raw PCM arriving from the client microphone.
-    /// VESPER's ear drums are calibrated to this rate.
+    /// Rate of the i16 mono PCM pushed into `SessionIo::input_tx`.
     pub input_sample_rate_hz: u32,
-
-    /// Native sample rate of the TTS engine output.
-    /// VESPER's vocal cords vibrate at this frequency.
-    pub tts_sample_rate_hz: u32,
-
-    /// Target output sample rate for audio sent back to the client.
-    /// Resampling is performed in the [`crate::stages::echo`] stage if
-    /// `tts_sample_rate_hz != output_sample_rate_hz`.
+    /// Rate of the i16 mono PCM delivered on `SessionIo::output_rx`
+    /// (TTS audio is resampled to it).
     pub output_sample_rate_hz: u32,
-
-    // ── Chunk Sizes ────────────────────────────────────────────────────────
-
-    /// Duration (ms) of each fixed-size chunk fed to the VAD model.
-    /// Silero VAD typically uses 30 ms.
+    /// Size of each fixed chunk fed to the VAD.
     pub vad_chunk_duration_ms: u32,
-
-    /// Maximum duration (ms) of a speech segment accumulated before forcing
-    /// an ASR flush.  Guards against infinite accumulation on continuous speech.
+    /// Longest speech segment before a forced ASR flush.
     pub asr_chunk_duration_ms: u32,
-
-    /// Duration (ms) of each fixed-size chunk sent to the output sink.
-    /// Controls jitter buffer granularity.
+    /// Size of each PCM chunk handed to the output sink. Small chunks keep the
+    /// consumer's buffer shallow so a barge-in silences the agent quickly.
     pub output_chunk_duration_ms: u32,
+    /// Extra delay between handing audio to the sink and it being audible
+    /// (device buffer). Calibrates the heard-prefix estimate on barge-in.
+    pub output_latency_ms: u32,
+    /// How far ahead of real time audio is handed to the sink. Bounds what is
+    /// still in flight when the user barges in.
+    pub output_lead_ms: u32,
 
-    // ── Timing ────────────────────────────────────────────────────────────
-
-    /// Silence duration (ms) after the last speech chunk before the
-    /// [`crate::stages::pulse`] flushes the audio accumulator and
-    /// signals end-of-utterance.  600 ms is the original Python value.
+    // ── Endpointing ───────────────────────────────────────────────────────
+    /// Silence after the last speech frame that ends an utterance.
     pub silence_timeout_ms: u64,
+    /// ISO-639-1 language code for the text turn detector.
+    pub language: String,
+    /// Audio end-of-turn probability that counts as "done" (fast path).
+    pub audio_eou_threshold: f32,
+    /// Rolling speech window fed to the audio turn detector.
+    pub audio_eou_window_ms: u32,
+    /// Cadence of audio turn-detector runs while the user speaks.
+    pub audio_eou_run_interval_ms: u32,
+    /// Skip the text turn detector below this transcript length (chars).
+    pub text_eou_min_chars: usize,
 
-    // ── Sentence Splitting (Clause) ───────────────────────────────────
-
-    /// Minimum number of characters accumulated before [`crate::audio::Clause`]
-    /// will emit a sentence on punctuation.  Prevents tiny TTS calls.
+    // ── Sentence splitting + TTS coalescing ───────────────────────────────
+    /// Minimum sentence length (bytes) before punctuation may split.
     pub str_accumulator_min_len: usize,
-
-    /// Hard cap: if no punctuation is found by this length the filter emits
-    /// at the nearest word boundary.  Prevents huge TTS chunks.
-    /// Corresponds to improvement §7.3 in ARCHITECTURE.md.
+    /// Hard split length (bytes) when no punctuation arrives.
     pub str_accumulator_max_len: usize,
-
-    // ── TTS Coalescer ─────────────────────────────────────────────────────
-
-    /// Hard cap (chars) on one coalesced TTS segment. The
-    /// [`crate::stages::chorus`] loop merges short sentences arriving
-    /// back-to-back while a previous synthesis is in flight — but never
-    /// produces a single `synthesize()` call wider than this. Must be
-    /// `>= str_accumulator_max_len` (validated). Defaults to **300**.
+    /// Widest coalesced TTS request (bytes); `>= str_accumulator_max_len`.
     pub tts_max_segment_chars: usize,
 
-    // ── Back-Pressure ─────────────────────────────────────────────────────
-
-    /// Bounded capacity of the [`crate::stages::oracle`] → TTS text channel.
-    /// When full, `oracle_loop` naturally back-pressures the LLM read loop.
+    // ── Back-pressure ─────────────────────────────────────────────────────
+    /// Sentences buffered between the LLM and TTS for one turn.
     pub text_queue_capacity: usize,
-
-    /// Bounded capacity of the [`crate::stages::chorus`] → output audio channel.
-    /// When full, `chorus_loop` naturally back-pressures TTS.
-    /// Corresponds to improvement §7.6 in ARCHITECTURE.md.
+    /// Synthesized sentences buffered between TTS and playback.
     pub audio_out_queue_capacity: usize,
+    /// Output PCM chunks buffered towards the consumer.
+    pub output_queue_capacity: usize,
+    /// Observability events buffered towards the consumer. High-rate telemetry
+    /// is shed first when the consumer falls behind; lifecycle events are kept.
+    pub event_queue_capacity: usize,
 
-    // ── Turn Detection (audio + text fast path) ───────────────────────────
+    // ── Resilience (per-call deadlines, retries, failover) ────────────────
+    /// Deadline for one VAD call.
+    pub vad_timeout_ms: u64,
+    /// Deadline for one ASR call.
+    pub stt_timeout_ms: u64,
+    /// Deadline from request to first LLM token.
+    pub llm_first_token_timeout_ms: u64,
+    /// Longest silence between two LLM tokens before the stream is failed.
+    pub llm_stall_timeout_ms: u64,
+    /// Deadline for one TTS call.
+    pub tts_timeout_ms: u64,
+    /// Deadline for one end-of-turn detector call.
+    pub eou_timeout_ms: u64,
+    /// Extra attempts for a transient failure (per provider).
+    pub retry_attempts: u32,
+    /// Pause between retry attempts.
+    pub retry_backoff_ms: u64,
+    /// How long a failed provider is skipped before it is tried again.
+    pub provider_cooldown_ms: u64,
 
-    /// ISO-639-1 language code passed to the text turn detector and used to
-    /// select its per-language threshold. Defaults to `"en"`.
-    pub language: String,
-
-    /// Probability above which the audio turn detector counts as "user ended
-    /// their turn". `pipecat-ai/smart-turn-v3` returns calibrated probabilities
-    /// in `[0, 1]`; 0.7 is the documented default.
-    pub audio_eou_threshold: f32,
-
-    /// Rolling window of speech audio (ms) fed to the audio turn detector each
-    /// time it runs. `smart-turn-v3` accepts up to 8 000 ms; 2 000 ms is the
-    /// sweet spot between latency and accuracy.
-    pub audio_eou_window_ms: u32,
-
-    /// How often (ms) [`crate::stages::pulse`] runs the audio turn
-    /// detector while the user has been speaking. Lower = faster fast-path
-    /// firing, but more CPU. 200 ms ≫ smart-turn-v3's ~15 ms inference.
-    pub audio_eou_run_interval_ms: u32,
-
-    /// Skip the text turn detector if the current transcript is shorter than
-    /// this many characters. Avoids spurious calls on partial single-word
-    /// transcripts where the language model has nothing to grip on.
-    pub text_eou_min_chars: usize,
+    // ── Supervision ───────────────────────────────────────────────────────
+    /// Longest a cancelled turn may take to tear down after a barge-in.
+    pub bargein_teardown_timeout_ms: u64,
+    /// Longest a stage may stay busy on one item before the watchdog restarts it.
+    pub stage_stall_timeout_ms: u64,
+    /// Watchdog scan interval.
+    pub watchdog_interval_ms: u64,
+    /// Restarts allowed per stage within `stage_restart_window_ms`.
+    pub max_stage_restarts: u32,
+    pub stage_restart_window_ms: u64,
+    /// Consecutive failed turns (after all retries/fallbacks) before the
+    /// session gives up with `SessionEvent::Fatal`.
+    pub max_consecutive_failures: u32,
 }
 
 impl Default for Spec {
     fn default() -> Self {
         Self {
-            input_sample_rate_hz:     16_000,
-            tts_sample_rate_hz:       22_050,
-            output_sample_rate_hz:    16_000,
-            vad_chunk_duration_ms:    30,
-            asr_chunk_duration_ms:    30_000,   // 30 s max utterance
+            input_sample_rate_hz: 16_000,
+            output_sample_rate_hz: 16_000,
+            vad_chunk_duration_ms: 30,
+            asr_chunk_duration_ms: 30_000,
             output_chunk_duration_ms: 20,
-            silence_timeout_ms:       600,
-            str_accumulator_min_len:  20,
-            str_accumulator_max_len:  150,
-            tts_max_segment_chars:    300,
-            text_queue_capacity:      32,
-            audio_out_queue_capacity: 64,
-            language:                  "en".to_string(),
-            audio_eou_threshold:       0.7,
-            audio_eou_window_ms:       2_000,
+            output_latency_ms: 0,
+            output_lead_ms: 200,
+
+            silence_timeout_ms: 600,
+            language: "en".to_string(),
+            audio_eou_threshold: 0.7,
+            audio_eou_window_ms: 2_000,
             audio_eou_run_interval_ms: 200,
-            text_eou_min_chars:        4,
+            text_eou_min_chars: 4,
+
+            str_accumulator_min_len: 20,
+            str_accumulator_max_len: 150,
+            tts_max_segment_chars: 300,
+
+            text_queue_capacity: 32,
+            audio_out_queue_capacity: 16,
+            output_queue_capacity: 64,
+            event_queue_capacity: 4_096,
+
+            vad_timeout_ms: 250,
+            stt_timeout_ms: 10_000,
+            llm_first_token_timeout_ms: 10_000,
+            llm_stall_timeout_ms: 5_000,
+            tts_timeout_ms: 10_000,
+            eou_timeout_ms: 1_000,
+            retry_attempts: 1,
+            retry_backoff_ms: 150,
+            provider_cooldown_ms: 30_000,
+
+            bargein_teardown_timeout_ms: 2_000,
+            stage_stall_timeout_ms: 60_000,
+            watchdog_interval_ms: 1_000,
+            max_stage_restarts: 3,
+            stage_restart_window_ms: 60_000,
+            max_consecutive_failures: 3,
         }
     }
 }
 
 impl Spec {
-    /// Returns the number of **bytes** (i16 = 2 bytes per sample) that one
-    /// VAD chunk contains.
-    #[inline]
+    /// Bytes (i16) in one VAD chunk.
     pub fn vad_chunk_bytes(&self) -> usize {
-        (self.input_sample_rate_hz as usize
-            * self.vad_chunk_duration_ms as usize
-            / 1000)
-            * 2  // 2 bytes per i16 sample
+        self.input_sample_rate_hz as usize * self.vad_chunk_duration_ms as usize / 1000 * 2
     }
 
-    /// Returns the number of **f32 samples** that one ASR audio segment may hold.
-    #[inline]
+    /// Samples in the longest ASR segment.
     pub fn asr_chunk_samples(&self) -> usize {
-        self.input_sample_rate_hz as usize
-            * self.asr_chunk_duration_ms as usize
-            / 1000
+        self.input_sample_rate_hz as usize * self.asr_chunk_duration_ms as usize / 1000
     }
 
-    /// Returns the number of **bytes** (i16) that one output chunk contains.
-    #[inline]
-    pub fn output_chunk_bytes(&self) -> usize {
-        (self.output_sample_rate_hz as usize
-            * self.output_chunk_duration_ms as usize
-            / 1000)
-            * 2
+    /// Samples in one output chunk.
+    pub fn output_chunk_samples(&self) -> usize {
+        self.output_sample_rate_hz as usize * self.output_chunk_duration_ms as usize / 1000
     }
 
-    /// Validate the blueprint.  Returns `Err` if any parameter is obviously wrong.
-    pub fn validate(&self) -> crate::error::VesperResult<()> {
-        use crate::error::Fault;
+    pub(crate) fn ms(v: u64) -> Duration {
+        Duration::from_millis(v)
+    }
 
-        if self.input_sample_rate_hz == 0 {
-            return Err(Fault::ConfigInvalid(
-                "input_sample_rate_hz must be > 0".into(),
-            ));
+    /// Reject any value that would make a stage misbehave.
+    pub fn validate(&self) -> VesperResult<()> {
+        let bad = |m: &str| Err(Fault::ConfigInvalid(m.to_string()));
+        if self.input_sample_rate_hz < 8_000 || self.output_sample_rate_hz < 8_000 {
+            return bad("input/output_sample_rate_hz must be >= 8000");
         }
-        if self.str_accumulator_min_len >= self.str_accumulator_max_len {
-            return Err(Fault::ConfigInvalid(
-                "str_accumulator_min_len must be < str_accumulator_max_len".into(),
-            ));
+        if self.vad_chunk_bytes() == 0 {
+            return bad("vad_chunk_duration_ms too small for input_sample_rate_hz");
         }
-        if self.tts_max_segment_chars < self.str_accumulator_max_len {
-            return Err(Fault::ConfigInvalid(
-                "tts_max_segment_chars must be >= str_accumulator_max_len \
-                 (the coalescer can never produce a segment narrower than the \
-                 sentence splitter's own hard cap)".into(),
-            ));
+        if self.asr_chunk_samples() < self.vad_chunk_bytes() / 2 {
+            return bad("asr_chunk_duration_ms must be >= vad_chunk_duration_ms");
+        }
+        if self.output_chunk_samples() == 0 {
+            return bad("output_chunk_duration_ms too small for output_sample_rate_hz");
+        }
+        if self.output_lead_ms < self.output_chunk_duration_ms {
+            return bad("output_lead_ms must be >= output_chunk_duration_ms");
         }
         if self.silence_timeout_ms == 0 {
-            return Err(Fault::ConfigInvalid(
-                "silence_timeout_ms must be > 0".into(),
-            ));
+            return bad("silence_timeout_ms must be > 0");
         }
         if !(0.0..=1.0).contains(&self.audio_eou_threshold) {
-            return Err(Fault::ConfigInvalid(
-                "audio_eou_threshold must be in [0.0, 1.0]".into(),
-            ));
+            return bad("audio_eou_threshold must be in [0.0, 1.0]");
         }
         if self.audio_eou_window_ms == 0 || self.audio_eou_run_interval_ms == 0 {
-            return Err(Fault::ConfigInvalid(
-                "audio_eou_window_ms and audio_eou_run_interval_ms must be > 0".into(),
-            ));
+            return bad("audio_eou_window_ms and audio_eou_run_interval_ms must be > 0");
+        }
+        if self.str_accumulator_min_len >= self.str_accumulator_max_len {
+            return bad("str_accumulator_min_len must be < str_accumulator_max_len");
+        }
+        if self.tts_max_segment_chars < self.str_accumulator_max_len {
+            return bad("tts_max_segment_chars must be >= str_accumulator_max_len");
+        }
+        if self.text_queue_capacity == 0
+            || self.audio_out_queue_capacity == 0
+            || self.output_queue_capacity == 0
+            || self.event_queue_capacity < 64
+        {
+            return bad("queue capacities must be > 0 (event_queue_capacity >= 64)");
+        }
+        let deadlines = [
+            self.vad_timeout_ms,
+            self.stt_timeout_ms,
+            self.llm_first_token_timeout_ms,
+            self.llm_stall_timeout_ms,
+            self.tts_timeout_ms,
+            self.eou_timeout_ms,
+            self.bargein_teardown_timeout_ms,
+            self.watchdog_interval_ms,
+            self.stage_restart_window_ms,
+        ];
+        if deadlines.contains(&0) {
+            return bad("timeouts and intervals must be > 0");
+        }
+        if self.stage_stall_timeout_ms <= self.longest_call_ms() {
+            return bad(
+                "stage_stall_timeout_ms must exceed the longest guarded call \
+                 ((retry_attempts+1) × the largest per-call timeout)",
+            );
+        }
+        if self.max_consecutive_failures == 0 {
+            return bad("max_consecutive_failures must be > 0");
         }
         Ok(())
+    }
+
+    /// Worst-case time one provider call may legitimately take, retries included.
+    fn longest_call_ms(&self) -> u64 {
+        let per_call = [self.stt_timeout_ms, self.tts_timeout_ms, self.llm_first_token_timeout_ms]
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+        (per_call + self.retry_backoff_ms) * (self.retry_attempts as u64 + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_is_valid() {
+        Spec::default().validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_values_that_would_panic_stages() {
+        for broken in [
+            Spec { vad_chunk_duration_ms: 0, ..Spec::default() },
+            Spec { text_queue_capacity: 0, ..Spec::default() },
+            Spec { output_queue_capacity: 0, ..Spec::default() },
+            Spec { str_accumulator_min_len: 200, ..Spec::default() },
+            Spec { stt_timeout_ms: 0, ..Spec::default() },
+            Spec { stage_stall_timeout_ms: 1_000, ..Spec::default() },
+        ] {
+            assert!(broken.validate().is_err(), "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        use serde::de::value::{Error, MapDeserializer};
+        use serde::Deserialize;
+        let typo = [("silence_timeout_mss", 5u64)];
+        let r: Result<Spec, Error> = Spec::deserialize(MapDeserializer::new(typo.into_iter()));
+        assert!(r.is_err());
     }
 }

@@ -1,88 +1,36 @@
-//! # Stage 0 — `frame` — Input Ingestion
+//! # Stage 0 — `frame` — input ingestion
 //!
-//! **Frame** is VESPER's first sensory interface: raw i16 PCM bytes from the
-//! client (WebSocket / WebRTC) arrive in arbitrary-sized chunks and must be
-//! normalised into fixed-size chunks before the VAD can process them.
-//!
-//! ## Role in Pipeline
-//! ```text
-//! [Client PCM bytes] ──► frame_loop ──► fixed VAD chunks ──► pulse_loop
-//! ```
-//!
-//! ## Rust Mapping
-//! - Receives `Vec<u8>` chunks from `input_rx` (unbounded MPSC from WebSocket handler)
-//! - Uses [`AudioAccumulator`] to normalise chunk sizes
-//! - Sends fixed-size chunks to `vad_chunk_tx`
-//! - Exits cleanly when `kill_switch` is cancelled or `input_rx` is closed
-
-use std::sync::Arc;
+//! Raw i16 PCM arrives in arbitrary-sized chunks; Frame re-cuts it into the
+//! fixed VAD-sized f32 chunks Pulse expects (Python: `input_to_vad_chunk_accumulator`).
 
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::info;
 
-use crate::audio::AudioAccumulator;
-use crate::config::Spec;
-use crate::interrupt::Halt;
+use crate::audio::{i16_bytes_to_f32, AudioAccumulator};
+use crate::stages::{Ctx, Shared};
 
-/// Stage 0 loop: normalise raw PCM bytes into fixed VAD-sized chunks.
-///
-/// # Arguments
-/// * `input_rx`    — receives arbitrary-size raw i16 PCM byte chunks from the client
-/// * `vad_chunk_tx` — sends fixed-size chunks to [`pulse_loop`]
-/// * `halt`      — shared interrupt bus (used only for kill_switch here)
-/// * `config`      — pipeline configuration
-///
-/// [`pulse_loop`]: crate::stages::pulse::pulse_loop
-pub async fn frame_loop(
-    mut input_rx: mpsc::Receiver<Vec<u8>>,
-    vad_chunk_tx: mpsc::Sender<Vec<u8>>,
-    halt: Arc<Halt>,
-    config: Arc<Spec>,
-) {
-    info!(target: "frame", "👂 Frame awakened — awaiting PCM input");
-
-    let mut acc = AudioAccumulator::new(config.vad_chunk_bytes());
-
+pub async fn frame_loop(ctx: Ctx, input_rx: Shared<mpsc::Receiver<Vec<u8>>>, vad_tx: mpsc::Sender<Vec<f32>>) {
+    let mut input_rx = input_rx.lock().await;
+    let mut acc = AudioAccumulator::new(ctx.spec.vad_chunk_bytes());
+    info!(target: "frame", "👂 Frame online");
     loop {
-        tokio::select! {
-            // ── Clean shutdown ─────────────────────────────────────────────
-            _ = halt.kill_switch.cancelled() => {
-                info!(target: "frame", "🔇 Frame decommissioned (KillSwitch)");
-                break;
+        let raw = tokio::select! {
+            biased;
+            _ = ctx.halt.killed() => break,
+            raw = input_rx.recv() => raw,
+        };
+        let Some(raw) = raw else {
+            // Input closed: flush the zero-padded remainder, then end.
+            if let Some(last) = acc.flush() {
+                let _ = vad_tx.send(i16_bytes_to_f32(&last)).await;
             }
-
-            // ── New audio bytes from client ────────────────────────────────
-            maybe_chunk = input_rx.recv() => {
-                match maybe_chunk {
-                    None => {
-                        // Sender dropped — session disconnected
-                        info!(target: "frame", "📵 Input stream closed — flushing Frame");
-                        // Flush any remaining buffered audio
-                        if let Some(final_chunk) = acc.flush() {
-                            if vad_chunk_tx.send(final_chunk).await.is_err() {
-                                warn!(target: "frame", "VAD channel closed during flush");
-                            }
-                        }
-                        break;
-                    }
-                    Some(raw_bytes) => {
-                        debug!(
-                            target: "frame",
-                            bytes = raw_bytes.len(),
-                            "🎙️ received PCM chunk"
-                        );
-
-                        // Push into accumulator; may emit ≥0 full VAD chunks
-                        let ready_chunks = acc.push(&raw_bytes);
-                        for chunk in ready_chunks {
-                            if vad_chunk_tx.send(chunk).await.is_err() {
-                                warn!(target: "frame", "VAD channel closed — stopping Frame");
-                                return;
-                            }
-                        }
-                    }
-                }
+            break;
+        };
+        for chunk in acc.push(&raw) {
+            if vad_tx.send(i16_bytes_to_f32(&chunk)).await.is_err() {
+                return;
             }
         }
     }
+    info!(target: "frame", "🔇 Frame stopped");
 }

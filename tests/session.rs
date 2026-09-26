@@ -1,0 +1,238 @@
+//! End-to-end orchestration tests: real session, stub backends, real time.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::time::{sleep, Instant};
+use vesper::memory::{EngramConfig, EngramHandle};
+use vesper::traits::*;
+use vesper::{Backends, NexusSession, SessionEvent, SessionIo, Spec};
+
+fn spec() -> Spec {
+    Spec {
+        silence_timeout_ms: 120,
+        stt_timeout_ms: 500,
+        tts_timeout_ms: 500,
+        llm_first_token_timeout_ms: 500,
+        llm_stall_timeout_ms: 500,
+        retry_backoff_ms: 5,
+        stage_stall_timeout_ms: 5_000,
+        ..Spec::default()
+    }
+}
+
+/// `ms` of 16 kHz i16 PCM at the given amplitude.
+fn pcm(ms: usize, amp: f32) -> Vec<u8> {
+    let n = 16 * ms;
+    (0..n).flat_map(|i| (((amp * (i as f32 * 0.3).sin()) * 32767.0) as i16).to_le_bytes()).collect()
+}
+
+async fn say(io: &SessionIo, speech_ms: usize) {
+    for _ in 0..speech_ms / 30 {
+        let _ = io.input_tx.send(pcm(30, 0.3)).await;
+        sleep(Duration::from_millis(30)).await;
+    }
+}
+
+async fn silence(io: &SessionIo, ms: usize) {
+    for _ in 0..ms / 30 {
+        let _ = io.input_tx.send(pcm(30, 0.0)).await;
+        sleep(Duration::from_millis(30)).await;
+    }
+}
+
+/// Drain output + events concurrently while `f` drives the mic.
+struct Rig {
+    session: NexusSession,
+    io: SessionIo,
+    memory: EngramHandle,
+}
+
+fn start(stt: Arc<dyn SpeechDecoder>, llm: Vec<Arc<dyn ThinkingEngine>>, tts: Arc<dyn SpeechSynth>, spec: Spec) -> Rig {
+    let memory = EngramHandle::spawn(EngramConfig::default(), llm[0].clone()).unwrap();
+    let backends = Backends { vad: Arc::new(EnergyVad::default()), stt: vec![stt], llm, tts: vec![tts], audio_eou: None, text_eou: None };
+    let (session, io) = NexusSession::awaken(spec, backends, memory.clone()).unwrap();
+    Rig { session, io, memory }
+}
+
+enum Item {
+    Event(SessionEvent),
+    Audio(usize),
+}
+
+/// Record events and speaker output, in arrival order, for `dur` while the
+/// mic plays silence.
+async fn timeline(rig: &mut Rig, dur: Duration) -> Vec<Item> {
+    let end = Instant::now() + dur;
+    let mut items = vec![];
+    while Instant::now() < end {
+        let _ = rig.io.input_tx.try_send(pcm(30, 0.0));
+        let tick = sleep(Duration::from_millis(30));
+        tokio::pin!(tick);
+        loop {
+            tokio::select! {
+                Some(e) = rig.io.events_rx.recv() => items.push(Item::Event(e)),
+                Some(b) = rig.io.output_rx.recv() => items.push(Item::Audio(b.len())),
+                _ = &mut tick => break,
+            }
+        }
+    }
+    items
+}
+
+async fn run_for(rig: &mut Rig, dur: Duration) -> (Vec<SessionEvent>, usize) {
+    let (mut events, mut bytes) = (vec![], 0);
+    for item in timeline(rig, dur).await {
+        match item {
+            Item::Event(e) => events.push(e),
+            Item::Audio(n) => bytes += n,
+        }
+    }
+    (events, bytes)
+}
+
+struct Words(&'static str);
+#[async_trait]
+impl SpeechDecoder for Words {
+    async fn transcribe(&self, _: &[f32]) -> anyhow::Result<Option<String>> {
+        Ok(Some(self.0.to_string()))
+    }
+}
+
+/// TTS producing `secs` of quiet tone per sentence.
+struct LongTone(f32);
+#[async_trait]
+impl SpeechSynth for LongTone {
+    async fn synthesize(&self, _: &str) -> anyhow::Result<Vec<f32>> {
+        Ok(vec![0.01; (16_000.0 * self.0) as usize])
+    }
+    fn sample_rate_hz(&self) -> u32 {
+        16_000
+    }
+}
+
+#[tokio::test]
+async fn golden_path_hears_thinks_speaks_and_remembers() {
+    let mut rig = start(Arc::new(Words("what time is it")), vec![Arc::new(EchoLlm)], Arc::new(LongTone(0.1)), spec());
+    say(&rig.io, 300).await;
+    let (events, bytes) = run_for(&mut rig, Duration::from_millis(2_500)).await;
+    let names: Vec<String> = events.iter().map(|e| format!("{e:?}")).collect();
+    let pos = |needle: &str| names.iter().position(|n| n.starts_with(needle)).unwrap_or_else(|| panic!("no {needle} in {names:#?}"));
+    assert!(pos("UserTranscript") < pos("GateFired"));
+    assert!(pos("GateFired") < pos("State(Thinking)"));
+    assert!(pos("State(Thinking)") < pos("State(Speaking)"));
+    assert!(names.iter().rposition(|n| n == "State(Listening)").unwrap() > pos("State(Speaking)"), "never returned to Listening");
+    assert!(bytes > 0, "no audio reached the speaker");
+    assert!(!names.iter().any(|n| n.starts_with("Error") || n.starts_with("Fatal")), "{names:#?}");
+
+    let prompt = rig.memory.compose("next").await;
+    assert_eq!(prompt.messages[0].content, "what time is it");
+    assert!(prompt.messages[1].content.starts_with("I am VESPER"), "{:?}", prompt.messages);
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn barge_in_stops_audio_and_records_only_the_heard_prefix() {
+    // Each sentence is its own 1.5 s segment (no coalescing), so the reply
+    // takes several seconds to play.
+    let s = Spec { str_accumulator_min_len: 5, str_accumulator_max_len: 40, tts_max_segment_chars: 40, ..spec() };
+    let mut rig = start(Arc::new(Words("tell me a story")), vec![Arc::new(EchoLlm)], Arc::new(LongTone(1.5)), s);
+    say(&rig.io, 300).await;
+    let (events, bytes_before) = run_for(&mut rig, Duration::from_millis(1_500)).await;
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::State(vesper::Phase::Speaking))), "never started speaking");
+    assert!(bytes_before > 0);
+
+    // User interrupts mid-reply (the interruption itself becomes the next turn).
+    say(&rig.io, 150).await;
+    let items = timeline(&mut rig, Duration::from_millis(800)).await;
+    let barge = items.iter().position(|i| matches!(i, Item::Event(SessionEvent::BargeIn))).expect("no BargeIn");
+    let next_turn = items[barge..].iter().position(|i| matches!(i, Item::Event(SessionEvent::GateFired { .. }))).map_or(items.len(), |p| barge + p);
+    let leaked: usize = items[barge..next_turn].iter().map(|i| if let Item::Audio(n) = i { *n } else { 0 }).sum();
+    // Only the paced lead (~200 ms ≈ 6.4 kB) may still be in flight.
+    assert!(leaked <= 8_000, "old reply kept playing after barge-in: {leaked} bytes");
+
+    let prompt = rig.memory.compose("go on").await;
+    let heard = &prompt.messages[1].content;
+    assert!(heard.starts_with("I am VESPER"), "{:?}", prompt.messages);
+    assert!(!heard.contains("How can I help"), "unheard text stored as spoken: {heard}");
+    assert!(prompt.system.contains("interrupted"), "no interruption note");
+    rig.session.decommission().await;
+}
+
+struct Broken;
+#[async_trait]
+impl ThinkingEngine for Broken {
+    async fn generate(&self, _: &ChatPrompt) -> anyhow::Result<TokenStream> {
+        anyhow::bail!("401 invalid api key")
+    }
+}
+
+#[tokio::test]
+async fn failed_primary_llm_fails_over_to_the_next_provider() {
+    let mut rig = start(Arc::new(Words("hello")), vec![Arc::new(Broken), Arc::new(EchoLlm)], Arc::new(LongTone(0.1)), spec());
+    say(&rig.io, 300).await;
+    let (events, bytes) = run_for(&mut rig, Duration::from_millis(2_000)).await;
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::ProviderFailover { slot: "llm", from: 0, to: 1, .. })), "{events:#?}");
+    assert!(bytes > 0);
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn persistent_failure_exhausts_the_error_budget_and_is_fatal() {
+    let s = Spec { max_consecutive_failures: 2, ..spec() };
+    let mut rig = start(Arc::new(Words("hello")), vec![Arc::new(Broken)], Arc::new(LongTone(0.1)), s);
+    for _ in 0..2 {
+        say(&rig.io, 300).await;
+        silence(&rig.io, 300).await;
+    }
+    let (events, _) = run_for(&mut rig, Duration::from_millis(1_000)).await;
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::Fatal(_))), "{events:#?}");
+    rig.session.decommission().await;
+}
+
+/// LLM that takes a while before its first token.
+struct SlowLlm(AtomicU32);
+#[async_trait]
+impl ThinkingEngine for SlowLlm {
+    async fn generate(&self, prompt: &ChatPrompt) -> anyhow::Result<TokenStream> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst);
+        let echo = prompt.messages.last().map(|m| m.content.clone()).unwrap_or_default();
+        let first = if n == 0 { 400 } else { 0 };
+        Ok(Box::pin(futures::stream::once(async move {
+            sleep(Duration::from_millis(first)).await;
+            Ok(format!("You said: {echo}."))
+        })))
+    }
+}
+
+struct Parts(AtomicU32);
+#[async_trait]
+impl SpeechDecoder for Parts {
+    async fn transcribe(&self, _: &[f32]) -> anyhow::Result<Option<String>> {
+        Ok(Some(["book a table", "for two"][self.0.fetch_add(1, Ordering::SeqCst).min(1) as usize].to_string()))
+    }
+}
+
+#[tokio::test]
+async fn false_start_restores_the_query_and_merges_the_continuation() {
+    let llm = Arc::new(SlowLlm(AtomicU32::new(0)));
+    let mut rig = start(Arc::new(Parts(AtomicU32::new(0))), vec![llm.clone()], Arc::new(LongTone(0.1)), spec());
+    say(&rig.io, 300).await; // "book a table"
+    silence(&rig.io, 180).await; // gate fires, LLM is still thinking…
+    say(&rig.io, 300).await; // "for two" — barges in before any audio
+    let (events, _) = run_for(&mut rig, Duration::from_millis(2_000)).await;
+    let spoken: Vec<&String> = events.iter().filter_map(|e| match e { SessionEvent::AssistantSentence(s) => Some(s), _ => None }).collect();
+    assert!(spoken.iter().any(|s| s.contains("book a table for two")), "continuation not merged: {spoken:?}");
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn invalid_config_is_rejected_before_anything_starts() {
+    let memory = EngramHandle::spawn(EngramConfig::default(), Arc::new(EchoLlm)).unwrap();
+    let backends = Backends { vad: Arc::new(EnergyVad::default()), stt: vec![], llm: vec![Arc::new(EchoLlm)], tts: vec![Arc::new(SineSynth::default())], audio_eou: None, text_eou: None };
+    assert!(NexusSession::awaken(Spec::default(), backends, memory).is_err());
+    let s = Spec { text_queue_capacity: 0, ..Spec::default() };
+    assert!(s.validate().is_err());
+}

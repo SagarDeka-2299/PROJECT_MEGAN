@@ -1,221 +1,224 @@
-//! # Stage 7 — `oracle` — LLM Thinking Loop
+//! # Stage 7 — `oracle` — the turn controller
 //!
-//! **ORACLE — Online Reasoning And Conversational Language Engine.** The
-//! generative core that turns a user query plus assembled context into a spoken
-//! reply. It is a single async Tokio task that:
+//! **ORACLE — Online Reasoning And Conversational Language Engine.** Python's
+//! `thinking_loop`: wait for the gate, take the query, start the turn as its
+//! own task, then wait until the turn *settles*:
 //!
-//! 1. Waits for the [`Verdict`] to fire (`brain_notify.notified()`)
-//! 2. Reads the current query from `query_rx`
-//! 3. Builds the full context from the [`EngramHandle`]
-//! 4. Streams LLM tokens through [`Clause`] into sentence chunks
-//! 5. Sends complete sentences to `text_tx` for the TTS stage
-//! 6. Races the LLM stream against the barge-in signal
-//! 7. On barge-in: aborts the stream, captures partial thought → memory,
-//!    flushes `text_tx`
+//! - **completed** — generation done, synthesis done, last audio played out;
+//! - **interrupted** — the user barged in: the turn task is aborted (with a
+//!   teardown deadline), and memory records only the **heard prefix** plus the
+//!   unspoken rest. If nothing was heard yet (a false start), the query goes
+//!   back into the slot so the user's continuation merges with it;
+//! - **killed** — session shutdown.
 //!
-//! ## Role in Pipeline
-//! ```text
-//! brain_notify ──► oracle_loop ──► text_tx (sentences) ──► chorus_loop
-//!      ↑                   ↑
-//! verdict     halt.barge_in (cancels stream)
-//! ```
-//!
-//! [`Verdict`]: crate::stages::verdict
-//! [`EngramHandle`]: crate::memory::memory_node::EngramHandle
-//! [`Clause`]: crate::audio::Clause
+//! The turn task composes the prompt, streams the LLM through [`Clause`] and
+//! feeds sentences to the Chorus via a per-turn queue; dropping that queue is
+//! Python's "clear the text queue".
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt;
 use tokio::sync::{mpsc, Notify};
-use tracing::{debug, info, warn};
+use tokio::time::Instant;
+use tracing::{info, warn};
 
 use crate::audio::Clause;
-use crate::config::Spec;
-use crate::interrupt::Halt;
-use crate::memory::{
-    directive::Mode,
-    memory_node::EngramHandle,
-    modality::NeuralImpression,
-};
-use crate::session::events::{emit, SessionEvent, SessionEventTx, Phase};
-use crate::traits::ThinkingEngine;
+use crate::events::{Phase, SessionEvent};
+use crate::memory::{EngramHandle, TurnRecord};
+use crate::resilience::Llm;
+use crate::stages::ledger::Ledger;
+use crate::stages::scribe::QuerySlot;
+use crate::stages::{Ctx, Owned};
 
-/// Stage 7 loop: LLM token streaming with barge-in cancellation.
-///
-/// # Arguments
-/// * `brain_notify`   — woken by [`verdict_loop`] when AND gate fires
-/// * `query_slot`     — shared single-slot user query; taken atomically on each
-///   gate fire. An empty slot means a phantom/silent fire → skipped.
-/// * `text_tx`        — sends complete sentences to [`chorus_loop`]
-/// * `halt`         — shared interrupt bus (barge-in + kill_switch)
-/// * `llm`            — injected LLM backend
-/// * `memory`         — shared memory node handle (multi-modal context store)
-/// * `config`         — pipeline configuration
-///
-/// [`verdict_loop`]: crate::stages::verdict::verdict_loop
-/// [`chorus_loop`]: crate::stages::chorus::chorus_loop
-#[allow(clippy::too_many_arguments)]
-pub async fn oracle_loop(
-    brain_notify: Arc<Notify>,
-    query_slot: Arc<Mutex<Option<String>>>,
-    text_tx: mpsc::Sender<String>,
-    halt: Arc<Halt>,
-    llm: Arc<dyn ThinkingEngine>,
-    memory: EngramHandle,
-    config: Arc<Spec>,
-    events_tx: Option<SessionEventTx>,
-) {
-    info!(target: "oracle", "🧠 Oracle online — VESPER is thinking");
+/// One assistant reply handed to the Chorus.
+pub struct Turn {
+    /// Barge-in epoch the turn belongs to; stale once the epoch moves on.
+    pub epoch: u64,
+    pub sentences: mpsc::Receiver<String>,
+    pub ledger: Arc<Ledger>,
+}
 
+impl Drop for Turn {
+    /// However the Chorus lets go of a turn (done, interrupted, crashed),
+    /// synthesis is over — so the Oracle can always settle.
+    fn drop(&mut self) {
+        self.ledger.synth_finished();
+    }
+}
+
+pub struct OracleIo {
+    pub brain: Arc<Notify>,
+    pub slot: QuerySlot,
+    pub turn_tx: mpsc::Sender<Turn>,
+}
+
+enum Outcome {
+    Completed,
+    Interrupted,
+    Killed,
+}
+
+pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, memory: EngramHandle) {
+    info!(target: "oracle", "🧠 Oracle online");
     loop {
-        // ── Wait for the AND gate to fire ──────────────────────────────────
         tokio::select! {
             biased;
-            _ = halt.kill_switch.cancelled() => {
-                info!(target: "oracle", "🔇 Oracle decommissioned");
-                break;
-            }
-            _ = brain_notify.notified() => {}
+            _ = ctx.halt.killed() => break,
+            _ = io.brain.notified() => {}
         }
-
-        // ── Take the query slot ────────────────────────────────────────────
-        // An empty slot is a benign edge case: a silent / phantom gate fire
-        // (e.g. ASR returned Ok(None) and only re-armed `gate_asr`) leaves the
-        // slot empty. We simply skip — the slot/gate re-arm on the next turn.
-        // Taking atomically (`.take()`) couples the payload to this fire and
-        // guarantees a later phantom fire can't re-process the same query.
-        let query = match query_slot.lock().unwrap().take() {
-            Some(q) => q,
-            None => {
-                debug!(
-                    target: "oracle",
-                    "no query in slot after brain_notify — silent turn, skipping (gate self-rearms)"
-                );
-                continue;
-            }
+        let Some(query) = io.slot.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            continue; // silent / phantom fire
         };
 
-        info!(target: "oracle", query = %query, "💭 thinking...");
-        emit(&events_tx, SessionEvent::State(Phase::Thinking));
+        let epoch = ctx.halt.epoch();
+        ctx.halt.begin_turn();
+        ctx.events.phase(Phase::Thinking);
+        info!(target: "oracle", %query, "💭 turn start");
 
-        // ── Compose the layered context (directives + memory + tools + turn) ──
-        // Compose FIRST, while the working-set history does NOT yet contain this
-        // turn. The current turn is supplied via `current_turn` and rendered
-        // exactly once (with a `user:` role). Ingesting the user turn *before*
-        // composing duplicated it (once in <conversation>, once raw in
-        // <current_turn>), which nudged a small local LLM into echoing the
-        // question back. Talking mode → speakable-output directive.
-        let context = memory.compose(Mode::Talking, Some(query.clone())).await;
-        debug!(target: "oracle", chars = context.len(), "📚 context composed");
-
-        // ── Record the user turn in Engram (after compose, so it lands in the
-        // working-set history for the NEXT turn, not the current prompt). ──
-        memory.ingest(NeuralImpression::UserTranscript(query.clone())).await;
-
-        // ── Launch LLM stream ──────────────────────────────────────────────
-        let stream_result = llm.generate(&crate::traits::ChatPrompt::single("", context)).await;
-        let mut token_stream = match stream_result {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(target: "oracle", "LLM error: {e:#}");
-                emit(&events_tx, SessionEvent::Error(format!("LLM: {e:#}")));
-                continue;
-            }
-        };
-        emit(&events_tx, SessionEvent::LlmStreaming(true));
-        let mut token_count: usize = 0;
-
-        let mut clause = Clause::new(
-            config.str_accumulator_min_len,
-            config.str_accumulator_max_len,
-        );
-        let mut full_response = String::new();
-
-        // ── Stream tokens, racing against barge-in ─────────────────────────
-        'streaming: loop {
-            tokio::select! {
-                biased;
-
-                // Barge-in: user started talking — abort generation
-                _ = halt.barge_in.notified() => {
-                    info!(target: "oracle", "⚡ BARGE-IN — aborting LLM stream");
-                    emit(&events_tx, SessionEvent::LlmStreaming(false));
-                    emit(&events_tx, SessionEvent::LlmTokenCount(token_count));
-                    emit(&events_tx, SessionEvent::BargeIn);
-                    // Flush Clause remainder — capture as UnspokenThought
-                    if let Some(partial) = clause.flush() {
-                        if !partial.trim().is_empty() {
-                            debug!(
-                                target: "oracle",
-                                partial = %partial,
-                                "💭 capturing unspoken thought"
-                            );
-                            memory.ingest(NeuralImpression::UnspokenThought(partial)).await;
-                        }
-                    }
-                    break 'streaming;
-                }
-
-                // Kill switch
-                _ = halt.kill_switch.cancelled() => {
-                    info!(target: "oracle", "🔇 Oracle stream killed");
-                    return;
-                }
-
-                // Next token from LLM
-                maybe_token = token_stream.next() => {
-                    match maybe_token {
-                        None => {
-                            // Stream exhausted — flush remaining buffer
-                            if let Some(last_sentence) = clause.flush() {
-                                debug!(target: "oracle", sentence = %last_sentence, "📤 final sentence");
-                                full_response.push_str(&last_sentence);
-                                emit(&events_tx, SessionEvent::AssistantSentence(last_sentence.clone()));
-                                if text_tx.send(last_sentence).await.is_err() {
-                                    warn!(target: "oracle", "text channel closed");
-                                }
-                            }
-                            emit(&events_tx, SessionEvent::LlmStreaming(false));
-                            emit(&events_tx, SessionEvent::LlmTokenCount(token_count));
-                            break 'streaming;
-                        }
-                        Some(Err(e)) => {
-                            warn!(target: "oracle", "LLM stream error: {e:#}");
-                            emit(&events_tx, SessionEvent::Error(format!("LLM: {e:#}")));
-                            emit(&events_tx, SessionEvent::LlmStreaming(false));
-                            break 'streaming;
-                        }
-                        Some(Ok(token)) => {
-                            debug!(target: "oracle", token = %token, "🔡 token");
-                            emit(&events_tx, SessionEvent::AssistantToken(token.clone()));
-                            full_response.push_str(&token);
-                            token_count += 1;
-                            // Throttle: emit the running count every 8 tokens.
-                            if token_count % 8 == 0 {
-                                emit(&events_tx, SessionEvent::LlmTokenCount(token_count));
-                            }
-
-                            // Run token through Clause — may emit 0..N sentences
-                            let sentences = clause.push(&token);
-                            for sentence in sentences {
-                                debug!(target: "oracle", sentence = %sentence, "📤 sentence ready");
-                                emit(&events_tx, SessionEvent::AssistantSentence(sentence.clone()));
-                                if text_tx.send(sentence).await.is_err() {
-                                    warn!(target: "oracle", "text channel closed mid-stream");
-                                    emit(&events_tx, SessionEvent::LlmStreaming(false));
-                                    break 'streaming;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        let ledger = Arc::new(Ledger::default());
+        let (sentence_tx, sentences) = mpsc::channel(ctx.spec.text_queue_capacity);
+        if io.turn_tx.send(Turn { epoch, sentences, ledger: ledger.clone() }).await.is_err() {
+            break;
         }
+        let mut gen = Owned(tokio::spawn(think(ctx.clone(), llm.clone(), memory.clone(), query.clone(), sentence_tx, ledger.clone())));
+        let (outcome, gen_err) = settle(&ctx, epoch, &mut gen, &ledger).await;
+        let (heard, unspoken) = ledger.split_at(Instant::now());
 
-        // ── Record assistant turn in Engram ────────────────────────────
-        if !full_response.is_empty() {
-            memory.ingest(NeuralImpression::AssistantText(full_response)).await;
+        match outcome {
+            Outcome::Killed => break,
+            Outcome::Interrupted if heard.is_empty() => {
+                // False start: nothing reached the user — give the query back so
+                // what they say next is merged with it into one turn.
+                info!(target: "oracle", "↩️ interrupted before any audio — query restored");
+                let mut slot = io.slot.lock().unwrap_or_else(|p| p.into_inner());
+                *slot = Some(match slot.take() {
+                    Some(newer) => format!("{query} {newer}"),
+                    None => query,
+                });
+            }
+            Outcome::Interrupted => {
+                info!(target: "oracle", %heard, "⚡ turn interrupted");
+                ctx.turn_ok();
+                memory.commit(TurnRecord { user: query, assistant: heard, unspoken, interrupted: true }).await;
+            }
+            Outcome::Completed => {
+                ctx.halt.end_turn();
+                ctx.events.phase(Phase::Listening);
+                match (&gen_err, heard.is_empty()) {
+                    (Some(e), true) => ctx.turn_failed(&format!("LLM: {e:#}")),
+                    (Some(e), false) => ctx.events.emit(SessionEvent::Error(format!("LLM reply cut short: {e:#}"))),
+                    (None, true) if ledger.full_text().is_empty() => ctx.turn_failed("LLM returned an empty reply"),
+                    (None, true) => ctx.turn_failed("TTS produced no audio for the reply"),
+                    (None, false) => ctx.turn_ok(),
+                }
+                info!(target: "oracle", "✅ turn complete");
+                memory.commit(TurnRecord { user: query, assistant: heard, unspoken, interrupted: false }).await;
+            }
         }
     }
+    info!(target: "oracle", "🔇 Oracle stopped");
+}
+
+/// Wait until the turn completes, is interrupted, or the session dies.
+async fn settle(
+    ctx: &Ctx,
+    epoch: u64,
+    gen: &mut Owned<anyhow::Result<()>>,
+    ledger: &Ledger,
+) -> (Outcome, Option<anyhow::Error>) {
+    let mut gen_err = None;
+    let mut gen_done = false;
+    loop {
+        let played_out = if gen_done { ledger.playback_end() } else { None };
+        tokio::select! {
+            biased;
+            _ = ctx.halt.killed() => return (Outcome::Killed, gen_err),
+            _ = ctx.halt.interrupted(epoch) => {
+                if !gen_done {
+                    teardown(ctx, gen).await;
+                }
+                return (Outcome::Interrupted, gen_err);
+            }
+            r = &mut gen.0, if !gen_done => {
+                gen_done = true;
+                gen_err = match r {
+                    Ok(r) => r.err(),
+                    Err(e) => Some(anyhow::anyhow!("turn task failed: {e}")),
+                };
+            }
+            _ = ledger.changed.notified() => {}
+            _ = sleep_until(played_out), if played_out.is_some() => return (Outcome::Completed, gen_err),
+        }
+    }
+}
+
+/// Barge-in teardown watchdog: abort the turn and make sure it is really gone.
+async fn teardown(ctx: &Ctx, gen: &mut Owned<anyhow::Result<()>>) {
+    gen.0.abort();
+    let limit = Duration::from_millis(ctx.spec.bargein_teardown_timeout_ms);
+    if tokio::time::timeout(limit, &mut gen.0).await.is_err() {
+        warn!(target: "oracle", "turn did not tear down within {limit:?}");
+        ctx.events.emit(SessionEvent::Warn(format!("barge-in teardown exceeded {limit:?}")));
+    }
+}
+
+async fn sleep_until(t: Option<Instant>) {
+    match t {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The turn task: compose → stream LLM → split sentences → Chorus queue.
+async fn think(
+    ctx: Ctx,
+    llm: Arc<Llm>,
+    memory: EngramHandle,
+    query: String,
+    sentence_tx: mpsc::Sender<String>,
+    ledger: Arc<Ledger>,
+) -> anyhow::Result<()> {
+    let prompt = memory.compose(&query).await;
+    let mut stream = llm.generate(&prompt).await?;
+    ctx.events.emit(SessionEvent::LlmStreaming(true));
+    let mut clause = Clause::new(ctx.spec.str_accumulator_min_len, ctx.spec.str_accumulator_max_len);
+    let mut tokens = 0usize;
+
+    let send = |s: String| {
+        let (tx, ledger, events) = (&sentence_tx, &ledger, &ctx.events);
+        async move {
+            ledger.generated(&s);
+            events.emit(SessionEvent::AssistantSentence(s.clone()));
+            tx.send(s).await.is_ok()
+        }
+    };
+
+    let mut result = Ok(());
+    'stream: while let Some(item) = stream.next().await {
+        let token = match item {
+            Ok(t) => t,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        };
+        tokens += 1;
+        ctx.events.emit(SessionEvent::AssistantToken(token.clone()));
+        if tokens % 8 == 0 {
+            ctx.events.emit(SessionEvent::LlmTokenCount(tokens));
+        }
+        for sentence in clause.push(&token) {
+            if !send(sentence).await {
+                break 'stream; // Chorus dropped the turn
+            }
+        }
+    }
+    // Speak whatever was generated, even if the stream broke afterwards.
+    if let Some(rest) = clause.flush() {
+        send(rest).await;
+    }
+    ctx.events.emit(SessionEvent::LlmStreaming(false));
+    ctx.events.emit(SessionEvent::LlmTokenCount(tokens));
+    result
 }

@@ -64,12 +64,6 @@ impl AudioAccumulator {
         Some(chunk)
     }
 
-    /// Clear all buffered data without emitting.
-    /// Called during barge-in reset.
-    pub fn clear(&mut self) {
-        self.buffer.clear();
-    }
-
     /// Number of bytes currently staged.
     #[inline]
     pub fn buffered_bytes(&self) -> usize {
@@ -110,10 +104,8 @@ impl Clause {
     /// # Panics
     /// Panics if `min_len >= max_len`.
     pub fn new(min_len: usize, max_len: usize) -> Self {
-        assert!(
-            min_len < max_len,
-            "Clause: min_len ({min_len}) must be < max_len ({max_len})"
-        );
+        debug_assert!(min_len < max_len, "Spec::validate guarantees min_len < max_len");
+        let max_len = max_len.max(min_len + 1);
         Self {
             min_len,
             max_len,
@@ -133,11 +125,14 @@ impl Clause {
         loop {
             // ── Hard-cap path ──────────────────────────────────────────────
             if self.buffer.len() >= self.max_len {
-                // Find last space before max_len to split at word boundary
-                let split_at = self
-                    .buffer[..self.max_len]
-                    .rfind(' ')
-                    .unwrap_or(self.max_len);
+                // Split at the last space before `max_len`; the cut is snapped
+                // to a char boundary so multi-byte text (emoji, Devanagari…)
+                // can never be sliced mid-character.
+                let cap = self.buffer.floor_char_boundary(self.max_len);
+                let split_at = match self.buffer[..cap].rfind(' ') {
+                    Some(i) if i > 0 => i,
+                    _ => cap.max(self.buffer.ceil_char_boundary(1)),
+                };
                 let sentence: String = self.buffer.drain(..split_at).collect();
                 // Trim leading space left after drain
                 if self.buffer.starts_with(' ') {
@@ -179,16 +174,6 @@ impl Clause {
         }
     }
 
-    /// Clear without emitting.
-    pub fn clear(&mut self) {
-        self.buffer.clear();
-    }
-
-    /// Current length of the internal buffer in characters.
-    #[inline]
-    pub fn buffered_len(&self) -> usize {
-        self.buffer.len()
-    }
 }
 
 // ── Unit Tests ────────────────────────────────────────────────────────────────
@@ -252,6 +237,19 @@ mod tests {
         for sentence in &result {
             assert!(sentence.len() <= 20, "sentence exceeds max_len: {sentence}");
         }
+    }
+
+    #[test]
+    fn hard_cap_never_splits_inside_a_multibyte_char() {
+        // No spaces, 3- and 4-byte chars straddling max_len: must not panic.
+        let mut f = Clause::new(5, 20);
+        let mut out = f.push(&"नमस्ते🙂".repeat(10));
+        out.extend(f.flush());
+        assert_eq!(out.concat(), "नमस्ते🙂".repeat(10));
+        let mut g = Clause::new(2, 7);
+        let mut out = g.push("ab 🙂🙂🙂 cd");
+        out.extend(g.flush());
+        assert_eq!(out.concat().replace(' ', ""), "ab🙂🙂🙂cd");
     }
 
     #[test]

@@ -1,57 +1,135 @@
-//! # `stages` — The Nine-Stage Cascade Pipeline
+//! # `stages` — the cascade, one loop per stage
 //!
-//! Each module is one stage (or tightly coupled pair of stages) in the voice pipeline.
-//! Every stage is an `async fn ..._loop(...)` that runs as a dedicated `tokio::spawn` task.
+//! Mirrors the reference Python assistant: every stage is a long-lived loop
+//! connected to its neighbours by bounded queues; the LLM and TTS work of one
+//! reply runs as a **per-turn task** that a barge-in cancels outright.
 //!
-//! ## Pipeline Overview
 //! ```text
-//! [Client]                              [Server — VESPER]
-//! Microphone
-//!    │ i16 PCM bytes (arbitrary size)
-//!    ▼
-//! ┌──────────────────┐
-//! │  frame        │  Stage 0: normalise chunk sizes
-//! └────────┬─────────┘
-//!          │ fixed-size i16 byte chunks
-//!          ▼
-//! ┌──────────────────┐    ┌──────────────────────────┐
-//! │ pulse  │───►│ halt.barge_in │  Stage 1+2: VAD + silence timer
-//! └────────┬─────────┘    └──────────────────────────┘
-//!          │ f32 speech segments
-//!          ▼
-//! ┌──────────────────┐  ┌────────────────────────────┐
-//! │   scribe     │──►  gate_asr_tx (watch)       │  Stage 3+4: ASR
-//! └────────┬─────────┘  └────────────────────────────┘
-//!          │ String query
-//!          ▼
-//! ┌──────────────────┐
-//! │  verdict   │  Stage 5: AND gate (ASR done ∧ timer done)
-//! └────────┬─────────┘
-//!          │ brain_notify (Notify)
-//!          ▼
-//! ┌──────────────────┐
-//! │  oracle       │  Stage 7: LLM token streaming + Clause sentences
-//! └────────┬─────────┘
-//!          │ String sentences
-//!          ▼
-//! ┌──────────────────┐
-//! │  chorus      │  Stage 8: TTS synthesis + resampling
-//! └────────┬─────────┘
-//!          │ i16 PCM bytes (bounded jitter buffer)
-//!          ▼
-//! ┌──────────────────┐
-//! │  echo       │  Stage 9: forward to client / output sink
-//! └──────────────────┘
-//!          │
-//!    [Speaker / Client WS]
+//!  mic PCM ─► frame ─► pulse ─┬─► scribe ─► [query slot] ─┐
+//!             (chunk)  (VAD,  │   (ASR,      pending/eou   ▼
+//!                      timer, │   text EOU) ─────────► verdict ─► oracle ─► turn(LLM) ─► chorus ─► echo ─► speaker PCM
+//!                      audio  │                        (AND gate)  (settle,   sentences   (TTS,     (pacing,
+//!                      EOU)   └─► Halt::barge_in ──────────────────► commit)             resample)  heard-ledger)
 //! ```
 //!
-//! (Stage 6 — `memory` module — is a dedicated async actor accessed via `EngramHandle`)
+//! Stages share a [`Ctx`] (spec, halt, events, error budget) and report
+//! liveness through a [`Heartbeat`] that the session watchdog inspects.
 
+pub mod chorus;
+pub mod echo;
+pub mod frame;
+pub mod ledger;
 pub mod oracle;
 pub mod pulse;
-pub mod frame;
 pub mod scribe;
 pub mod verdict;
-pub mod echo;
-pub mod chorus;
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+use crate::config::Spec;
+use crate::events::{Events, SessionEvent};
+use crate::interrupt::Halt;
+
+/// A receiver shared across restarts of the stage that drains it: a restarted
+/// stage re-locks the same queue, so upstream senders never see it closed.
+pub type Shared<T> = Arc<Mutex<T>>;
+
+pub fn shared<T>(v: T) -> Shared<T> {
+    Arc::new(Mutex::new(v))
+}
+
+/// State every stage needs.
+#[derive(Clone)]
+pub struct Ctx {
+    pub spec: Arc<Spec>,
+    pub halt: Arc<Halt>,
+    pub events: Events,
+    failures: Arc<AtomicU32>,
+}
+
+impl Ctx {
+    pub fn new(spec: Arc<Spec>, halt: Arc<Halt>, events: Events) -> Self {
+        Self { spec, halt, events, failures: Arc::new(AtomicU32::new(0)) }
+    }
+
+    /// A turn succeeded — reset the consecutive-failure budget.
+    pub fn turn_ok(&self) {
+        self.failures.store(0, Ordering::Relaxed);
+    }
+
+    /// A turn failed after every retry and fallback. Surfaces the error and,
+    /// past `max_consecutive_failures`, gives up on the session.
+    pub fn turn_failed(&self, what: &str) {
+        self.events.emit(SessionEvent::Error(what.to_string()));
+        let n = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if n >= self.spec.max_consecutive_failures {
+            self.fatal(&format!("{n} consecutive failed turns (last: {what})"));
+        }
+    }
+
+    /// Give up: tell the consumer and shut the session down.
+    pub fn fatal(&self, why: &str) {
+        tracing::error!(target: "nexus_session", "💀 fatal: {why}");
+        self.events.emit(SessionEvent::Fatal(why.to_string()));
+        self.halt.decommission();
+    }
+}
+
+/// Liveness beacon: a stage marks itself busy while it processes one item.
+/// The watchdog restarts a stage that stays busy past `stage_stall_timeout_ms`.
+#[derive(Debug)]
+pub struct Heartbeat {
+    origin: Instant,
+    /// ms since `origin` when the current item started; 0 = idle.
+    busy_since: AtomicU64,
+}
+
+impl Default for Heartbeat {
+    fn default() -> Self {
+        Self { origin: Instant::now(), busy_since: AtomicU64::new(0) }
+    }
+}
+
+impl Heartbeat {
+    /// Mark busy until the returned guard drops.
+    pub fn busy(&self) -> Busy<'_> {
+        let now = self.origin.elapsed().as_millis() as u64;
+        self.busy_since.store(now.max(1), Ordering::Relaxed);
+        Busy(self)
+    }
+
+    /// How long the current item has been running (`None` when idle).
+    pub fn busy_for(&self) -> Option<Duration> {
+        match self.busy_since.load(Ordering::Relaxed) {
+            0 => None,
+            t => Some(self.origin.elapsed().saturating_sub(Duration::from_millis(t))),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.busy_since.store(0, Ordering::Relaxed);
+    }
+}
+
+pub struct Busy<'a>(&'a Heartbeat);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.reset();
+    }
+}
+
+/// A spawned task that is aborted when its owner drops it, so no work can
+/// outlive the stage (or turn) that started it.
+pub struct Owned<T>(pub JoinHandle<T>);
+
+impl<T> Drop for Owned<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}

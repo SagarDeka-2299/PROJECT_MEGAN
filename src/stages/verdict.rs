@@ -1,207 +1,145 @@
-//! # Stage 5 — `verdict` — Fast-Path / Slow-Path Gate
+//! # Stage 5 — `verdict` — end-of-turn AND gate
 //!
 //! **VERDICT — Voice End-of-turn Resolution & Dialogue-Initiation Controller.**
-//! The endpoint decision gate: the precise logical condition that must hold
-//! before the agent starts thinking. It fires the LLM via one of two routes:
+//! The `&` node of the architecture: the brain may only start when every
+//! speech segment has been transcribed (`pending == 0`) **and** either
 //!
-//! - **Slow path (always available):** ASR queue drained AND silence-timer
-//!   expired. This is the original behaviour — works without any detector.
-//! - **Fast path (when detectors configured):** ASR queue drained AND the
-//!   audio detector and text detector *both* agree above their thresholds.
-//!   This bypasses the silence timer, giving immediate turn handoff when
-//!   prosody and lexicon both say the user is done.
+//! - **slow path** — the silence timer expired, or
+//! - **fast path** — the audio *and* text end-of-turn detectors both agree.
 //!
-//! ## Role in Pipeline
-//! ```text
-//! gate_asr_rx   (ASR done)        ──┐
-//! gate_timer_rx (silence timeout) ──┤
-//! audio_eou_rx  (audio P[eou])    ──┼──► verdict_loop ──► brain_notify
-//! text_eou_rx   (text  P[eou])    ──┘
-//! ```
+//! A fire consumes the timer/probabilities, so each user turn fires once.
 
 use std::sync::Arc;
 
 use tokio::sync::{watch, Notify};
-use tracing::{debug, info};
+use tracing::info;
 
-use crate::interrupt::Halt;
-use crate::session::events::{emit, GatePath, SessionEvent, SessionEventTx};
+use crate::events::{GatePath, SessionEvent};
+use crate::stages::Ctx;
 
-/// Stage 5 loop: ASR-done + (silence-timer OR (audio+text EOU agreement)) →
-/// fire the Brain.
-///
-/// # Arguments
-/// * `gate_asr_rx`     — `true` when ASR queue is empty
-/// * `gate_timer_rx`   — `true` when silence timer has fired
-/// * `audio_eou_rx`    — latest `P(end-of-turn)` from the audio detector
-///   (always present; defaults to 0.0 when no detector is configured, which
-///   safely never triggers the fast path)
-/// * `text_eou_rx`     — latest `P(end-of-turn)` from the text detector
-/// * `audio_threshold` — audio fast-path threshold (from `Spec`)
-/// * `text_threshold`  — text fast-path threshold (from `TextTurnDetector::threshold`)
-/// * `brain_notify`    — `Notify` that wakes the [`oracle_loop`]
-/// * `halt`          — shared interrupt bus
-///
-/// When the gate fires, it:
-/// 1. Calls `brain_notify.notify_one()`.
-/// 2. Resets internal flags and the Halt barge-in (fresh turn).
-///
-/// [`oracle_loop`]: crate::stages::oracle::oracle_loop
-#[allow(clippy::too_many_arguments)]
-pub async fn verdict_loop(
-    mut gate_asr_rx: watch::Receiver<bool>,
-    mut gate_timer_rx: watch::Receiver<bool>,
-    mut audio_eou_rx: watch::Receiver<f32>,
-    mut text_eou_rx: watch::Receiver<f32>,
-    audio_threshold: f32,
-    text_threshold: f32,
-    brain_notify: Arc<Notify>,
-    halt: Arc<Halt>,
-    events_tx: Option<SessionEventTx>,
-) {
-    info!(
-        target: "verdict",
-        audio_threshold,
-        text_threshold,
-        "🔒 Verdict armed — slow path always; fast path when ASR done + audio≥t + text≥t"
-    );
+pub struct VerdictIo {
+    pub pending: watch::Receiver<usize>,
+    pub timer: watch::Receiver<bool>,
+    pub audio_eou: watch::Receiver<f32>,
+    pub text_eou: watch::Receiver<f32>,
+    /// `INFINITY` disables the fast path (a detector is not configured).
+    pub audio_threshold: f32,
+    pub text_threshold: f32,
+    pub brain: Arc<Notify>,
+    /// Consumes the timer after a fire.
+    pub timer_tx: Arc<watch::Sender<bool>>,
+}
 
-    let mut asr_done: bool = *gate_asr_rx.borrow();
-    let mut timer_done: bool = *gate_timer_rx.borrow();
-    let mut audio_prob: f32 = *audio_eou_rx.borrow();
-    let mut text_prob: f32 = *text_eou_rx.borrow();
-
+pub async fn verdict_loop(ctx: Ctx, mut io: VerdictIo) {
+    info!(target: "verdict", audio = io.audio_threshold, text = io.text_threshold, "🔒 Verdict armed");
+    // A detector vote only counts if it arrived after the previous fire.
+    let (mut audio_fresh, mut text_fresh) = (false, false);
     loop {
-        // Evaluate firing conditions on every state transition.
-        let slow_path = asr_done && timer_done;
-        let fast_path =
-            asr_done && audio_prob >= audio_threshold && text_prob >= text_threshold;
+        let asr_done = *io.pending.borrow() == 0;
+        let timer = *io.timer.borrow();
+        let audio = *io.audio_eou.borrow();
+        let text = *io.text_eou.borrow();
+        let slow = asr_done && timer;
+        let fast = asr_done
+            && audio_fresh
+            && text_fresh
+            && audio >= io.audio_threshold
+            && text >= io.text_threshold;
 
-        if slow_path || fast_path {
-            let path_enum = if fast_path && !slow_path {
-                GatePath::Fast
-            } else if slow_path && !fast_path {
-                GatePath::Slow
-            } else {
-                GatePath::Both
+        if slow || fast {
+            let path = match (slow, fast) {
+                (true, true) => GatePath::Both,
+                (true, false) => GatePath::Slow,
+                _ => GatePath::Fast,
             };
-            info!(
-                target: "verdict",
-                path = path_enum.label(),
-                audio_prob,
-                text_prob,
-                "🟢 Verdict FIRES — triggering Brain"
-            );
-            emit(&events_tx, SessionEvent::GateFired { path: path_enum });
-            brain_notify.notify_one();
-            halt.reset_barge_in();
-
-            // Consume the trigger so we don't immediately re-fire on the
-            // same edge. The next user turn re-arms via the upstream loops.
-            asr_done = false;
-            timer_done = false;
-            audio_prob = 0.0;
-            text_prob = 0.0;
+            info!(target: "verdict", path = path.label(), audio, text, "🟢 gate fired");
+            ctx.events.emit(SessionEvent::GateFired { path });
+            io.timer_tx.send_replace(false);
+            (audio_fresh, text_fresh) = (false, false);
+            io.brain.notify_one();
         }
 
         tokio::select! {
             biased;
-
-            _ = halt.kill_switch.cancelled() => {
-                info!(target: "verdict", "🔇 Verdict decommissioned");
-                break;
-            }
-
-            result = gate_asr_rx.changed() => {
-                if result.is_err() { break; }
-                asr_done = *gate_asr_rx.borrow();
-                if asr_done {
-                    debug!(target: "verdict", "✅ ASR done");
-                } else {
-                    debug!(target: "verdict", "🔄 ASR busy");
-                }
-            }
-
-            result = gate_timer_rx.changed() => {
-                if result.is_err() { break; }
-                timer_done = *gate_timer_rx.borrow();
-                if timer_done {
-                    debug!(target: "verdict", "⏱️ timer done");
-                }
-            }
-
-            result = audio_eou_rx.changed() => {
-                if result.is_err() { break; }
-                audio_prob = *audio_eou_rx.borrow();
-                debug!(target: "verdict", audio_prob, "🎧 audio EOU update");
-            }
-
-            result = text_eou_rx.changed() => {
-                if result.is_err() { break; }
-                text_prob = *text_eou_rx.borrow();
-                debug!(target: "verdict", text_prob, "🔤 text EOU update");
-            }
+            _ = ctx.halt.killed() => break,
+            r = io.pending.changed() => if r.is_err() { break },
+            r = io.timer.changed() => if r.is_err() { break },
+            r = io.audio_eou.changed() => if r.is_err() { break } else { audio_fresh = true },
+            r = io.text_eou.changed() => if r.is_err() { break } else { text_fresh = true },
         }
     }
+    info!(target: "verdict", "🔇 Verdict stopped");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Spec;
+    use crate::events::Events;
+    use crate::interrupt::Halt;
     use std::time::Duration;
-    use tokio::sync::watch;
 
-    /// The slow path (`asr_done && timer_done`) fires the brain exactly once per
-    /// edge: once both signals are high it triggers, then resets its flags so it
-    /// cannot re-fire without a fresh edge.
     #[tokio::test]
-    async fn slow_path_fires_exactly_once_per_edge() {
-        let (asr_tx, asr_rx) = watch::channel(false);
-        let (timer_tx, timer_rx) = watch::channel(false);
-        let (_aeou_tx, aeou_rx) = watch::channel(0.0f32);
-        let (_teou_tx, teou_rx) = watch::channel(0.0f32);
+    async fn fast_path_needs_fresh_votes_from_both_detectors() {
+        let (events, _rx) = Events::channel(256);
+        let ctx = Ctx::new(Arc::new(Spec::default()), Arc::new(Halt::new()), events);
+        let (audio_tx, audio_eou) = watch::channel(0.0f32);
+        let (text_tx, text_eou) = watch::channel(0.0f32);
+        let timer_tx = Arc::new(watch::channel(false).0);
         let brain = Arc::new(Notify::new());
-        let halt = Arc::new(Halt::new());
+        let (_pending_tx, pending) = watch::channel(0usize);
+        let io = VerdictIo {
+            pending,
+            timer: timer_tx.subscribe(),
+            audio_eou,
+            text_eou,
+            audio_threshold: 0.7,
+            text_threshold: 0.5,
+            brain: brain.clone(),
+            timer_tx,
+        };
+        let h = tokio::spawn(verdict_loop(ctx.clone(), io));
+        let quick = Duration::from_millis(80);
+        audio_tx.send_replace(0.9);
+        assert!(tokio::time::timeout(quick, brain.notified()).await.is_err(), "fired on one vote");
+        text_tx.send_replace(0.8);
+        assert!(tokio::time::timeout(quick, brain.notified()).await.is_ok(), "fast path did not fire");
+        // Same high values, no new votes → no re-fire.
+        assert!(tokio::time::timeout(quick, brain.notified()).await.is_err(), "re-fired on stale votes");
+        ctx.halt.decommission();
+        h.await.unwrap();
+    }
 
-        let handle = tokio::spawn(verdict_loop(
-            asr_rx,
-            timer_rx,
-            aeou_rx,
-            teou_rx,
-            f32::INFINITY, // fast path disabled
-            f32::INFINITY,
-            brain.clone(),
-            halt.clone(),
-            None,
-        ));
+    #[tokio::test]
+    async fn fires_once_per_timer_edge_and_waits_for_pending_asr() {
+        let (events, _rx) = Events::channel(256);
+        let ctx = Ctx::new(Arc::new(Spec::default()), Arc::new(Halt::new()), events);
+        let (pending_tx, pending) = watch::channel(1usize);
+        let timer_tx = Arc::new(watch::channel(false).0);
+        let brain = Arc::new(Notify::new());
+        let (_audio_tx, audio_eou) = watch::channel(0.0);
+        let (_text_tx, text_eou) = watch::channel(0.0);
+        let io = VerdictIo {
+            pending,
+            timer: timer_tx.subscribe(),
+            audio_eou,
+            text_eou,
+            audio_threshold: f32::INFINITY,
+            text_threshold: f32::INFINITY,
+            brain: brain.clone(),
+            timer_tx: timer_tx.clone(),
+        };
+        let h = tokio::spawn(verdict_loop(ctx.clone(), io));
+        let quick = Duration::from_millis(80);
 
-        // Nothing high yet → no fire.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), brain.notified())
-                .await
-                .is_err(),
-            "gate fired before any signal was high"
-        );
+        timer_tx.send_replace(true);
+        assert!(tokio::time::timeout(quick, brain.notified()).await.is_err(), "fired while ASR pending");
+        pending_tx.send_replace(0);
+        assert!(tokio::time::timeout(quick, brain.notified()).await.is_ok(), "did not fire");
+        assert!(tokio::time::timeout(quick, brain.notified()).await.is_err(), "double fire");
+        assert!(!*timer_tx.borrow(), "timer not consumed");
 
-        // Raise both slow-path signals → exactly one fire.
-        asr_tx.send(true).unwrap();
-        timer_tx.send(true).unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(500), brain.notified())
-                .await
-                .is_ok(),
-            "gate did not fire when asr_done && timer_done"
-        );
-
-        // No new edge → must not re-fire on the same high values.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), brain.notified())
-                .await
-                .is_err(),
-            "gate double-fired on a single edge"
-        );
-
-        halt.decommission();
-        let _ = handle.await;
+        ctx.halt.decommission();
+        h.await.unwrap();
     }
 }
