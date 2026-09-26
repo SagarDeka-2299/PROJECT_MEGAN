@@ -1,160 +1,21 @@
-//! App state machine and top-level run loop.
+//! TUI state and navigation. What is *valid* lives in `app_config`; the call
+//! lifecycle lives in `call.rs`; the terminal loop in `run.rs`.
 
-use std::io;
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::time::Duration;
 
-use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::execute;
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-};
-use ratatui::backend::CrosstermBackend;
-use ratatui::Terminal;
-use tracing::{info, warn};
+use tokio::sync::oneshot;
 
-use crate::app_config::AppConfig;
-use crate::session_runtime::{self, SessionEvent, SessionHandle, Phase};
-use crate::history::{CallRecord, HistoryStore, Speaker};
-use crate::tui::{input, screens, ui};
+use crate::app_config::{AppConfig, Slot, CUSTOM_VOICE};
+use crate::history::{CallRecord, HistoryStore};
+use crate::session_runtime::SessionHandle;
+use crate::tui::edit::{self, EditBuffer};
+use crate::tui::{screens, voice_catalog};
+use vesper::Phase;
 
-pub async fn run(config_path: PathBuf) -> Result<()> {
-    // ── Terminal setup ──────────────────────────────────────────────────────
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-
-    // ── App state ───────────────────────────────────────────────────────────
-    let mut app = App::new(config_path)?;
-    let mut events = input::spawn_event_thread();
-
-    // ── Main loop ───────────────────────────────────────────────────────────
-    let result: Result<()> = loop {
-        if let Err(e) = terminal.draw(|f| ui::draw(f, &mut app)) {
-            break Err(e.into());
-        }
-
-        tokio::select! {
-            biased;
-
-            ev = events.recv() => {
-                match ev {
-                    Some(ev) => {
-                        if let Err(e) = app.on_event(ev) { warn!("ui: {e:#}"); }
-                    }
-                    None => break Ok(()),
-                }
-            }
-
-            Some(session_ev) = recv_session_event(app.session_handle.as_mut()) => {
-                app.on_session_event(session_ev);
-            }
-
-            load_result = recv_loading(app.loading_rx.as_mut()) => {
-                app.loading_rx = None;
-                app.on_load_done(load_result);
-            }
-
-            _ = tokio::time::sleep(Duration::from_millis(120)) => {
-                // Periodic redraw for the call waveform + loading spinner.
-                if app.screen == Screen::Loading {
-                    app.loading_tick = app.loading_tick.wrapping_add(1);
-                }
-            }
-        }
-
-        if app.should_quit {
-            break Ok(());
-        }
-    };
-
-    // ── Restore terminal ────────────────────────────────────────────────────
-    disable_raw_mode().ok();
-    execute!(terminal.backend_mut(), LeaveAlternateScreen).ok();
-    terminal.show_cursor().ok();
-
-    // Save config on exit if dirty.
-    if app.dirty {
-        if let Err(e) = app.config.save_toml(&app.config_path) {
-            warn!("could not save config: {e:#}");
-        } else {
-            info!("config saved to {}", app.config_path.display());
-        }
-    }
-
-    result
-}
-
-async fn recv_session_event(handle: Option<&mut SessionHandle>) -> Option<SessionEvent> {
-    match handle {
-        Some(h) => h.events.recv().await,
-        None => futures::future::pending().await,
-    }
-}
-
-async fn recv_loading(
-    rx: Option<&mut tokio::sync::oneshot::Receiver<anyhow::Result<SessionHandle>>>,
-) -> anyhow::Result<SessionHandle> {
-    match rx {
-        Some(rx) => match rx.await {
-            Ok(r) => r,
-            Err(_) => Err(anyhow::anyhow!("loading task cancelled")),
-        },
-        None => futures::future::pending().await,
-    }
-}
-
-// ── App state ───────────────────────────────────────────────────────────────
-
-pub struct App {
-    pub config: AppConfig,
-    pub config_path: PathBuf,
-    pub dirty: bool,
-    pub should_quit: bool,
-    pub screen: Screen,
-
-    pub history: HistoryStore,
-    pub history_cache: Vec<CallRecord>,
-    pub history_selected: usize,
-
-    pub home_selected: usize,
-    pub config_section_selected: usize,
-    pub config_backend_selected: usize,
-    pub config_field_selected: usize,
-    /// Cursor into the active voice picker's row list.
-    pub voice_picker_selected: usize,
-
-    pub edit_buffer: Option<EditBuffer>,
-
-    pub session_handle: Option<SessionHandle>,
-    pub session_state: Phase,
-    pub lane_state: crate::tui::lanes::LaneState,
-    pub call_record: Option<CallRecord>,
-    pub call_assistant_buf: String,
-    pub call_status_msg: String,
-
-    /// Receives the resolved backends + engine handle once the loading task
-    /// (model extraction + device open) completes.
-    pub loading_rx: Option<tokio::sync::oneshot::Receiver<anyhow::Result<SessionHandle>>>,
-    pub loading_label: String,
-    /// Frames a spinning indicator on the loading screen.
-    pub loading_tick: usize,
-    /// Snapshot of which backends are being loaded for the status display.
-    pub loading_stack: String,
-}
-
-#[derive(Debug, Clone)]
-pub enum EditTarget {
-    Field { section: ConfigSection, backend: String, field: String },
-    BlueprintField { field: String },
-}
-
-// `EditBuffer` lives in `crate::tui::edit` along with cursor + validation
-// helpers; we just re-export it here so existing call sites work.
-pub use super::edit::EditBuffer;
+/// Width of the speaker level sparkline.
+pub const METER_WIDTH: usize = 96;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -170,95 +31,113 @@ pub enum Screen {
     Call,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigSection {
-    Stt,
-    Tts,
-    Llm,
-    Vad,
-    AudioTurn,
-    TextTurn,
+#[derive(Debug, Clone)]
+pub enum EditTarget {
+    Field { slot: Slot, backend: String, field: String },
+    Pipeline { key: String },
 }
 
-impl ConfigSection {
-    pub const ALL: [ConfigSection; 6] = [
-        ConfigSection::Stt,
-        ConfigSection::Tts,
-        ConfigSection::Llm,
-        ConfigSection::Vad,
-        ConfigSection::AudioTurn,
-        ConfigSection::TextTurn,
-    ];
-    pub fn title(self) -> &'static str {
-        match self {
-            ConfigSection::Stt => "STT  (Speech → Text)",
-            ConfigSection::Tts => "TTS  (Text → Speech)",
-            ConfigSection::Llm => "LLM  (Brain)",
-            ConfigSection::Vad => "VAD  (Voice activity)",
-            ConfigSection::AudioTurn => "Audio turn detection",
-            ConfigSection::TextTurn => "Text turn detection",
-        }
-    }
-    pub fn backends(self) -> &'static [&'static str] {
-        match self {
-            ConfigSection::Stt => &["deepgram", "sensevoice", "whisper"],
-            ConfigSection::Tts => &["deepgram", "elevenlabs", "supertonic", "kokoro"],
-            ConfigSection::Llm => &["local", "openai", "gemini"],
-            ConfigSection::Vad => &["earshot", "silero"],
-            ConfigSection::AudioTurn => &["off", "smartv3"],
-            ConfigSection::TextTurn => &["off", "livekit"],
-        }
-    }
+pub struct App {
+    pub config: AppConfig,
+    pub config_path: PathBuf,
+    /// Set when the config file could not be loaded: the TUI still runs on
+    /// defaults but never saves, so the user's file is left untouched.
+    pub config_error: Option<String>,
+    pub dirty: bool,
+    pub should_quit: bool,
+    pub screen: Screen,
+
+    pub history: HistoryStore,
+    pub history_cache: Vec<CallRecord>,
+    pub history_selected: usize,
+
+    pub home_selected: usize,
+    pub config_section_selected: usize,
+    pub config_backend_selected: usize,
+    pub config_field_selected: usize,
+    pub voice_picker_selected: usize,
+    pub edit_buffer: Option<EditBuffer>,
+
+    // ── Call ──
+    pub session_handle: Option<SessionHandle>,
+    pub session_state: Phase,
+    pub lane_state: crate::tui::lanes::LaneState,
+    pub call_record: Option<CallRecord>,
+    pub call_assistant_buf: String,
+    pub call_status_msg: String,
+    /// Current mic level and the recent speaker level history.
+    pub mic_level: f32,
+    pub spk_meter: VecDeque<u64>,
+
+    // ── Loading ──
+    /// The in-flight session build. Kept even after Esc, so a cancelled
+    /// build is still torn down properly and a new one can't overlap it.
+    pub loading_rx: Option<oneshot::Receiver<anyhow::Result<SessionHandle>>>,
+    pub loading_cancelled: bool,
+    pub loading_label: String,
+    pub loading_tick: usize,
+    pub loading_stack: String,
 }
 
 impl App {
-    pub fn new(config_path: PathBuf) -> Result<Self> {
-        let config = AppConfig::from_toml_path(&config_path).unwrap_or_default();
+    pub fn new(config_path: PathBuf) -> anyhow::Result<Self> {
+        let (config, config_error) = match AppConfig::load(&config_path) {
+            Ok(c) => (c, None),
+            Err(e) => (AppConfig::default(), Some(format!("{e:#} — running on defaults; the file will not be overwritten"))),
+        };
         let history = HistoryStore::open_default()?;
         let history_cache = history.list().unwrap_or_default();
         Ok(Self {
+            call_status_msg: config_error.clone().unwrap_or_default(),
             config,
             config_path,
+            config_error,
             dirty: false,
             should_quit: false,
             screen: Screen::Home,
-
             history,
             history_cache,
             history_selected: 0,
-
             home_selected: 0,
             config_section_selected: 0,
             config_backend_selected: 0,
             config_field_selected: 0,
             voice_picker_selected: 0,
-
             edit_buffer: None,
-
             session_handle: None,
             session_state: Phase::Listening,
-            lane_state: crate::tui::lanes::LaneState::default(),
+            lane_state: Default::default(),
             call_record: None,
             call_assistant_buf: String::new(),
-            call_status_msg: String::new(),
-
+            mic_level: 0.0,
+            spk_meter: VecDeque::from(vec![0; METER_WIDTH]),
             loading_rx: None,
+            loading_cancelled: false,
             loading_label: String::new(),
             loading_tick: 0,
             loading_stack: String::new(),
         })
     }
 
-    pub fn on_event(&mut self, ev: Event) -> Result<()> {
-        let Event::Key(key) = ev else { return Ok(()) };
-        if key.kind != KeyEventKind::Press { return Ok(()); }
-
-        // Edit-buffer steals all input when active.
-        if self.edit_buffer.is_some() {
-            self.handle_edit_key(key);
-            return Ok(());
+    /// Persist the config (never over a file we failed to load).
+    pub fn save_config(&mut self) {
+        if !self.dirty || self.config_error.is_some() {
+            return;
         }
+        match self.config.save(&self.config_path) {
+            Ok(()) => self.dirty = false,
+            Err(e) => self.call_status_msg = format!("could not save config: {e:#}"),
+        }
+    }
 
+    pub fn on_event(&mut self, ev: Event) {
+        let Event::Key(key) = ev else { return };
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        if self.edit_buffer.is_some() {
+            return self.handle_edit_key(key);
+        }
         match self.screen {
             Screen::Home => self.handle_home(key),
             Screen::Configure => self.handle_configure(key),
@@ -267,102 +146,44 @@ impl App {
             Screen::VoicePicker => self.handle_voice_picker(key),
             Screen::Blueprint => self.handle_blueprint(key),
             Screen::History => self.handle_history(key),
-            Screen::HistoryDetail => self.handle_history_detail(key),
+            Screen::HistoryDetail => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace) {
+                    self.screen = Screen::History;
+                }
+            }
             Screen::Loading => {
-                // Esc cancels in-progress load and returns to Home.
-                if matches!(key.code, KeyCode::Esc) {
-                    self.loading_rx = None;
-                    self.loading_label.clear();
-                    self.screen = Screen::Home;
+                if key.code == KeyCode::Esc {
+                    self.cancel_loading();
                 }
             }
-            Screen::Call => self.handle_call(key),
-        }
-        Ok(())
-    }
-
-    pub fn on_session_event(&mut self, ev: SessionEvent) {
-        // First update the per-stage lane state (handles VadFrame,
-        // GateFired, AsrBusy, TtsActive, PlaybackQueued, Warn, etc.).
-        // Returns true if the event was a "lane progress" update we
-        // don't need to handle here further.
-        self.lane_state.apply(&ev);
-
-        match ev {
-            SessionEvent::State(s) => {
-                self.session_state = s;
-                self.call_status_msg.clear();
-            }
-            SessionEvent::UserTranscript(t) => {
-                if let Some(rec) = self.call_record.as_mut() {
-                    rec.push(Speaker::User, t);
+            Screen::Call => {
+                let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+                if ctrl_c || key.code == KeyCode::Esc {
+                    self.end_call(None);
                 }
-                self.call_assistant_buf.clear();
             }
-            SessionEvent::AssistantToken(t) => {
-                self.call_assistant_buf.push_str(&t);
-            }
-            SessionEvent::AssistantSentence(s) => {
-                if let Some(rec) = self.call_record.as_mut() {
-                    // Concatenate the reply's sentences into one assistant line
-                    // instead of one line per sentence.
-                    rec.push_assistant_sentence(&s);
-                }
-                // The sentence is now committed to the transcript, so drop it
-                // from the live token buffer — otherwise the same text shows
-                // twice (once per committed sentence, once in the streaming
-                // preview line). The buffer now only ever holds the current,
-                // not-yet-finalised sentence.
-                self.call_assistant_buf.clear();
-            }
-            SessionEvent::BargeIn => {
-                // Cosmetic: clear the in-progress assistant line so the
-                // transcript doesn't look like the half-spoken sentence
-                // was actually delivered.
-                self.call_assistant_buf.clear();
-                self.call_status_msg = "(user interrupted VESPER)".into();
-            }
-            SessionEvent::Error(e) => {
-                self.call_status_msg = e;
-            }
-            // Per-stage progress events — lane_state already absorbed them.
-            SessionEvent::VadFrame { .. }
-            | SessionEvent::SilenceCountdown { .. }
-            | SessionEvent::AudioEou { .. }
-            | SessionEvent::AudioEouArmed { .. }
-            | SessionEvent::TextEou { .. }
-            | SessionEvent::TextEouArmed { .. }
-            | SessionEvent::AsrBusy(_)
-            | SessionEvent::GateFired { .. }
-            | SessionEvent::LlmStreaming(_)
-            | SessionEvent::LlmTokenCount(_)
-            | SessionEvent::TtsActive { .. }
-            | SessionEvent::TtsSynthesized { .. }
-            | SessionEvent::PlaybackQueued { .. }
-            | SessionEvent::Warn(_) => {}
         }
     }
+
+    // ── Navigation ──────────────────────────────────────────────────────────
 
     fn handle_home(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.home_selected > 0 { self.home_selected -= 1; }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.home_selected < 4 { self.home_selected += 1; }
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.home_selected = self.home_selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.home_selected = (self.home_selected + 1).min(4),
             KeyCode::Enter => match self.home_selected {
                 0 => self.start_call(),
                 1 => self.screen = Screen::Configure,
-                2 => self.screen = Screen::Blueprint,
+                2 => {
+                    self.config_field_selected = 0;
+                    self.screen = Screen::Blueprint;
+                }
                 3 => {
-                    self.history_cache = self.history.list().unwrap_or_default();
                     self.history_selected = 0;
                     self.screen = Screen::History;
                 }
-                4 => self.should_quit = true,
-                _ => {}
+                _ => self.should_quit = true,
             },
             _ => {}
         }
@@ -371,16 +192,14 @@ impl App {
     fn handle_configure(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Home,
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.config_section_selected > 0 { self.config_section_selected -= 1; }
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.config_section_selected = self.config_section_selected.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.config_section_selected + 1 < ConfigSection::ALL.len() {
-                    self.config_section_selected += 1;
-                }
+                self.config_section_selected = (self.config_section_selected + 1).min(Slot::ALL.len() - 1)
             }
             KeyCode::Enter => {
-                self.config_backend_selected = self.current_backend_idx();
+                let slot = self.current_section();
+                self.config_backend_selected =
+                    slot.backends().iter().position(|b| *b == self.config.backend(slot)).unwrap_or(0);
                 self.screen = Screen::ConfigureBackend;
             }
             _ => {}
@@ -388,71 +207,40 @@ impl App {
     }
 
     fn handle_configure_backend(&mut self, key: KeyEvent) {
-        let section = self.current_section();
-        let backends = section.backends();
+        let slot = self.current_section();
+        let backends = slot.backends();
         match key.code {
             KeyCode::Esc => {
                 self.call_status_msg.clear();
                 self.screen = Screen::Configure;
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                if self.config_backend_selected > 0 { self.config_backend_selected -= 1; }
+                self.config_backend_selected = self.config_backend_selected.saturating_sub(1);
                 self.call_status_msg.clear();
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.config_backend_selected + 1 < backends.len() {
-                    self.config_backend_selected += 1;
-                }
+                self.config_backend_selected = (self.config_backend_selected + 1).min(backends.len().saturating_sub(1));
                 self.call_status_msg.clear();
             }
-            KeyCode::Char(' ') => {
-                let chosen = backends[self.config_backend_selected].to_string();
-                match self.validate_activate(section, &chosen) {
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                let chosen = self.current_backend_name();
+                self.config.ensure_block(slot, &chosen);
+                let has_fields = !screens::fields_for(slot, &chosen, &self.config).is_empty();
+                let open_fields = key.code == KeyCode::Enter && has_fields;
+                match self.config.validate_backend(slot, &chosen) {
                     Ok(()) => {
-                        screens::set_active_backend(self, section, &chosen);
+                        self.config.set_backend(slot, &chosen);
                         self.dirty = true;
-                        self.call_status_msg.clear();
+                        self.call_status_msg = format!("Activated {chosen} ({}).", slot.title());
+                    }
+                    Err(reason) if open_fields => {
+                        self.call_status_msg = format!("{reason} — fill the fields, then activate with Space");
                     }
                     Err(reason) => self.call_status_msg = reason,
                 }
-            }
-            KeyCode::Enter => {
-                let chosen = backends[self.config_backend_selected].to_string();
-                screens::ensure_backend_initialized(self, section, &chosen);
-
-                let fields = screens::fields_for(section, &chosen, &self.config);
-                let validation = self.validate_activate(section, &chosen);
-
-                match validation {
-                    Ok(()) => {
-                        screens::set_active_backend(self, section, &chosen);
-                        self.dirty = true;
-                        if fields.is_empty() {
-                            // No internal settings — activation is the
-                            // whole interaction. Stay on the backend
-                            // picker so the user sees the new "active"
-                            // mark, but surface a confirmation line.
-                            self.call_status_msg =
-                                format!("Activated {chosen} ({}).", section.title());
-                        } else {
-                            self.call_status_msg.clear();
-                            self.config_field_selected = 0;
-                            self.screen = Screen::ConfigureFields;
-                        }
-                    }
-                    Err(reason) => {
-                        if fields.is_empty() {
-                            // Nothing the user can fix on a settings
-                            // screen — leave them where they are.
-                            self.call_status_msg = reason;
-                        } else {
-                            self.call_status_msg = format!(
-                                "{reason} (fill fields below; activate with Space when ready)"
-                            );
-                            self.config_field_selected = 0;
-                            self.screen = Screen::ConfigureFields;
-                        }
-                    }
+                if open_fields {
+                    self.config_field_selected = 0;
+                    self.screen = Screen::ConfigureFields;
                 }
             }
             _ => {}
@@ -460,118 +248,69 @@ impl App {
     }
 
     fn handle_configure_fields(&mut self, key: KeyEvent) {
-        let section = self.current_section();
+        let slot = self.current_section();
         let backend = self.current_backend_name();
-        let fields = screens::fields_for(section, &backend, &self.config);
-
-        // Guard against an empty field list — possible if the TOML config
-        // points the active backend at a section we no longer expose.
+        let fields = screens::fields_for(slot, &backend, &self.config);
         if fields.is_empty() {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
                 self.screen = Screen::ConfigureBackend;
             }
             return;
         }
-        // Cap any stale selection from a previous, larger field list.
-        if self.config_field_selected >= fields.len() {
-            self.config_field_selected = fields.len() - 1;
-        }
-
+        self.config_field_selected = self.config_field_selected.min(fields.len() - 1);
         match key.code {
             KeyCode::Esc => self.screen = Screen::ConfigureBackend,
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.config_field_selected > 0 { self.config_field_selected -= 1; }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.config_field_selected + 1 < fields.len() {
-                    self.config_field_selected += 1;
-                }
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.config_field_selected = self.config_field_selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.config_field_selected = (self.config_field_selected + 1).min(fields.len() - 1),
             KeyCode::Enter => {
-                let (name, current) = fields[self.config_field_selected].clone();
-                // Intercept the `voice` row — route to the voice picker
-                // instead of the free-form text editor.
+                let (name, shown) = fields[self.config_field_selected].clone();
                 if name == "voice" {
-                    self.open_voice_picker();
-                    return;
+                    return self.open_voice_picker();
                 }
-                // Strip masking when opening the editor for api-key fields so
-                // the user sees / can edit the real value (rather than the
-                // `••••••XXXX` preview).
-                let real = screens::unmasked_field_value(
-                    section, &backend, &name, &self.config
-                );
-                let kind = screens::field_kind(section, &backend, &name);
-                let value = real.unwrap_or(current);
+                let value = screens::raw_value(slot, &backend, &name, &self.config).unwrap_or(shown);
                 self.edit_buffer = Some(EditBuffer::new(
-                    format!("{} · {} · {}", section.title(), backend, name),
+                    format!("{} · {backend} · {name}", slot.title()),
                     value,
-                    EditTarget::Field {
-                        section,
-                        backend: backend.clone(),
-                        field: name,
-                    },
-                    kind,
+                    EditTarget::Field { slot, backend, field: name.clone() },
+                    screens::field_kind(&name),
                 ));
             }
             _ => {}
         }
     }
 
-    /// Open the voice picker for the currently-active (section, backend).
     fn open_voice_picker(&mut self) {
-        let section = self.current_section();
+        let slot = self.current_section();
         let backend = self.current_backend_name();
-        let presets = crate::tui::voice_catalog::presets(section, &backend);
-        let custom = crate::tui::voice_catalog::supports_custom(section, &backend);
-        let current = self.active_voice_id(section, &backend).unwrap_or_default();
-        // Initial cursor → currently-selected voice (preset or custom),
-        // falling back to the first preset.
-        let mut idx = 0usize;
-        for (i, p) in presets.iter().enumerate() {
-            if p.id == current {
-                idx = i;
-                break;
-            }
-        }
-        if custom && current == crate::tui::voice_catalog::CUSTOM_SENTINEL {
-            idx = presets.len(); // the custom… row
-        }
-        self.voice_picker_selected = idx;
+        let presets = voice_catalog::presets(slot, &backend);
+        let current = self.voice(slot, &backend).unwrap_or_default();
+        self.voice_picker_selected = if current == CUSTOM_VOICE && voice_catalog::supports_custom(slot, &backend) {
+            presets.len()
+        } else {
+            presets.iter().position(|p| p.id == current).unwrap_or(0)
+        };
         self.screen = Screen::VoicePicker;
     }
 
     fn handle_voice_picker(&mut self, key: KeyEvent) {
-        let section = self.current_section();
+        let slot = self.current_section();
         let backend = self.current_backend_name();
-        let presets = crate::tui::voice_catalog::presets(section, &backend);
-        let custom = crate::tui::voice_catalog::supports_custom(section, &backend);
-        let total = presets.len() + if custom { 1 } else { 0 };
+        let presets = voice_catalog::presets(slot, &backend);
+        let total = presets.len() + usize::from(voice_catalog::supports_custom(slot, &backend));
         if total == 0 {
             self.screen = Screen::ConfigureFields;
             return;
         }
-        if self.voice_picker_selected >= total {
-            self.voice_picker_selected = total - 1;
-        }
-
+        self.voice_picker_selected = self.voice_picker_selected.min(total - 1);
         match key.code {
             KeyCode::Esc => self.screen = Screen::ConfigureFields,
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.voice_picker_selected > 0 { self.voice_picker_selected -= 1; }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.voice_picker_selected + 1 < total {
-                    self.voice_picker_selected += 1;
-                }
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.voice_picker_selected = self.voice_picker_selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.voice_picker_selected = (self.voice_picker_selected + 1).min(total - 1),
             KeyCode::Enter => {
-                let chosen_id = if self.voice_picker_selected < presets.len() {
-                    presets[self.voice_picker_selected].id.to_string()
-                } else {
-                    crate::tui::voice_catalog::CUSTOM_SENTINEL.to_string()
-                };
-                self.set_active_voice_id(section, &backend, chosen_id);
+                let id = presets.get(self.voice_picker_selected).map_or(CUSTOM_VOICE, |p| p.id).to_string();
+                if let Err(e) = screens::commit_field(&mut self.config, slot, &backend, "voice", id) {
+                    self.call_status_msg = e;
+                }
                 self.dirty = true;
                 self.screen = Screen::ConfigureFields;
             }
@@ -579,66 +318,30 @@ impl App {
         }
     }
 
-    /// Read the currently-stored `voice` id from the active TTS shadow.
-    fn active_voice_id(&self, section: ConfigSection, backend: &str) -> Option<String> {
-        match (section, backend) {
-            (ConfigSection::Tts, "deepgram") => {
-                self.config.tts.deepgram.as_ref().map(|d| d.voice.clone())
-            }
-            (ConfigSection::Tts, "elevenlabs") => {
-                self.config.tts.elevenlabs.as_ref().map(|e| e.voice.clone())
-            }
-            (ConfigSection::Tts, "supertonic") => {
-                self.config.tts.supertonic.as_ref().map(|s| s.voice.clone())
-            }
-            (ConfigSection::Tts, "kokoro") => {
-                self.config.tts.kokoro.as_ref().map(|k| k.voice.clone())
-            }
+    fn voice(&self, slot: Slot, backend: &str) -> Option<String> {
+        let t = &self.config.tts;
+        match (slot, backend) {
+            (Slot::Tts, "deepgram") => t.deepgram.as_ref().map(|d| d.voice.clone()),
+            (Slot::Tts, "elevenlabs") => t.elevenlabs.as_ref().map(|e| e.voice.clone()),
+            (Slot::Tts, "supertonic") => t.supertonic.as_ref().map(|s| s.voice.clone()),
+            (Slot::Tts, "kokoro") => t.kokoro.as_ref().map(|k| k.voice.clone()),
             _ => None,
         }
     }
 
-    /// Write a new `voice` id into the active TTS shadow.
-    fn set_active_voice_id(&mut self, section: ConfigSection, backend: &str, id: String) {
-        match (section, backend) {
-            (ConfigSection::Tts, "deepgram") => {
-                if let Some(d) = self.config.tts.deepgram.as_mut() { d.voice = id; }
-            }
-            (ConfigSection::Tts, "elevenlabs") => {
-                if let Some(e) = self.config.tts.elevenlabs.as_mut() { e.voice = id; }
-            }
-            (ConfigSection::Tts, "supertonic") => {
-                if let Some(s) = self.config.tts.supertonic.as_mut() { s.voice = id; }
-            }
-            (ConfigSection::Tts, "kokoro") => {
-                if let Some(k) = self.config.tts.kokoro.as_mut() { k.voice = id; }
-            }
-            _ => {}
-        }
-    }
-
     fn handle_blueprint(&mut self, key: KeyEvent) {
-        let fields = screens::blueprint_fields(&self.config);
+        let fields = screens::pipeline_fields(&self.config);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Home,
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.config_field_selected > 0 { self.config_field_selected -= 1; }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.config_field_selected + 1 < fields.len() {
-                    self.config_field_selected += 1;
-                }
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.config_field_selected = self.config_field_selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.config_field_selected = (self.config_field_selected + 1).min(fields.len() - 1),
             KeyCode::Enter => {
-                let (name, current) = &fields[self.config_field_selected];
-                let kind = screens::blueprint_field_kind(name);
-                let value = screens::blueprint_full_value(&self.config, name)
-                    .unwrap_or_else(|| current.clone());
+                let Some((key, _)) = fields.get(self.config_field_selected) else { return };
                 self.edit_buffer = Some(EditBuffer::new(
-                    format!("Pipeline · {}", name),
-                    value,
-                    EditTarget::BlueprintField { field: name.clone() },
-                    kind,
+                    format!("Pipeline · {key}"),
+                    screens::pipeline_value(&self.config, key).unwrap_or_default(),
+                    EditTarget::Pipeline { key: key.clone() },
+                    screens::pipeline_kind(&self.config, key),
                 ));
             }
             _ => {}
@@ -648,319 +351,63 @@ impl App {
     fn handle_history(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Home,
-            KeyCode::Up | KeyCode::Char('k') => {
-                if self.history_selected > 0 { self.history_selected -= 1; }
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.history_selected = self.history_selected.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.history_selected + 1 < self.history_cache.len() {
-                    self.history_selected += 1;
-                }
+                self.history_selected = (self.history_selected + 1).min(self.history_cache.len().saturating_sub(1))
             }
-            KeyCode::Enter => {
-                if !self.history_cache.is_empty() {
-                    self.screen = Screen::HistoryDetail;
-                }
-            }
+            KeyCode::Enter if !self.history_cache.is_empty() => self.screen = Screen::HistoryDetail,
             KeyCode::Char('d') => {
-                if let Some(rec) = self.history_cache.get(self.history_selected).cloned() {
+                if let Some(rec) = self.history_cache.get(self.history_selected) {
                     let _ = self.history.delete(rec.id);
-                    self.history_cache = self.history.list().unwrap_or_default();
-                    if self.history_selected >= self.history_cache.len() {
-                        self.history_selected = self.history_cache.len().saturating_sub(1);
-                    }
+                    self.history_cache.remove(self.history_selected);
+                    self.history_selected = self.history_selected.min(self.history_cache.len().saturating_sub(1));
                 }
             }
-            _ => {}
-        }
-    }
-
-    fn handle_history_detail(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {
-                self.screen = Screen::History;
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_call(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.end_call();
-            }
-            KeyCode::Esc => self.end_call(),
             _ => {}
         }
     }
 
     fn handle_edit_key(&mut self, key: KeyEvent) {
-        use crate::tui::edit::{apply, parse_action, Action};
-        let Some(buf) = self.edit_buffer.as_mut() else { return; };
-
-        let action = parse_action(key);
-        match action {
-            Action::Cancel => {
-                self.edit_buffer = None;
-            }
-            Action::Commit => {
-                // Validate. If invalid, keep the editor open and surface the
-                // error so the user can fix it.
+        let Some(buf) = self.edit_buffer.as_mut() else { return };
+        match edit::parse_action(key) {
+            edit::Action::Cancel => self.edit_buffer = None,
+            edit::Action::Commit => {
                 if let Err(e) = buf.kind.validate(&buf.value) {
                     buf.error = Some(e);
                     return;
                 }
-                let buf = self.edit_buffer.take().unwrap();
-                let value = buf.value.clone();
-                match buf.commit {
-                    EditTarget::Field { section, backend, field } => {
-                        screens::commit_field(&mut self.config, section, &backend, &field, value);
+                let result = match &buf.commit {
+                    EditTarget::Field { slot, backend, field } => {
+                        screens::commit_field(&mut self.config, *slot, backend, field, buf.value.clone())
                     }
-                    EditTarget::BlueprintField { field } => {
-                        screens::commit_blueprint_field(&mut self.config, &field, value);
+                    EditTarget::Pipeline { key } => screens::commit_pipeline(&mut self.config, key, &buf.value),
+                };
+                match result {
+                    Ok(()) => {
+                        self.edit_buffer = None;
+                        self.dirty = true;
                     }
+                    Err(e) => buf.error = Some(e),
                 }
-                self.dirty = true;
             }
             other => {
-                apply(buf, other);
+                edit::apply(buf, other);
             }
         }
     }
 
-    // ── Helpers ─────────────────────────────────────────────────────────────
+    // ── Selection helpers (used by ui.rs) ──────────────────────────────────
 
-    pub fn current_section(&self) -> ConfigSection {
-        ConfigSection::ALL[self.config_section_selected.min(ConfigSection::ALL.len() - 1)]
-    }
-
-    pub fn current_backend_idx(&self) -> usize {
-        let section = self.current_section();
-        let active = self.active_backend(section);
-        section.backends().iter().position(|b| *b == active).unwrap_or(0)
+    pub fn current_section(&self) -> Slot {
+        Slot::ALL[self.config_section_selected.min(Slot::ALL.len() - 1)]
     }
 
     pub fn current_backend_name(&self) -> String {
-        let section = self.current_section();
-        let backends = section.backends();
-        backends[self.config_backend_selected.min(backends.len() - 1)].to_string()
+        let backends = self.current_section().backends();
+        backends.get(self.config_backend_selected.min(backends.len().saturating_sub(1))).copied().unwrap_or_default().to_string()
     }
 
-    pub fn active_backend(&self, section: ConfigSection) -> &str {
-        match section {
-            ConfigSection::Stt => &self.config.stt.backend,
-            ConfigSection::Tts => &self.config.tts.backend,
-            ConfigSection::Llm => &self.config.llm.backend,
-            ConfigSection::Vad => &self.config.vad.backend,
-            // Turn detectors store "stub" internally; surface that as "off" in the UI.
-            ConfigSection::AudioTurn => match self.config.audio_turn_detector.backend.as_str() {
-                "stub" | "" => "off",
-                other => other,
-            },
-            ConfigSection::TextTurn => match self.config.text_turn_detector.backend.as_str() {
-                "stub" | "" => "off",
-                other => other,
-            },
-        }
-    }
-
-    /// Returns `Err(reason)` if the backend the user is trying to activate
-    /// requires additional configuration that's missing (e.g. Supertonic
-    /// without a voice example).
-    pub fn validate_activate(&self, section: ConfigSection, backend: &str) -> Result<(), String> {
-        use crate::tui::voice_catalog::CUSTOM_SENTINEL;
-
-        const AUDIO_EXTS: &[&str] =
-            &["wav", "mp3", "flac", "m4a", "ogg", "opus", "aac", "aiff"];
-
-        fn ext_of(p: &std::path::Path) -> String {
-            p.extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default()
-        }
-
-        match (section, backend) {
-            // ── Supertonic ──
-            (ConfigSection::Tts, "supertonic") => {
-                let s = self
-                    .config
-                    .tts
-                    .supertonic
-                    .as_ref()
-                    .ok_or_else(|| "Supertonic config missing".to_string())?;
-                if s.voice != CUSTOM_SENTINEL {
-                    return Ok(()); // preset — always activatable
-                }
-                let path = s.voice_example_path.trim();
-                if path.is_empty() {
-                    return Err(
-                        "Supertonic 'custom' needs a voice_styles/*.json file — set voice_example_path or pick a preset.".into()
-                    );
-                }
-                let p = std::path::Path::new(path);
-                if !p.exists() {
-                    return Err(format!("voice_example_path does not exist: {path}"));
-                }
-                let ext = ext_of(p);
-                if AUDIO_EXTS.contains(&ext.as_str()) {
-                    return Err(format!(
-                        "Supertonic doesn't support raw-audio cloning yet — supply a `voice_styles/*.json` file or pick a preset (got .{ext})"
-                    ));
-                }
-                if ext != "json" {
-                    return Err(format!(
-                        "Supertonic custom voice must be a `.json` style descriptor (got .{ext})"
-                    ));
-                }
-                Ok(())
-            }
-            // ── ElevenLabs ──
-            (ConfigSection::Tts, "elevenlabs") => {
-                let e = self
-                    .config
-                    .tts
-                    .elevenlabs
-                    .as_ref()
-                    .ok_or_else(|| "ElevenLabs config missing".to_string())?;
-                if e.api_key.trim().is_empty() {
-                    return Err("ElevenLabs needs an api_key.".into());
-                }
-                if e.voice != CUSTOM_SENTINEL {
-                    return Ok(()); // preset id — always activatable
-                }
-                let path = e.voice_example_path.trim();
-                if path.is_empty() {
-                    return Err(
-                        "ElevenLabs 'custom' needs an audio sample — set voice_example_path or pick a preset.".into()
-                    );
-                }
-                let p = std::path::Path::new(path);
-                if !p.exists() {
-                    return Err(format!("voice_example_path does not exist: {path}"));
-                }
-                let ext = ext_of(p);
-                if !AUDIO_EXTS.contains(&ext.as_str()) {
-                    return Err(format!(
-                        "ElevenLabs cloning needs an audio file (.wav/.mp3/.flac/.m4a/.ogg/.opus/.aac/.aiff), got .{ext}"
-                    ));
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    // ── Call lifecycle ──────────────────────────────────────────────────────
-
-    fn start_call(&mut self) {
-        if self.session_handle.is_some() { return; }
-
-        // Always persist current config so spawned task can rely on disk-state.
-        if self.dirty {
-            let _ = self.config.save_toml(&self.config_path);
-            self.dirty = false;
-        }
-
-        // The first time a heavy backend (Whisper / SenseVoice / Supertonic
-        // / LiveKit) is constructed, it extracts ~hundreds of MB of model
-        // weights from the binary to disk cache. We do that work on a
-        // dedicated blocking thread so the TUI keeps drawing the loading
-        // screen. The blocking thread spins up its own current-thread
-        // Tokio runtime so NexusSession can `awaken().await` and the
-        // session's spawned stage tasks have a runtime to run on for the
-        // entire call lifetime.
-        self.loading_label = "Booting VESPER — preparing models…".into();
-        self.loading_stack = format!(
-            "stt={}  tts={}  llm={}  vad={}",
-            self.config.stt.backend,
-            self.config.tts.backend,
-            self.config.llm.backend,
-            self.config.vad.backend,
-        );
-        self.loading_tick = 0;
-
-        let cfg = self.config.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                session_runtime::build_session(&cfg)
-            }));
-            let result: anyhow::Result<SessionHandle> = match outcome {
-                Ok(r) => r,
-                Err(payload) => {
-                    let msg = if let Some(s) = payload.downcast_ref::<&'static str>() {
-                        (*s).to_string()
-                    } else if let Some(s) = payload.downcast_ref::<String>() {
-                        s.clone()
-                    } else {
-                        "(panic with non-string payload)".to_string()
-                    };
-                    tracing::error!(target: "megan_cli", panic = %msg, "session construction panicked");
-                    Err(anyhow::anyhow!("panic during backend init: {msg}"))
-                }
-            };
-            let _ = tx.send(result);
-        });
-
-        self.loading_rx = Some(rx);
-        self.call_status_msg.clear();
-        self.screen = Screen::Loading;
-    }
-
-    /// Called by the main loop when the loading future resolves.
-    pub fn on_load_done(&mut self, result: anyhow::Result<SessionHandle>) {
-        match result {
-            Ok(handle) => {
-                // Reset lane state for the new call (defaults all `armed`
-                // flags + freshness clocks), then sync-prime the EOU lanes
-                // from the handle's known-armed truth so the TUI never
-                // shows "💤 off" when a real detector is configured. The
-                // event pump still updates prob + threshold + freshness
-                // when predictions arrive.
-                self.lane_state = crate::tui::lanes::LaneState::default();
-                self.lane_state.audio_eou_armed     = handle.audio_td_armed;
-                self.lane_state.audio_eou_threshold = handle.audio_td_threshold;
-                self.lane_state.text_eou_armed      = handle.text_td_armed;
-                self.lane_state.text_eou_threshold  = handle.text_td_threshold;
-
-                self.session_handle = Some(handle);
-                self.call_record = Some(CallRecord::new(
-                    self.config.stt.backend.clone(),
-                    self.config.tts.backend.clone(),
-                    self.config.llm.backend.clone(),
-                    self.config.vad.backend.clone(),
-                ));
-                self.call_assistant_buf.clear();
-                self.call_status_msg.clear();
-                self.session_state = Phase::Listening;
-                self.loading_label.clear();
-                self.screen = Screen::Call;
-            }
-            Err(e) => {
-                self.call_status_msg = format!("Cannot start call: {e:#}");
-                self.loading_label.clear();
-                self.screen = Screen::Home;
-            }
-        }
-    }
-
-    fn end_call(&mut self) {
-        if let Some(handle) = self.session_handle.take() {
-            // SessionHandle::end is async (it `decommission().await`s
-            // the library session). Fire-and-forget here so the UI
-            // returns to Home instantly; the teardown runs to completion
-            // in the background.
-            tokio::spawn(async move { handle.end().await; });
-        }
-        if let Some(mut rec) = self.call_record.take() {
-            rec.ended_at = Some(chrono::Utc::now());
-            if !rec.transcript.is_empty() {
-                if let Err(e) = self.history.save(&rec) {
-                    warn!("could not save history: {e:#}");
-                }
-            }
-        }
-        self.history_cache = self.history.list().unwrap_or_default();
-        self.screen = Screen::Home;
+    pub fn active_backend(&self, slot: Slot) -> &str {
+        self.config.backend(slot)
     }
 }

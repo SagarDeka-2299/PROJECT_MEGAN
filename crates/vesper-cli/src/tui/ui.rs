@@ -6,9 +6,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Gauge, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::session_runtime::Phase;
+use crate::app_config::Slot;
 use crate::history::Speaker;
-use crate::tui::app::{App, ConfigSection, Screen};
+use crate::tui::app::{App, Screen};
+use vesper::Phase;
 use crate::tui::screens;
 
 const ACCENT: Color = Color::Rgb(255, 73, 109); // VESPER's iconic glow
@@ -34,7 +35,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-fn frame(title: &str) -> Block {
+fn frame(title: &str) -> Block<'_> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -128,11 +129,10 @@ fn draw_configure(f: &mut Frame, app: &mut App, area: Rect) {
         .constraints([Constraint::Min(8), Constraint::Length(3)])
         .split(area);
 
-    let items: Vec<ListItem> = ConfigSection::ALL
+    let items: Vec<ListItem> = Slot::ALL
         .iter()
         .enumerate()
         .map(|(i, sec)| {
-            // active_backend() maps internal "stub" → "off" for turn detectors.
             let active = app.active_backend(*sec).to_string();
             let text = format!("  {:<24}  active: {}", sec.title(), active);
             let style = if i == app.config_section_selected {
@@ -173,11 +173,11 @@ fn draw_configure_backend(f: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .enumerate()
         .map(|(i, name)| {
-            let marker = if **name == active { "●" } else { "○" };
+            let marker = if *name == active { "●" } else { "○" };
             let text = format!("  {marker}  {name}");
             let style = if i == app.config_backend_selected {
                 Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
-            } else if **name == active {
+            } else if *name == active {
                 Style::default().fg(ACCENT)
             } else {
                 Style::default().fg(Color::White)
@@ -257,12 +257,12 @@ fn draw_blueprint(f: &mut Frame, app: &mut App, area: Rect) {
         .constraints([Constraint::Min(8), Constraint::Length(3)])
         .split(area);
 
-    let fields = screens::blueprint_fields(&app.config);
+    let fields = screens::pipeline_fields(&app.config);
     let items: Vec<ListItem> = fields
         .iter()
         .enumerate()
         .map(|(i, (name, value))| {
-            let text = format!("  {name:<26}  {value}");
+            let text = format!("  {name:<38}  {value}");
             let style = if i == app.config_field_selected {
                 Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
             } else {
@@ -272,7 +272,7 @@ fn draw_blueprint(f: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
-    let list = List::new(items).block(frame("Pipeline blueprint (timing + sample rates)"));
+    let list = List::new(items).block(frame("Pipeline — system prompt, memory, timing, resilience"));
     f.render_widget(list, chunks[0]);
 
     let hints = Paragraph::new(Line::from(vec![
@@ -577,17 +577,11 @@ fn draw_call(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_pipeline_lanes(f: &mut Frame, app: &mut App, area: Rect) {
     let lanes = &app.lane_state;
 
-    // Mic / speaker amplitudes come from the runtime's level meter,
-    // not from the event stream — that's a per-byte signal too noisy
-    // for SessionEvent.
-    let mic_rms_bin: u64 = if lanes.vad_fresh.within(500) {
-        ((lanes.vad_rms.min(0.3) / 0.3) * 100.0).clamp(0.0, 100.0) as u64
-    } else { 0 };
+    // Mic / speaker levels come straight from the audio devices (post-AEC mic,
+    // actual speaker feed), sampled every UI tick — not from session events.
+    let mic_rms_bin = ((app.mic_level.min(0.3) / 0.3) * 100.0).clamp(0.0, 100.0) as u64;
     let spk_recent = lanes.playback_fresh.within(1000);
-    let spk_meter: Vec<u64> = match app.session_handle.as_ref() {
-        Some(h) => h.level_meter.lock().map(|g| g.iter().copied().collect()).unwrap_or_default(),
-        None => Vec::new(),
-    };
+    let spk_meter: Vec<u64> = app.spk_meter.iter().copied().collect();
 
     // Build the 10 lane lines as styled spans.
     let mut lines: Vec<Line> = Vec::with_capacity(11);
@@ -612,7 +606,7 @@ fn draw_pipeline_lanes(f: &mut Frame, app: &mut App, area: Rect) {
         lines.push(Line::from(vec![
             Span::raw(" 🎤  Mic       "),
             Span::styled(bar(mic_rms_bin as f32 / 100.0, 12), style),
-            Span::raw(format!(" rms {:.3}", lanes.vad_rms)),
+            Span::raw(format!(" rms {:.3}", app.mic_level)),
         ]));
     }
 

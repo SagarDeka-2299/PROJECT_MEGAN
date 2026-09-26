@@ -200,9 +200,9 @@ fn run_generation(
     for chunk_start in (0..tokens.len()).step_by(PREFILL_CHUNK) {
         let chunk_end = (chunk_start + PREFILL_CHUNK).min(tokens.len());
         batch.clear();
-        for i in chunk_start..chunk_end {
+        for (i, &token) in tokens.iter().enumerate().take(chunk_end).skip(chunk_start) {
             // Request logits only on the very last prompt token of the final chunk.
-            batch.add(tokens[i], i as i32, &[0], i == last)?;
+            batch.add(token, i as i32, &[0], i == last)?;
         }
         ctx.decode(&mut batch)?;
     }

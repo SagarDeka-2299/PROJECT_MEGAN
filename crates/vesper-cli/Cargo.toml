@@ -2,6 +2,7 @@
 name        = "vesper-cli"
 version     = "0.1.0"
 edition     = "2021"
+rust-version.workspace = true
 description = "VESPER CLI binary — TUI for managing voice agent config + live calls"
 license     = "MIT"
 build       = "build.rs"
@@ -11,9 +12,9 @@ name = "vesper"
 path = "src/main.rs"
 
 [build-dependencies]
-ureq   = { version = "2", default-features = false, features = ["tls"] }
+vesper-build = { path = "../vesper-build" }
 flate2 = "1"
-tar    = "0.4"
+tar    = { workspace = true }
 zip    = { version = "0.6", default-features = false, features = ["deflate"] }
 
 [features]
@@ -79,10 +80,9 @@ stt-deepgram    = { path = "../stt-deepgram" }
 tts-deepgram    = { path = "../tts-deepgram" }
 tts-elevenlabs  = { path = "../tts-elevenlabs" }
 llm-openai      = { path = "../llm-openai" }
-llm-gemini      = { path = "../llm-gemini" }
 
-# Optional local backends — every one ships its model weights inside the
-# resulting binary via include_bytes! (see each crate's build.rs).
+# Optional local backends — weights are fetched at build time into the shared
+# models dir (see each crate's build.rs) and loaded from disk at runtime.
 asr-sensevoice         = { path = "../asr-sensevoice",         optional = true }
 asr-whisper            = { path = "../asr-whisper",            optional = true }
 vad-earshot            = { path = "../vad-earshot",            optional = true }
@@ -92,21 +92,24 @@ turn-detector-livekit  = { path = "../turn-detector-livekit",  optional = true }
 tts-supertonic         = { path = "../tts-supertonic",         optional = true }
 tts-kokoro             = { path = "../tts-kokoro",             optional = true }
 
-tokio              = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs"] }
-tokio-util         = { version = "0.7", features = ["rt"] }
-anyhow             = "1"
-tracing            = "0.1"
+tokio              = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs"] }
+tokio-util         = { workspace = true, features = ["rt"] }
+anyhow             = { workspace = true }
+tracing            = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-async-trait        = "0.1"
-futures            = "0.3"
+async-trait        = { workspace = true }
+futures            = { workspace = true }
 
 # Config / history (de)serialization
-serde      = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde      = { workspace = true }
+serde_json = { workspace = true }
 toml       = "0.8"
 
 # Microphone capture + speaker playback
 cpal = "0.15"
+
+# Lock-free SPSC rings between device callbacks and worker threads (real-time safe)
+rtrb = "0.4"
 
 # Acoustic echo cancellation — WebRTC AEC3 engine (opt-in via `aec-webrtc`).
 # `bundled` builds the vendored C++ (meson/ninja) so no system lib is needed.
@@ -118,19 +121,15 @@ crossterm  = "0.28"
 
 # History timestamps + IDs + file paths
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
-dirs   = "5"
+dirs   = { workspace = true }
 uuid   = { version = "1", features = ["v4", "serde"] }
 
 # Used to redirect stderr fd → log file at startup so chatty C libraries
 # (objc runtime, ONNX Runtime, sherpa) don't corrupt the alternate-screen TUI.
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 # macOS full-duplex AEC via the VoiceProcessingIO audio unit (see the `aec`
 # feature). Already in the tree via cpal, so no extra build cost.
 [target.'cfg(target_os = "macos")'.dependencies]
 coreaudio-rs = "0.11"
-
-# sherpa-rs-sys is pinned to keep the sensevoice ASR crate building against the
-# version that exposes the high-level `sense_voice` module.
-sherpa-rs-sys = "=0.6.8"

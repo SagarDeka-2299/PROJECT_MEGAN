@@ -205,7 +205,7 @@ async fn think(
         };
         tokens += 1;
         ctx.events.emit(SessionEvent::AssistantToken(token.clone()));
-        if tokens % 8 == 0 {
+        if tokens.is_multiple_of(8) {
             ctx.events.emit(SessionEvent::LlmTokenCount(tokens));
         }
         for sentence in clause.push(&token) {

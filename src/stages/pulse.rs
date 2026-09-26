@@ -203,7 +203,9 @@ mod tests {
     use crate::stages::shared;
     use crate::traits::EnergyVad;
 
-    fn rig(spec: Spec) -> (Ctx, mpsc::Sender<Vec<f32>>, mpsc::Receiver<Vec<f32>>, PulseIo, watch::Receiver<bool>, Arc<Vad>, Eou) {
+    type Rig = (Ctx, mpsc::Sender<Vec<f32>>, mpsc::Receiver<Vec<f32>>, PulseIo, watch::Receiver<bool>, Arc<Vad>, Eou);
+
+    fn rig(spec: Spec) -> Rig {
         let spec = Arc::new(spec);
         let (events, _rx) = Events::channel(1024);
         let ctx = Ctx::new(spec.clone(), Arc::new(Halt::new()), events);

@@ -3,7 +3,7 @@
 //! equivalent via the `dirs` crate).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -97,6 +97,7 @@ impl CallRecord {
     }
 }
 
+#[derive(Clone)]
 pub struct HistoryStore {
     root: PathBuf,
 }
@@ -111,8 +112,6 @@ impl HistoryStore {
         fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
         Ok(Self { root })
     }
-
-    pub fn root(&self) -> &Path { &self.root }
 
     pub fn save(&self, record: &CallRecord) -> anyhow::Result<()> {
         let path = self.root.join(format!("{}.json", record.id));
@@ -137,7 +136,7 @@ impl HistoryStore {
                 out.push(rec);
             }
         }
-        out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        out.sort_by_key(|r| std::cmp::Reverse(r.started_at));
         Ok(out)
     }
 

@@ -59,7 +59,7 @@ pub fn render_chat(turns: &[String]) -> String {
     // If there is no trailing user turn at all (e.g. zero turns or last was
     // assistant), append an empty user prompt so the model has something to
     // predict against. This path is rare but defensive.
-    if turns.is_empty() || turns.len() % 2 == 0 {
+    if turns.is_empty() || turns.len().is_multiple_of(2) {
         out.push_str("<|im_start|>user\n");
     }
     out

@@ -4,16 +4,10 @@
 //! Override the config location with `VESPER_CONFIG=/path cargo run -p vesper-cli`.
 
 mod app_config;
-// Echo cancellation engines (build-time selectable; see the `aec-*` features).
-#[cfg(feature = "aec-webrtc")]
-mod aec;
-#[cfg(all(target_os = "macos", feature = "aec-vpio", not(feature = "aec-webrtc")))]
-mod audio_vpio;
-mod audio_io;
-mod embedded_models;
-mod embedded_onnx;
+mod audio;
 mod factory;
 mod history;
+mod ort_runtime;
 mod session_runtime;
 mod tui;
 
@@ -26,26 +20,23 @@ use tracing_subscriber::EnvFilter;
 
 use crate::app_config::AppConfig;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     init_logging();
     redirect_stderr_to_log();
-
-    // Materialize the embedded ONNX Runtime dylib and point ORT_DYLIB_PATH at
-    // it BEFORE any backend constructs an `ort::Session`. Without this the
-    // ort crate's `load-dynamic` mode can't find libonnxruntime at runtime.
-    if let Err(e) = embedded_onnx::ensure_onnx_dylib() {
-        eprintln!("warning: could not stage embedded onnxruntime: {e:#}");
+    // Before the runtime spawns threads (`set_var` is not thread-safe) and
+    // before any backend creates an ORT session.
+    if let Err(e) = ort_runtime::init() {
+        tracing::warn!(target: "vesper_cli", "ONNX Runtime not located: {e:#}");
     }
-
-    let config_path = AppConfig::default_path();
-    tui::run(config_path).await?;
-    Ok(())
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(tui::run(AppConfig::default_path()))
 }
 
 /// Redirect file descriptor 2 (stderr) to the log file so the alternate-screen
-/// TUI never gets corrupted by C-side chatter (objc class warnings, ONNX
-/// Runtime informational prints, sherpa-rs diagnostics).
+/// TUI never gets corrupted by C-side chatter (ONNX Runtime, whisper.cpp,
+/// llama.cpp, sherpa-onnx diagnostics).
 #[cfg(unix)]
 fn redirect_stderr_to_log() {
     use std::os::unix::io::AsRawFd;
@@ -106,11 +97,11 @@ struct FileWriterGuard(Arc<Mutex<std::fs::File>>);
 
 impl Write for FileWriterGuard {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut g = self.0.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "log mutex poisoned"))?;
+        let mut g = self.0.lock().map_err(|_| std::io::Error::other("log mutex poisoned"))?;
         g.write(buf)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        let mut g = self.0.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "log mutex poisoned"))?;
+        let mut g = self.0.lock().map_err(|_| std::io::Error::other("log mutex poisoned"))?;
         g.flush()
     }
 }

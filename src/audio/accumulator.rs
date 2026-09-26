@@ -128,10 +128,16 @@ impl Clause {
                 // Split at the last space before `max_len`; the cut is snapped
                 // to a char boundary so multi-byte text (emoji, Devanagari…)
                 // can never be sliced mid-character.
-                let cap = self.buffer.floor_char_boundary(self.max_len);
+                let mut cap = self.max_len;
+                while !self.buffer.is_char_boundary(cap) {
+                    cap -= 1;
+                }
                 let split_at = match self.buffer[..cap].rfind(' ') {
                     Some(i) if i > 0 => i,
-                    _ => cap.max(self.buffer.ceil_char_boundary(1)),
+                    // No space: cut at the boundary, but always make progress
+                    // (at least one whole character).
+                    _ if cap > 0 => cap,
+                    _ => self.buffer.chars().next().map_or(0, char::len_utf8),
                 };
                 let sentence: String = self.buffer.drain(..split_at).collect();
                 // Trim leading space left after drain

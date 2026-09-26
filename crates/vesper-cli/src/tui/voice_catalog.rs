@@ -3,7 +3,7 @@
 //! Single source of truth for the `Screen::VoicePicker` list and for the
 //! `screens::fields_for` voice row.
 
-use crate::tui::app::ConfigSection;
+use crate::app_config::{Slot, CUSTOM_VOICE};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Preset {
@@ -13,38 +13,37 @@ pub struct Preset {
     pub display: &'static str,
 }
 
-pub const CUSTOM_SENTINEL: &str = "custom";
 
 /// All presets for a provider, in display order. First entry is the default.
-pub fn presets(section: ConfigSection, backend: &str) -> &'static [Preset] {
+pub fn presets(section: Slot, backend: &str) -> &'static [Preset] {
     match (section, backend) {
-        (ConfigSection::Tts, "deepgram") => &DEEPGRAM_VOICES,
-        (ConfigSection::Tts, "elevenlabs") => &ELEVENLABS_VOICES,
-        (ConfigSection::Tts, "supertonic") => &SUPERTONIC_VOICES,
-        (ConfigSection::Tts, "kokoro") => &KOKORO_VOICES,
+        (Slot::Tts, "deepgram") => &DEEPGRAM_VOICES,
+        (Slot::Tts, "elevenlabs") => &ELEVENLABS_VOICES,
+        (Slot::Tts, "supertonic") => &SUPERTONIC_VOICES,
+        (Slot::Tts, "kokoro") => &KOKORO_VOICES,
         _ => &[],
     }
 }
 
 /// True iff the provider exposes the `custom…` row at the bottom of the
 /// picker (user-supplied voice example).
-pub fn supports_custom(section: ConfigSection, backend: &str) -> bool {
+pub fn supports_custom(section: Slot, backend: &str) -> bool {
     matches!(
         (section, backend),
-        (ConfigSection::Tts, "elevenlabs") | (ConfigSection::Tts, "supertonic")
+        (Slot::Tts, "elevenlabs") | (Slot::Tts, "supertonic")
     )
 }
 
 /// Default preset id for a (section, backend). Empty string if the provider
 /// has no preset list.
-pub fn default_preset(section: ConfigSection, backend: &str) -> &'static str {
+pub fn default_preset(section: Slot, backend: &str) -> &'static str {
     presets(section, backend).first().map(|p| p.id).unwrap_or("")
 }
 
 /// Resolve a stored `voice` id to its display label. Falls back to the id
 /// itself when the catalog doesn't know it (e.g. user-typed `voice_id`).
-pub fn display_for(section: ConfigSection, backend: &str, id: &str) -> String {
-    if id == CUSTOM_SENTINEL {
+pub fn display_for(section: Slot, backend: &str, id: &str) -> String {
+    if id == CUSTOM_VOICE {
         return "custom…".into();
     }
     for p in presets(section, backend) {

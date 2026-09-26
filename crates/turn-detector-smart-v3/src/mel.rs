@@ -13,6 +13,9 @@
 //! input slice is always 128_000 samples (the engine's `shape_input` helper
 //! already pads / trims to that length before we run).
 
+// Index loops mirror the reference (librosa / HF) formulas line for line.
+#![allow(clippy::needless_range_loop)]
+
 use std::sync::{Arc, OnceLock};
 
 use ndarray::Array3;
@@ -146,10 +149,9 @@ fn stft(
 }
 
 /// Cache the FFT plan, Hann window, and mel filterbank for the lifetime of
-/// the process. Building them on every call cost ~50-100 ms of allocation
-/// + filter construction — which, run every 200 ms, was enough to glitch the
-/// cpal callback's audio output (the user reported sample-rate-like
-/// crackling immediately after the model started actually predicting).
+/// the process. Building them on every call cost ~50-100 ms of allocation and
+/// filter construction — which, run every 200 ms, was enough to glitch the
+/// audio output.
 struct MelCache {
     fft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,

@@ -115,7 +115,11 @@ fn strip_special_tags(s: &str) -> String {
     for c in s.chars() {
         match c {
             '<' if !in_tag => in_tag = true,
-            '>' if in_tag => in_tag = false,
+            // A tag separates segments: keep the words on either side apart.
+            '>' if in_tag => {
+                in_tag = false;
+                out.push(' ');
+            }
             _ if !in_tag => out.push(c),
             _ => {}
         }

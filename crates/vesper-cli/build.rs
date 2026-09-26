@@ -1,168 +1,91 @@
-//! Downloads TWO ONNX Runtime shared libraries because the workspace has
-//! two consumers with incompatible version requirements:
+//! Build-time setup for the `vesper` binary:
 //!
-//! * **sherpa-rs-sys** (SenseVoice STT) is linked against ONNX Runtime
-//!   1.17.1 with an `@rpath/libonnxruntime.1.17.1.dylib` reference baked
-//!   into the binary at link time. dyld must resolve that at exec time —
-//!   we satisfy it by shipping `libonnxruntime.1.17.1.dylib` next to the
-//!   executable.
-//!
-//! * **`ort = "2.0.0-rc.11"`** dlopens its dylib at runtime (via
-//!   `ORT_DYLIB_PATH`) and refuses to attach to anything older than the
-//!   1.23.x series — its `ORT_API_VERSION = 23`. We extract a 1.23.0
-//!   build into the cache directory and point `ORT_DYLIB_PATH` at it
-//!   from `embedded_onnx.rs`.
-//!
-//! Both dylibs are also embedded into the binary via `include_bytes!`
-//! (see `src/embedded_onnx.rs`) so a stripped binary stays self-contained.
+//! 1. **`cfg(vpio)`** — set when macOS VoiceProcessingIO is the echo canceller
+//!    (`aec-vpio` on macOS without `aec-webrtc`), so the source uses one short
+//!    `#[cfg(vpio)]` instead of repeating the full predicate.
+//! 2. **ONNX Runtime 1.23** — the runtime `ort 2.0.0-rc.11` dlopens
+//!    (`load-dynamic`). Fetched once into the shared models dir (hash-pinned)
+//!    like any model; `src/ort_runtime.rs` points `ORT_DYLIB_PATH` at it. It is
+//!    never embedded in the binary.
+//! 3. **rpath** — with `sensevoice`, `sherpa-rs-sys` copies its own ORT 1.17
+//!    next to the executable; `@executable_path` / `$ORIGIN` lets the loader
+//!    find it.
 
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
-use std::path::PathBuf;
 
-/// Version sherpa-rs-sys 0.6.8 was linked against. Must be reachable via
-/// `@rpath` at exec time.
-const SHERPA_VERSION: &str = "1.17.1";
-/// Version `ort 2.0.0-rc.11` expects at runtime (its API version is 23,
-/// which maps to ONNX Runtime 1.23.x).
+use vesper_build::Model;
+
 const ORT_VERSION: &str = "1.23.0";
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=VESPER_MODEL_CACHE_DIR");
+    let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let feature = |f: &str| env::var_os(format!("CARGO_FEATURE_{f}")).is_some();
 
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR not set"));
-    let cache = env::var_os("VESPER_MODEL_CACHE_DIR").map(PathBuf::from);
-
-    // ── Embed link rpaths so `./vesper` finds libonnxruntime.1.17.1.dylib at
-    // launch. (sherpa-rs-sys baked an unresolved @rpath into the binary;
-    // dyld must resolve at exec time, before main() runs.)
-    match target_os.as_str() {
-        "macos" => {
-            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/");
-            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../lib/");
-            if let Some(home) = env::var_os("HOME") {
-                let cache_path = PathBuf::from(home)
-                    .join("Library/Caches/vesper/onnxruntime");
-                println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cache_path.display());
-            }
-        }
-        "linux" => {
-            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/");
-            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/");
-        }
-        _ => {}
+    println!("cargo::rustc-check-cfg=cfg(vpio)");
+    if os == "macos" && feature("AEC_VPIO") && !feature("AEC_WEBRTC") {
+        println!("cargo:rustc-cfg=vpio");
     }
 
-    // ── Download both versions ─────────────────────────────────────────────
-    for version in [SHERPA_VERSION, ORT_VERSION] {
-        let (url, inner_path, dylib_name) =
-            platform_artifact(&target_os, &target_arch, version)
-                .expect("unsupported host target");
-
-        let target = out_dir.join(&dylib_name);
-
-        // OUT_DIR / VESPER_MODEL_CACHE_DIR fast paths.
-        if !target.exists() {
-            if let Some(c) = cache.as_ref() {
-                let cached = c.join(&dylib_name);
-                if cached.exists() {
-                    fs::copy(&cached, &target).expect("copy cached dylib");
-                }
-            }
-        }
-        if !target.exists() {
-            eprintln!("onnxruntime: downloading {url}");
-            let mut resp = ureq::get(&url)
-                .call()
-                .expect("GET onnxruntime archive")
-                .into_reader();
-            let mut archive = Vec::new();
-            resp.read_to_end(&mut archive).expect("read archive");
-
-            let bytes = extract_dylib(&target_os, &archive, &inner_path);
-            {
-                let staging = target.with_extension("partial");
-                fs::File::create(&staging)
-                    .expect("create staging")
-                    .write_all(&bytes)
-                    .expect("write dylib");
-                fs::rename(&staging, &target).expect("rename dylib");
-            }
-            if let Some(c) = cache.as_ref() {
-                fs::create_dir_all(c).ok();
-                fs::copy(&target, c.join(&dylib_name)).ok();
-            }
-        }
-
-        // ── Mirror only the SHERPA dylib next to the executable.
-        // ort's dylib is dlopen()'d from the cache dir at runtime — having
-        // it as a sidecar would just cause "loaded twice" warnings.
-        if version == SHERPA_VERSION {
-            if let Some(profile_dir) = out_dir.ancestors().nth(3) {
-                let beside = profile_dir.join(&dylib_name);
-                fs::copy(&target, &beside).ok();
-            }
+    if feature("SENSEVOICE") {
+        match os.as_str() {
+            "macos" => println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/"),
+            "linux" => println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/"),
+            _ => {}
         }
     }
+
+    let Some((archive, lib)) = ort_artifact(&os, &arch) else {
+        println!("cargo:warning=no prebuilt ONNX Runtime for {os}/{arch}; set ORT_DYLIB_PATH at runtime");
+        return;
+    };
+    println!("cargo:rustc-env=VESPER_ORT_LIB=onnxruntime/{}", lib);
+    let Some(dir) = vesper_build::prepare() else { return };
+    let target = dir.join("onnxruntime").join(lib);
+    println!("cargo:rerun-if-changed={}", target.display());
+    if target.is_file() {
+        return;
+    }
+    let archive_path = dir.join(archive.file);
+    if let Err(e) = vesper_build::fetch(&archive, &archive_path).and_then(|_| extract(&archive_path, lib, &target)) {
+        panic!("ONNX Runtime {ORT_VERSION}: {e}\nURL: {}", archive.url);
+    }
+    fs::remove_file(&archive_path).ok();
 }
 
-fn platform_artifact(
-    target_os: &str,
-    target_arch: &str,
-    version: &str,
-) -> Option<(String, String, String)> {
-    let (slug, dylib) = match (target_os, target_arch) {
-        ("macos", "aarch64") => ("osx-arm64", format!("libonnxruntime.{version}.dylib")),
-        ("macos", "x86_64") => ("osx-x86_64", format!("libonnxruntime.{version}.dylib")),
-        ("linux", "x86_64") => ("linux-x64", format!("libonnxruntime.so.{version}")),
-        ("linux", "aarch64") => ("linux-aarch64", format!("libonnxruntime.so.{version}")),
-        ("windows", "x86_64") => ("win-x64", "onnxruntime.dll".to_string()),
+/// `(archive, library file name inside it)` for the host target.
+fn ort_artifact(os: &str, arch: &str) -> Option<(Model, &'static str)> {
+    let (file, url, size, sha, lib) = match (os, arch) {
+        ("macos", "aarch64") => ("onnxruntime/ort-osx-arm64.tgz", "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-osx-arm64-1.23.0.tgz", 9_962_096, "8182db0ebb5caa21036a3c78178f17fabb98a7916bdab454467c8f4cf34bcfdf", "libonnxruntime.1.23.0.dylib"),
+        ("macos", "x86_64") => ("onnxruntime/ort-osx-x86_64.tgz", "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-osx-x86_64-1.23.0.tgz", 11_621_905, "a8e43edcaa349cbfc51578a7fc61ea2b88793ccf077b4bc65aca58999d20cf0f", "libonnxruntime.1.23.0.dylib"),
+        ("linux", "x86_64") => ("onnxruntime/ort-linux-x64.tgz", "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-linux-x64-1.23.0.tgz", 8_257_032, "b6deea7f2e22c10c043019f294a0ea4d2a6c0ae52a009c34847640db75ec5580", "libonnxruntime.so.1.23.0"),
+        ("linux", "aarch64") => ("onnxruntime/ort-linux-aarch64.tgz", "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-linux-aarch64-1.23.0.tgz", 7_216_713, "0b9f47d140411d938e47915824d8daaa424df95a88b5f1fc843172a75168f7a0", "libonnxruntime.so.1.23.0"),
+        ("windows", "x86_64") => ("onnxruntime/ort-win-x64.zip", "https://github.com/microsoft/onnxruntime/releases/download/v1.23.0/onnxruntime-win-x64-1.23.0.zip", 78_078_377, "72c23470310ec79a7d42d27fe9d257e6c98540c73fa5a1db1f67f538c6c16f2f", "onnxruntime.dll"),
         _ => return None,
     };
-    let url = format!(
-        "https://github.com/microsoft/onnxruntime/releases/download/v{version}/onnxruntime-{slug}-{version}.{ext}",
-        ext = if target_os == "windows" { "zip" } else { "tgz" },
-    );
-    let inner = if target_os == "windows" {
-        format!("onnxruntime-{slug}-{version}/lib/{dylib}")
-    } else {
-        format!("onnxruntime-{slug}-{version}/lib/{dylib}")
-    };
-    Some((url, inner, dylib))
+    Some((Model { file, url, size, sha256: Some(sha) }, lib))
 }
 
-fn extract_dylib(target_os: &str, archive: &[u8], inner_path: &str) -> Vec<u8> {
-    if target_os == "windows" {
-        let reader = std::io::Cursor::new(archive);
-        let mut zip = zip::ZipArchive::new(reader).expect("zip open");
-        for i in 0..zip.len() {
-            let mut entry = zip.by_index(i).expect("zip entry");
-            if entry.name() == inner_path {
-                let mut bytes = Vec::with_capacity(entry.size() as usize);
-                entry.read_to_end(&mut bytes).expect("read zip entry");
-                return bytes;
-            }
-        }
-        panic!("`{inner_path}` not found in archive");
+/// Stream the one library file out of the (tgz or zip) archive.
+fn extract(archive: &std::path::Path, lib: &str, target: &std::path::Path) -> Result<(), String> {
+    let staging = target.with_extension("partial");
+    let file = fs::File::open(archive).map_err(|e| format!("open archive: {e}"))?;
+    let wanted = |name: &str| name.ends_with(&format!("/lib/{lib}"));
+    if archive.extension().is_some_and(|e| e == "zip") {
+        let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("zip: {e}"))?;
+        let name = zip.file_names().find(|n| wanted(n)).map(str::to_string).ok_or(format!("{lib} not in archive"))?;
+        let entry = zip.by_name(&name).map_err(|e| format!("zip entry: {e}"))?;
+        vesper_build::stream_to_file(entry, &staging)?;
     } else {
-        let gz = flate2::read::GzDecoder::new(archive);
-        let mut tar = tar::Archive::new(gz);
-        for entry in tar.entries().expect("tar entries") {
-            let mut entry = entry.expect("tar entry");
-            let path = entry.path().expect("tar path").into_owned();
-            // Newer ORT releases (>= 1.22) prefix entries with `./`; older
-            // ones don't. Match against both shapes.
-            let s = path.to_string_lossy();
-            if s == inner_path || s == format!("./{inner_path}") {
-                let mut bytes = Vec::new();
-                entry.read_to_end(&mut bytes).expect("read tar entry");
-                return bytes;
-            }
-        }
-        panic!("`{inner_path}` not found in tarball");
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let entry = tar
+            .entries()
+            .map_err(|e| format!("tar: {e}"))?
+            .filter_map(Result::ok)
+            .find(|e| e.path().is_ok_and(|p| wanted(&p.to_string_lossy())))
+            .ok_or(format!("{lib} not in archive"))?;
+        vesper_build::stream_to_file(entry, &staging)?;
     }
+    fs::rename(&staging, target).map_err(|e| format!("rename: {e}"))
 }

@@ -1,0 +1,99 @@
+//! # `audio` — full-duplex device I/O
+//!
+//! [`Duplex`] owns the microphone and speaker for one call and connects them to
+//! the session's PCM channels. Two backends, chosen at build time:
+//!
+//! - **VoiceProcessingIO** (`cfg(vpio)`, the macOS default): one Apple audio
+//!   unit owns mic + speaker and cancels echo in the OS.
+//! - **cpal** (everything else): separate input/output streams, optionally with
+//!   WebRTC AEC3 (`aec-webrtc`) between them.
+//!
+//! Both share [`ring`]: device callbacks are real-time safe, all DSP happens on
+//! worker threads. Dropping a `Duplex` stops the device and joins every thread.
+
+#[cfg(feature = "aec-webrtc")]
+mod aec;
+#[cfg(not(vpio))]
+mod cpal_io;
+mod ring;
+#[cfg(vpio)]
+mod vpio;
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use tokio::sync::mpsc;
+
+#[cfg(feature = "aec-webrtc")]
+pub use aec::EchoCanceller as Aec;
+
+/// No echo canceller in this build (uninhabited: `Option<Arc<Aec>>` is always `None`).
+#[cfg(not(feature = "aec-webrtc"))]
+pub enum Aec {}
+
+#[cfg(not(feature = "aec-webrtc"))]
+impl Aec {
+    fn render(&self, _: &[f32]) {
+        match *self {}
+    }
+    fn capture(&self, _: &[f32]) -> Vec<f32> {
+        match *self {}
+    }
+}
+
+/// Current mic / speaker RMS levels in `[0, 1]`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Levels {
+    pub mic: f32,
+    pub speaker: f32,
+}
+
+/// A running mic + speaker pair. Drop to stop.
+pub struct Duplex {
+    shared: Arc<ring::Shared>,
+    // Dropped after `Drop::drop` has joined the workers; the callbacks only
+    // touch their own ring ends, so outliving the workers briefly is harmless.
+    #[cfg(vpio)]
+    _device: vpio::Device,
+    #[cfg(not(vpio))]
+    _device: cpal_io::Device,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Duplex {
+    /// Open the default devices. Mic audio is delivered to `mic_tx` as i16 LE
+    /// mono @ `input_rate`; `spk_rx` (i16 LE mono @ `output_rate`) is played.
+    pub fn start(
+        input_rate: u32,
+        output_rate: u32,
+        mic_tx: mpsc::Sender<Vec<u8>>,
+        spk_rx: mpsc::Receiver<Vec<u8>>,
+    ) -> anyhow::Result<Self> {
+        let shared = Arc::new(ring::Shared::default());
+        #[cfg(vpio)]
+        let (device, workers) = vpio::start(input_rate, output_rate, mic_tx, spk_rx, shared.clone())?;
+        #[cfg(not(vpio))]
+        let (device, workers) = cpal_io::start(input_rate, output_rate, mic_tx, spk_rx, shared.clone())?;
+        Ok(Self { shared, _device: device, workers })
+    }
+
+    /// Drop all queued playback now (on barge-in).
+    pub fn flush(&self) {
+        self.shared.flush();
+    }
+
+    pub fn levels(&self) -> Levels {
+        let (mic, speaker) = self.shared.levels();
+        Levels { mic, speaker }
+    }
+}
+
+impl Drop for Duplex {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}

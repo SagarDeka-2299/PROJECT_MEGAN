@@ -14,20 +14,15 @@ use vesper::traits::SpeechDecoder;
 const DEFAULT_BASE_URL: &str = "https://api.deepgram.com";
 const DEFAULT_MODEL: &str = "nova-3";
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct DeepgramSttBackendConfig {
     pub api_key: String,
-    #[serde(default = "default_model")]
     pub model: String,
-    #[serde(default = "default_language")]
     pub language: String,
-    #[serde(default = "default_sample_rate")]
     pub sample_rate: u32,
-    #[serde(default = "default_base_url")]
     pub base_url: String,
-    #[serde(default = "default_smart_format")]
     pub smart_format: bool,
-    #[serde(default)]
     pub punctuate: Option<bool>,
 }
 

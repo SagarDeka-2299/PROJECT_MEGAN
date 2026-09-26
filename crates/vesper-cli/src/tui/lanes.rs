@@ -36,8 +36,8 @@ impl Fresh {
 
 #[derive(Debug, Clone, Default)]
 pub struct LaneState {
-    // 🎤 Mic — fed by SessionRuntime's level-meter directly (not events)
-    // No field needed here; the TUI reads `session_handle.level_meter`.
+    // 🎤 Mic / 🔊 speaker levels come from the audio devices, not events
+    // (see `App::meters`).
 
     // 🗣️ VAD
     pub vad_is_speech: bool,
@@ -155,9 +155,6 @@ impl LaneState {
             }
             SessionEvent::LlmStreaming(b) => {
                 self.llm_streaming = *b;
-                if !*b {
-                    // stream ended; keep token count for display.
-                }
                 self.llm_fresh = now;
                 true
             }
@@ -191,9 +188,19 @@ impl LaneState {
                 self.last_warn_fresh = now;
                 true
             }
-            SessionEvent::Error(msg) => {
+            SessionEvent::Error(msg) | SessionEvent::Fatal(msg) => {
                 self.last_error = Some(msg.clone());
                 self.last_error_fresh = now;
+                true
+            }
+            SessionEvent::ProviderFailover { slot, from, to, reason } => {
+                self.last_warn = Some(format!("{slot}: provider #{from} → #{to} ({reason})"));
+                self.last_warn_fresh = now;
+                true
+            }
+            SessionEvent::StageRestarted { stage } => {
+                self.last_warn = Some(format!("stage `{stage}` restarted"));
+                self.last_warn_fresh = now;
                 true
             }
             SessionEvent::BargeIn
