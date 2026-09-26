@@ -1,5 +1,5 @@
 //! SenseVoice backend configuration — deserialised from the parent's
-//! `config.toml` `[asr]` block when `backend = "sensevoice"`.
+//! `config.toml` `[stt.sensevoice]` block when `backend = "sensevoice"`.
 
 use std::path::PathBuf;
 
@@ -12,12 +12,12 @@ fn default_use_itn() -> bool { true }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct SenseVoiceBackendConfig {
-    /// Optional override path to a SenseVoice ONNX model file. Leave empty
-    /// to use the binary-embedded model.
+    /// Optional override path to a SenseVoice ONNX model (must exist). Empty =
+    /// the build-provisioned model.
     pub model: PathBuf,
 
-    /// Optional override path to a SenseVoice tokens file. Leave empty to use
-    /// the binary-embedded tokens.
+    /// Optional override path to a SenseVoice tokens file (must exist). Empty =
+    /// the build-provisioned tokens.
     pub tokens: PathBuf,
 
     /// Number of CPU threads to use for inference.

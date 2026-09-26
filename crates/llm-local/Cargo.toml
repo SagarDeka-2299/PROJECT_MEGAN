@@ -2,6 +2,7 @@
 name        = "llm-local"
 version     = "0.1.0"
 edition     = "2021"
+rust-version.workspace = true
 description = "Local GGUF LLM adapter (default: Gemma 4 E2B) implementing vesper::ThinkingEngine via llama-cpp-2. Weights are fetched at BUILD time and mmap'd from disk at runtime."
 license     = "MIT"
 build       = "build.rs"
@@ -19,7 +20,7 @@ gemma-e2b = []
 gemma-e4b = []
 
 [build-dependencies]
-ureq = { version = "2", default-features = false, features = ["tls"] }
+vesper-build = { path = "../vesper-build" }
 
 [dependencies]
 # Parent crate — for the ThinkingEngine trait
@@ -33,10 +34,10 @@ llama-cpp-2 = "0.1"
 encoding_rs = "0.8"
 
 # Async + trait glue + stream bridging (blocking decode loop → async token stream)
-async-trait  = "0.1"
-futures      = "0.3"
-tokio        = { version = "1", features = ["sync", "rt"] }
+async-trait  = { workspace = true }
+futures      = { workspace = true }
+tokio        = { workspace = true, features = ["sync", "rt"] }
 tokio-stream = "0.1"
-anyhow       = "1"
-tracing      = "0.1"
-serde        = { version = "1", features = ["derive"] }
+anyhow       = { workspace = true }
+tracing      = { workspace = true }
+serde        = { workspace = true }

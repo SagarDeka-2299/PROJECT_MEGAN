@@ -11,25 +11,24 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub enum VoiceSelection {
     /// One of the bundled style descriptors (e.g. `"F1"`, `"M2"`).
-    /// Resolved via [`crate::embedded::voice_style_path`].
+    /// Resolved via [`crate::models::voice_style_path`].
     Preset(String),
     /// User-supplied path to a `voice_styles/*.json` descriptor.
     Custom(PathBuf),
 }
 
 impl VoiceSelection {
-    /// Resolve to an absolute filesystem path, materializing the embedded
-    /// blob to the cache dir on the `Preset` branch.
+    /// Resolve to an absolute filesystem path.
     pub(crate) fn resolve(&self) -> anyhow::Result<PathBuf> {
         match self {
-            VoiceSelection::Preset(name) => crate::embedded::voice_style_path(name),
+            VoiceSelection::Preset(name) => crate::models::voice_style_path(name),
             VoiceSelection::Custom(path) => {
                 if path.as_os_str().is_empty() {
                     anyhow::bail!(
                         "Supertonic custom voice path is empty — pick a preset or fill the path"
                     );
                 }
-                let expanded = expand_tilde(path);
+                let expanded = vesper::model_path::expand_tilde(&path.to_string_lossy());
                 if !expanded.exists() {
                     anyhow::bail!(
                         "Supertonic custom voice file does not exist: {}",
@@ -49,7 +48,7 @@ impl VoiceSelection {
                         "Supertonic doesn't support raw-audio voice cloning yet \
                          — supply a `voice_styles/*.json` style descriptor, or \
                          pick one of the bundled presets ({})",
-                        crate::embedded::preset_names().join(", "),
+                        crate::models::preset_names().join(", "),
                     );
                 }
                 if ext != "json" {
@@ -62,15 +61,4 @@ impl VoiceSelection {
             }
         }
     }
-}
-
-/// Expand a leading `~` to `$HOME`. No-op if `~` isn't at the front.
-fn expand_tilde(p: &std::path::Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    if s == "~" {
-        if let Some(home) = dirs::home_dir() { return home; }
-    } else if let Some(rest) = s.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() { return home.join(rest); }
-    }
-    p.to_path_buf()
 }

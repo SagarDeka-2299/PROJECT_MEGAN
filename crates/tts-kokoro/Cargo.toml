@@ -2,32 +2,28 @@
 name        = "tts-kokoro"
 version     = "0.1.0"
 edition     = "2021"
+rust-version.workspace = true
 description = "Kokoro-82M ONNX TTS adapter implementing vesper::SpeechSynth"
 license     = "MIT"
 build       = "build.rs"
 
 [build-dependencies]
-ureq = { version = "2", default-features = false, features = ["tls"] }
+vesper-build = { path = "../vesper-build" }
 
 [dependencies]
 vesper = { path = "../.." }
-dirs          = "5"
 
 # kokoros upstream — git dependency pinned to a known-good revision.
 # The upstream workspace exposes a `kokoros` library crate.
-# NOTE: kokoros declares `edition = "2024"` and `ort = "2.0.0-rc.11"`, so this
-# crate requires **Rust ≥ 1.85**. The project's existing prereq table (real
-# ASR backends) already documents that toolchain bump.
+# kokoros declares `edition = "2024"` (Rust >= 1.85, within the workspace MSRV).
 kokoros = { git = "https://github.com/lucasjinreal/Kokoros", rev = "7089168f0ca2d8e1fcd8e523c9d75d915c6afdff", default-features = false, features = ["cpu"] }
 
 # Trait + async glue
-async-trait = "0.1"
-tokio       = { version = "1", features = ["sync", "rt"] }
-anyhow      = "1"
-tracing     = "0.1"
+async-trait = { workspace = true }
+tokio       = { workspace = true, features = ["sync", "rt"] }
+anyhow      = { workspace = true }
+tracing     = { workspace = true }
 
-# Resampler: Kokoro native 24 kHz → caller-configured target rate
-rubato = "0.16"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

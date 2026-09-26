@@ -11,7 +11,7 @@ fn default_threads() -> i32 { 2 }
 #[serde(default)]
 pub struct WhisperBackendConfig {
     /// Optional override path to a GGML model file. Leave empty to use the
-    /// embedded Whisper-small Q5_1 baked into the binary.
+    /// build-provisioned Whisper-small Q5_1 (fetched at build time, loaded from disk).
     pub model: PathBuf,
 
     /// Number of CPU threads to use for inference.

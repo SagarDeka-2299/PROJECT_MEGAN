@@ -2,10 +2,6 @@
 members = [
     "crates/llm-local",
     "crates/tts-supertonic",
-    # tts-kokoro is now a workspace member: every local ORT backend has been
-    # bumped to `ort 2.0.0-rc.11` (matching upstream `kokoros`), so the
-    # workspace resolver can converge on a single `ort` version. Requires
-    # Rust >= 1.85 (`edition2024`).
     "crates/tts-kokoro",
     "crates/asr-sensevoice",
     "crates/asr-whisper",
@@ -13,20 +9,50 @@ members = [
     "crates/tts-deepgram",
     "crates/tts-elevenlabs",
     "crates/llm-openai",
-    "crates/llm-gemini",
     "crates/vad-earshot",
     "crates/vad-silero",
     "crates/turn-detector-smart-v3",
     "crates/turn-detector-livekit",
     "crates/vesper-cli",
+    "crates/vesper-build",
+    "crates/vesper-ort",
 ]
 default-members = ["crates/vesper-cli"]
 resolver        = "2"
+
+[workspace.package]
+# One MSRV for every crate: earshot (vad-earshot) requires 1.87.
+rust-version = "1.87"
+
+[workspace.dependencies]
+# One version per shared dependency — members use `{ workspace = true }`.
+anyhow = "1"
+async-trait = "0.1"
+dirs = "5"
+futures = "0.3"
+libc = "0.2"
+ndarray = "=0.17"
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "half", "ndarray"] }
+regex = "1.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rubato = "0.16"
+rustfft = "6.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "1"
+tokio = "1"
+tokio-util = "0.7"
+tracing = "0.1"
+unicode-normalization = "0.1"
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [package]
 name        = "vesper"
 version     = "0.1.0"
 edition     = "2021"
+rust-version.workspace = true
 description = "VESPER — Voice Exchange & Synchronous Perception-Expression Runtime (real-time async voice-agent orchestrator library)"
 authors     = ["PROJECT VESPER"]
 license     = "MIT"
@@ -41,34 +67,32 @@ path = "src/lib.rs"
 [dependencies]
 
 # Async runtime — the neural substrate VESPER thinks on
-tokio = { version = "1", features = [
-    "rt-multi-thread", "macros", "sync", "time", "io-util", "signal"
-] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "signal"] }
 
 # CancellationToken — backs the session kill-switch
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { workspace = true, features = ["rt"] }
 
 # Async trait objects — lets us inject VoiceActivation, SpeechDecoder, etc.
-async-trait = "0.1"
+async-trait = { workspace = true }
 
 # Futures streams — for ThinkingEngine token streaming
-futures = "0.3"
+futures = { workspace = true }
 
 # Error handling — Fault (thiserror for declarations, anyhow for propagation)
-thiserror = "1"
-anyhow    = "1"
+thiserror = { workspace = true }
+anyhow    = { workspace = true }
 
 # Structured logging — every stage announces itself on its own target
-tracing = "0.1"
+tracing = { workspace = true }
 
 # Band-limited resampling (TTS rate → output rate, fallback TTS rate matching)
-rubato = "0.16"
+rubato = { workspace = true }
 
 # Config (de)serialization — Spec is loadable from TOML
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
 # ── BUILD PROFILES ───────────────────────────────────────────────────────────
 # Two-axis strategy: fast iteration in `dev`, hard-optimized + small in `release`.

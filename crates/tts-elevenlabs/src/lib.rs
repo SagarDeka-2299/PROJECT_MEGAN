@@ -8,10 +8,11 @@
 //!
 //! 2. **Cloned voice** — `voice_example_path` points at a local audio file
 //!    (.wav/.mp3/etc.). On the first synthesis call we upload it via
-//!    `POST /v1/voices/add` (Instant Voice Cloning), cache the returned id
-//!    keyed by the file's SHA-256, and use that id for every subsequent
-//!    request. Re-runs with the same file are a cache hit — no extra
-//!    uploads. The cloning path is triggered when `voice_example_path` is
+//!    `POST /v1/voices/add` (Instant Voice Cloning) inside the async
+//!    constructor — never inside a per-sentence call, where a slow upload could
+//!    hit the TTS deadline and be retried as a duplicate clone. The id is
+//!    cached keyed by the file's SHA-256, so re-runs with the same file are a
+//!    cache hit — no extra uploads. The cloning path is triggered when `voice_example_path` is
 //!    non-empty AND `voice_id` is empty (the orchestrator clears `voice_id`
 //!    when the user selects `"custom"` from the voice picker).
 
@@ -22,8 +23,10 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use vesper::audio::i16_bytes_to_f32;
+use vesper::error::{http_error, transient};
+use vesper::model_path::expand_tilde;
 use vesper::traits::SpeechSynth;
-use tokio::sync::OnceCell;
 
 const DEFAULT_BASE_URL: &str = "https://api.elevenlabs.io";
 /// Rachel — the canonical default ElevenLabs voice.
@@ -95,15 +98,13 @@ struct VoiceAddResponse {
 pub struct ElevenLabsTts {
     cfg: ElevenLabsBackendConfig,
     client: reqwest::Client,
-    /// Lazily-resolved voice id. For the preset path this just stores
-    /// `cfg.voice_id` on first call. For the cloning path it stores the
-    /// cached or freshly-uploaded id, so the cloning POST fires at most
-    /// once per process.
-    resolved_voice_id: OnceCell<String>,
+    /// Preset id, or the cached / freshly-cloned id.
+    voice_id: String,
 }
 
 impl ElevenLabsTts {
-    pub fn new(cfg: &ElevenLabsBackendConfig) -> anyhow::Result<Self> {
+    /// Validate the config and resolve the voice (cloning it once if needed).
+    pub async fn new(cfg: &ElevenLabsBackendConfig) -> anyhow::Result<Self> {
         if cfg.api_key.trim().is_empty() {
             anyhow::bail!("ElevenLabs api_key is empty");
         }
@@ -118,7 +119,7 @@ impl ElevenLabsTts {
         // If a custom voice example is set, validate it before we even spin
         // up the client so the error is visible at activation time.
         if !cfg.voice_example_path.trim().is_empty() {
-            let p = expand_tilde(Path::new(&cfg.voice_example_path));
+            let p = expand_tilde(&cfg.voice_example_path);
             if !p.exists() {
                 anyhow::bail!(
                     "ElevenLabs voice_example_path does not exist: {}",
@@ -142,34 +143,19 @@ impl ElevenLabsTts {
             }
         }
 
+        // Per-sentence calls are bounded by the core (`Spec::tts_timeout_ms`).
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
+            .connect_timeout(std::time::Duration::from_secs(5))
             .build()?;
-        Ok(Self {
-            cfg: cfg.clone(),
-            client,
-            resolved_voice_id: OnceCell::new(),
-        })
-    }
-
-    pub fn sample_rate(&self) -> u32 { self.cfg.sample_rate }
-
-    /// Resolve the voice id, doing the clone-and-cache dance on first call.
-    async fn voice_id(&self) -> anyhow::Result<&str> {
-        self.resolved_voice_id
-            .get_or_try_init(|| async {
-                if !self.cfg.voice_example_path.trim().is_empty() {
-                    self.resolve_custom_voice_id().await
-                } else {
-                    Ok(self.cfg.voice_id.clone())
-                }
-            })
-            .await
-            .map(|s| s.as_str())
+        let mut this = Self { cfg: cfg.clone(), client, voice_id: cfg.voice_id.clone() };
+        if !cfg.voice_example_path.trim().is_empty() {
+            this.voice_id = this.resolve_custom_voice_id().await?;
+        }
+        Ok(this)
     }
 
     async fn resolve_custom_voice_id(&self) -> anyhow::Result<String> {
-        let path = expand_tilde(Path::new(&self.cfg.voice_example_path));
+        let path = expand_tilde(&self.cfg.voice_example_path);
         let hash = sha256_file(&path)?;
         let cache_path = clone_cache_dir()?.join(format!("{hash}.json"));
 
@@ -241,13 +227,13 @@ impl ElevenLabsTts {
             .post(&url)
             .header("xi-api-key", &self.cfg.api_key)
             .multipart(form)
+            .timeout(std::time::Duration::from_secs(120))
             .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("ElevenLabs voice-add HTTP {}: {}", status, body);
+            .await
+            .map_err(|e| e.without_url())?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(http_error("ElevenLabs voice-add", status.as_u16(), &resp.text().await.unwrap_or_default()));
         }
 
         let parsed: VoiceAddResponse = resp.json().await?;
@@ -268,7 +254,7 @@ impl SpeechSynth for ElevenLabsTts {
             return Ok(vec![]);
         }
 
-        let voice_id = self.voice_id().await?;
+        let voice_id = &self.voice_id;
         let url = format!(
             "{}/v1/text-to-speech/{}?output_format=pcm_{}",
             self.cfg.base_url.trim_end_matches('/'),
@@ -284,24 +270,18 @@ impl SpeechSynth for ElevenLabsTts {
             .header("Accept", "audio/pcm")
             .json(&TtsRequest { text, model_id: &self.cfg.model_id })
             .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("ElevenLabs HTTP {}: {}", status, body);
+            .await
+            .map_err(|e| transient(e.without_url()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(http_error("ElevenLabs", status.as_u16(), &resp.text().await.unwrap_or_default()));
         }
+        let bytes = resp.bytes().await.map_err(|e| transient(e.without_url()))?;
+        Ok(i16_bytes_to_f32(&bytes))
+    }
 
-        let bytes = resp.bytes().await?;
-        let samples: Vec<f32> = bytes
-            .chunks_exact(2)
-            .map(|b| {
-                let v = i16::from_le_bytes([b[0], b[1]]);
-                v as f32 / 32768.0
-            })
-            .collect();
-
-        Ok(samples)
+    fn sample_rate_hz(&self) -> u32 {
+        self.cfg.sample_rate
     }
 }
 
@@ -343,14 +323,4 @@ fn mime_for(path: &Path) -> &'static str {
         "aiff" => "audio/aiff",
         _ => "application/octet-stream",
     }
-}
-
-fn expand_tilde(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    if s == "~" {
-        if let Some(home) = dirs::home_dir() { return home; }
-    } else if let Some(rest) = s.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() { return home.join(rest); }
-    }
-    p.to_path_buf()
 }

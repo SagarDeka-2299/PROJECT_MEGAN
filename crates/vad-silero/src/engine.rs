@@ -27,10 +27,6 @@ use crate::config::SileroBackendConfig;
 
 /// Silero v6.2.1 ONNX (~2.22 MiB). Vendored in-repo, copied to the shared models
 /// dir at build time and loaded from disk at runtime (dir baked by `build.rs`).
-const MODELS_DIR: &str = match option_env!("SILERO_MODELS_DIR") {
-    Some(d) => d,
-    None => "",
-};
 const SILERO_FILE: &str = "silero_vad.onnx";
 
 /// Silero VAD backend.
@@ -71,9 +67,8 @@ impl SileroVad {
             );
         }
 
-        let model_path = vesper::model_path::resolve(SILERO_FILE, None, MODELS_DIR)?;
-        let session = Session::builder()?
-            .with_intra_threads(cfg.num_threads.max(1) as usize)?
+        let model_path = vesper::resolve_model!(SILERO_FILE, None)?;
+        let session = vesper_ort::cpu(cfg.num_threads as usize)?
             .commit_from_file(&model_path)?;
 
         let frame_samples: usize = if cfg.sample_rate == 16_000 { 512 } else { 256 };
@@ -82,7 +77,7 @@ impl SileroVad {
         let state = ArrayD::<f32>::zeros([2, 1, 128].as_slice());
         let context = Array1::<f32>::zeros(context_size);
         let sample_rate_tensor =
-            Array::from_shape_vec([1], vec![cfg.sample_rate as i64]).unwrap();
+            Array::from_shape_vec([1], vec![cfg.sample_rate as i64])?;
 
         info!(
             target: "vad_silero",
@@ -112,7 +107,7 @@ impl SileroVad {
     /// Reset LSTM state + context tail. Call between unrelated audio sessions
     /// (e.g. when reusing one VAD across multiple `NexusSession`s).
     pub fn reset(&self) {
-        let mut state = self.inner.lock().expect("silero session mutex poisoned");
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         state.state = ArrayD::<f32>::zeros([2, 1, 128].as_slice());
         state.context = Array1::<f32>::zeros(self.context_size);
         state.buffer.clear();
@@ -120,89 +115,46 @@ impl SileroVad {
     }
 }
 
-#[async_trait]
-impl VoiceActivation for SileroVad {
-    async fn is_speech(&self, chunk: &[f32]) -> bool {
-        if chunk.is_empty() {
-            return false;
-        }
+impl SileroState {
+    /// Run one `context || frame` inference, updating the LSTM state + score.
+    fn infer(&mut self, frame_samples: usize, context_size: usize) -> anyhow::Result<()> {
+        let mut input = Vec::with_capacity(context_size + frame_samples);
+        input.extend(self.context.iter().copied());
+        input.extend_from_slice(&self.buffer[..frame_samples]);
 
-        let mut state = self.inner.lock().expect("silero session mutex poisoned");
-        state.buffer.extend_from_slice(chunk);
+        let input = Value::from_array(Array2::<f32>::from_shape_vec((1, input.len()), input)?)?;
+        let state = Value::from_array(self.state.clone())?;
+        let sr = Value::from_array(self.sample_rate_tensor.clone())?;
+        let inputs: Vec<(&str, SessionInputValue)> =
+            vec![("input", input.view().into()), ("state", state.view().into()), ("sr", sr.view().into())];
 
-        // Drain as many `frame_samples`-sized frames as we have. Inference is
-        // ~189 µs/frame — short enough to run inline from an async fn without
-        // `spawn_blocking`.
-        while state.buffer.len() >= self.frame_samples {
-            // Build input = context || frame
-            let mut input = Vec::with_capacity(self.context_size + self.frame_samples);
-            input.extend_from_slice(state.context.as_slice().unwrap());
-            input.extend_from_slice(&state.buffer[..self.frame_samples]);
+        let outputs = self.session.run(inputs)?;
+        let (shape, data) = outputs["stateN"].try_extract_tensor::<f32>()?;
+        let shape: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+        let next_state = ArrayD::from_shape_vec(shape.as_slice(), data.to_vec())?;
+        let (_, prob) = outputs["output"].try_extract_tensor::<f32>()?;
+        let prob = *prob.first().ok_or_else(|| anyhow::anyhow!("Silero returned no score"))?;
+        drop(outputs);
 
-            let input_array = Array2::<f32>::from_shape_vec((1, input.len()), input)
-                .expect("input shape mismatch");
-
-            // Clone state (256 f32s = 1 KiB — cheaper than the `take` dance).
-            let state_clone = state.state.clone();
-            let sr_clone = state.sample_rate_tensor.clone();
-
-            let input_value = Value::from_array(input_array).expect("input → Value failed");
-            let state_value = Value::from_array(state_clone).expect("state → Value failed");
-            let sr_value    = Value::from_array(sr_clone).expect("sr → Value failed");
-
-            let inputs: Vec<(&str, SessionInputValue)> = vec![
-                ("input", input_value.view().into()),
-                ("state", state_value.view().into()),
-                ("sr",    sr_value.view().into()),
-            ];
-
-            // Extract everything we need from `outputs` into owned data, then
-            // drop `outputs` so we can mutate other fields of `state`. (The
-            // outputs map borrows from `state.session`.)
-            let (new_state, new_prob): (Option<ArrayD<f32>>, Option<f32>) = {
-                let outputs = match state.session.run(inputs) {
-                    Ok(o) => o,
-                    Err(e) => {
-                        tracing::error!(target: "vad_silero", error = %e, "Silero inference failed");
-                        return false;
-                    }
-                };
-
-                let new_state = outputs["stateN"]
-                    .try_extract_tensor::<f32>()
-                    .ok()
-                    .and_then(|(shape, data)| {
-                        let shape_usize: Vec<usize> =
-                            shape.iter().map(|&d| d as usize).collect();
-                        ArrayD::from_shape_vec(shape_usize.as_slice(), data.to_vec()).ok()
-                    });
-
-                let new_prob = outputs["output"]
-                    .try_extract_tensor::<f32>()
-                    .ok()
-                    .and_then(|(_, data)| data.first().copied());
-
-                (new_state, new_prob)
-            };
-
-            if let Some(s) = new_state {
-                state.state = s;
-            }
-            if let Some(p) = new_prob {
-                state.last_score = p;
-            }
-
-            // Update context tail = last `context_size` samples of the
-            // just-processed frame.
-            let tail_start = self.frame_samples - self.context_size;
-            state.context = Array1::from_iter(
-                state.buffer[tail_start..self.frame_samples].iter().copied(),
-            );
-
-            state.buffer.drain(..self.frame_samples);
-        }
-
-        state.last_score >= self.threshold
+        self.state = next_state;
+        self.last_score = prob;
+        self.context = Array1::from_iter(self.buffer[frame_samples - context_size..frame_samples].iter().copied());
+        Ok(())
     }
 }
 
+#[async_trait]
+impl VoiceActivation for SileroVad {
+    async fn is_speech(&self, chunk: &[f32]) -> anyhow::Result<bool> {
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        state.buffer.extend_from_slice(chunk);
+        // ~190 µs/frame: cheap enough to run inline, no `spawn_blocking`.
+        while state.buffer.len() >= self.frame_samples {
+            let result = state.infer(self.frame_samples, self.context_size);
+            // Always consume the frame, so a bad frame can't be retried forever.
+            state.buffer.drain(..self.frame_samples);
+            result?;
+        }
+        Ok(state.last_score >= self.threshold)
+    }
+}

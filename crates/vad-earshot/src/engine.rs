@@ -66,24 +66,16 @@ impl EarshotVad {
 
 #[async_trait]
 impl VoiceActivation for EarshotVad {
-    async fn is_speech(&self, chunk: &[f32]) -> bool {
-        if chunk.is_empty() {
-            return false;
-        }
-
-        let mut state = self.inner.lock().expect("earshot detector mutex poisoned");
+    async fn is_speech(&self, chunk: &[f32]) -> anyhow::Result<bool> {
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         state.buffer.extend_from_slice(chunk);
-
-        // Drain as many 256-sample frames as we have. Earshot inference is
-        // ~12 µs/frame — well below the Tokio politeness threshold, so we
-        // run inline rather than incurring `spawn_blocking` overhead.
+        // ~12 µs/frame: run inline rather than paying `spawn_blocking`.
         while state.buffer.len() >= FRAME_SAMPLES {
             let mut frame = [0f32; FRAME_SAMPLES];
             frame.copy_from_slice(&state.buffer[..FRAME_SAMPLES]);
             state.last_score = state.detector.predict_f32(&frame);
             state.buffer.drain(..FRAME_SAMPLES);
         }
-
-        state.last_score >= self.threshold
+        Ok(state.last_score >= self.threshold)
     }
 }

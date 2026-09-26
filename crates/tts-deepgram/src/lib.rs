@@ -2,9 +2,9 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use vesper::audio::i16_bytes_to_f32;
+use vesper::error::{http_error, transient};
 use vesper::traits::SpeechSynth;
-
-
 
 const DEFAULT_BASE_URL: &str = "https://api.deepgram.com";
 const DEFAULT_MODEL: &str = "aura-asteria-en";
@@ -51,13 +51,12 @@ impl DeepgramTts {
         if cfg.api_key.trim().is_empty() {
             anyhow::bail!("Deepgram api_key is empty");
         }
+        // The core bounds each call (`Spec::tts_timeout_ms`).
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
+            .connect_timeout(std::time::Duration::from_secs(5))
             .build()?;
         Ok(Self { cfg: cfg.clone(), client })
     }
-
-    pub fn sample_rate(&self) -> u32 { self.cfg.sample_rate }
 }
 
 #[async_trait]
@@ -82,23 +81,17 @@ impl SpeechSynth for DeepgramTts {
             .header("Content-Type", "application/json")
             .json(&SpeakRequest { text })
             .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Deepgram TTS HTTP {}: {}", status, body);
+            .await
+            .map_err(|e| transient(e.without_url()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(http_error("Deepgram TTS", status.as_u16(), &resp.text().await.unwrap_or_default()));
         }
+        let bytes = resp.bytes().await.map_err(|e| transient(e.without_url()))?;
+        Ok(i16_bytes_to_f32(&bytes))
+    }
 
-        let bytes = resp.bytes().await?;
-        let samples: Vec<f32> = bytes
-            .chunks_exact(2)
-            .map(|b| {
-                let v = i16::from_le_bytes([b[0], b[1]]);
-                v as f32 / 32768.0
-            })
-            .collect();
-
-        Ok(samples)
+    fn sample_rate_hz(&self) -> u32 {
+        self.cfg.sample_rate
     }
 }

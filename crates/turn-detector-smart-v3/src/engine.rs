@@ -27,22 +27,6 @@ use crate::mel;
 /// Input tensor name expected by every smart-turn-v3 ONNX export.
 const INPUT_NAME: &str = "input_features";
 
-/// Register the platform GPU execution provider (CoreML on macOS, CUDA
-/// elsewhere) ahead of CPU. ONNX Runtime falls back to CPU automatically if the
-/// provider can't initialise, so machines with no accelerator still work.
-fn with_accel(
-    builder: ort::session::builder::SessionBuilder,
-) -> ort::Result<ort::session::builder::SessionBuilder> {
-    #[cfg(target_os = "macos")]
-    {
-        builder.with_execution_providers([ort::execution_providers::CoreML::default().build()])
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        builder.with_execution_providers([ort::execution_providers::CUDA::default().build()])
-    }
-}
-
 /// smart-turn-v3 audio end-of-turn detector.
 pub struct SmartTurnV3 {
     /// `ort::Session` is `!Sync` on some configurations, so we serialise via a
@@ -50,26 +34,13 @@ pub struct SmartTurnV3 {
     session: Arc<Mutex<Session>>,
 }
 
-/// Build-time-baked models dir (set by `build.rs`; empty if the fetch was
-/// skipped). The ~8.7 MB ONNX is fetched at build time and loaded from disk.
-const MODELS_DIR: &str = match option_env!("SMARTV3_MODELS_DIR") {
-    Some(d) => d,
-    None => "",
-};
+/// The ~8.7 MB ONNX is fetched at build time and loaded from disk.
 const SMARTV3_FILE: &str = "smart-turn-v3.onnx";
 
 impl SmartTurnV3 {
     pub fn new(cfg: &SmartTurnV3Config) -> anyhow::Result<Self> {
-        // Prefer a user-supplied path if it exists; otherwise use the embedded
-        // bytes baked in at build time.
-        let override_path = if cfg.model.as_os_str().is_empty() {
-            None
-        } else {
-            Some(cfg.model.as_path())
-        };
-        let model_path = vesper::model_path::resolve(SMARTV3_FILE, override_path, MODELS_DIR)?;
-        let session = with_accel(Session::builder()?)?
-            .with_intra_threads(cfg.num_threads.max(1) as usize)?
+        let model_path = vesper::resolve_model!(SMARTV3_FILE, Some(&cfg.model))?;
+        let session = vesper_ort::accelerated(cfg.num_threads as usize)?
             .commit_from_file(&model_path)?;
 
         info!(

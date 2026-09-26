@@ -2,20 +2,18 @@
 name        = "asr-sensevoice"
 version     = "0.1.0"
 edition     = "2021"
+rust-version.workspace = true
 description = "SenseVoice ASR adapter implementing vesper::SpeechDecoder"
 license     = "MIT"
 build       = "build.rs"
 
 [build-dependencies]
-ureq  = { version = "2", default-features = false, features = ["tls"] }
-tar   = "0.4"
+vesper-build = { path = "../vesper-build" }
+ureq  = { workspace = true }
+tar   = { workspace = true }
 bzip2 = "0.4"
 
 [dependencies]
-# Runtime cache extraction (sherpa-rs needs file paths, not byte slices).
-dirs    = "5"
-
-
 # Parent crate — for the SpeechDecoder trait
 vesper = { path = "../.." }
 
@@ -25,15 +23,14 @@ vesper = { path = "../.." }
 #
 # Pinned to 0.6.8 (first release with a high-level `sense_voice` module).
 # Earlier releases (≤0.6.6) only expose SenseVoice via the raw FFI in
-# sherpa-rs-sys. The transitive deps (idna_adapter, icu_*, home, etc.) are
-# version-capped in `crates/vesper-cli/Cargo.toml` for Rust 1.83 compatibility.
+# sherpa-rs-sys.
 sherpa-rs = { version = "=0.6.8", default-features = false, features = ["download-binaries"] }
 
 # Async + trait glue
-async-trait = "0.1"
-tokio       = { version = "1", features = ["sync", "rt"] }
-anyhow      = "1"
-tracing     = "0.1"
+async-trait = { workspace = true }
+tokio       = { workspace = true, features = ["sync", "rt"] }
+anyhow      = { workspace = true }
+tracing     = { workspace = true }
 
 # Config deserialization
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true }

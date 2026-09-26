@@ -2,6 +2,7 @@
 name        = "asr-whisper"
 version     = "0.1.0"
 edition     = "2021"
+rust-version.workspace = true
 description = "Whisper ASR adapter implementing vesper::SpeechDecoder"
 license     = "MIT"
 build       = "build.rs"
@@ -18,7 +19,7 @@ coreml  = ["whisper-rs/coreml"]
 vulkan  = ["whisper-rs/vulkan"]
 
 [build-dependencies]
-ureq = { version = "2", default-features = false, features = ["tls"] }
+vesper-build = { path = "../vesper-build" }
 
 [dependencies]
 # Parent crate — for the SpeechDecoder trait
@@ -27,17 +28,15 @@ vesper = { path = "../.." }
 # whisper-rs wraps whisper.cpp (GGML).  Default features = CPU only.
 # Apple-silicon GPU users can later opt into `metal`; CUDA users `cuda`.
 #
-# Pinned to 0.14.x: whisper-rs 0.15+ pulls whisper-rs-sys 0.15 which requires
-# Rust 1.88+, and 0.16's transitive hashbrown 0.17 requires `edition2024`
-# (stabilised in Rust 1.85). This project targets Rust 1.83. Bump together
-# with the toolchain upgrade.
+# Pinned to 0.14.x: whisper-rs 0.15+ (whisper-rs-sys 0.15) requires Rust 1.88,
+# above the workspace MSRV (1.87). Bump together with `rust-version`.
 whisper-rs = { version = "=0.14.4", default-features = false }
 
 # Async + trait glue
-async-trait = "0.1"
-tokio       = { version = "1", features = ["sync", "rt"] }
-anyhow      = "1"
-tracing     = "0.1"
+async-trait = { workspace = true }
+tokio       = { workspace = true, features = ["sync", "rt"] }
+anyhow      = { workspace = true }
+tracing     = { workspace = true }
 
 # Config deserialization
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true }

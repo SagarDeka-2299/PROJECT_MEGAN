@@ -6,9 +6,8 @@ use std::path::PathBuf;
 /// tweak fields directly.
 #[derive(Debug, Clone)]
 pub struct SupertonicConfig {
-    /// Directory containing the four ONNX files (`duration_predictor.onnx`,
-    /// `text_encoder.onnx`, `vector_estimator.onnx`, `vocoder.onnx`) plus the
-    /// `tts.json` and `unicode_indexer.json` configs.
+    /// Override directory containing the four ONNX graphs plus `tts.json` and
+    /// `unicode_indexer.json`. Empty = the build-provisioned files.
     pub onnx_dir: PathBuf,
 
     /// One or more voice-style JSON files (e.g. `voice_styles/M1.json`).
@@ -29,11 +28,6 @@ pub struct SupertonicConfig {
     /// Silence in seconds inserted between internally-chunked sentences.
     pub chunk_silence_secs: f32,
 
-    /// Target sample rate the synth should emit (Hz). Supertonic is native
-    /// 44_100; mismatched values trigger an internal resample via `rubato`.
-    /// Set this to whatever `Spec::tts_sample_rate_hz` is.
-    pub target_sample_rate_hz: u32,
-
     /// Bounded mpsc capacity between async callers and the worker thread.
     /// Acts as back-pressure: callers will await once this fills.
     pub request_queue_capacity: usize,
@@ -44,7 +38,7 @@ pub struct SupertonicConfig {
 
 impl SupertonicConfig {
     /// Construct with sensible defaults: English, 8 denoise steps, speed 1.05,
-    /// 0.3 s chunk gap, output at 22_050 Hz, queue capacity 8.
+    /// 0.3 s chunk gap, queue capacity 8. Output is native 44.1 kHz.
     pub fn new(onnx_dir: PathBuf, voice_style_path: PathBuf) -> Self {
         Self {
             onnx_dir,
@@ -53,7 +47,6 @@ impl SupertonicConfig {
             total_step: 8,
             speed: 1.05,
             chunk_silence_secs: 0.3,
-            target_sample_rate_hz: 22_050,
             request_queue_capacity: 8,
             verbose_voice_load: false,
         }

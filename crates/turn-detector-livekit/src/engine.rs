@@ -26,30 +26,6 @@ use crate::config::LiveKitTurnConfig;
 use crate::languages::{load_thresholds, DEFAULT_THRESHOLD};
 use crate::preprocess::render_chat;
 
-/// Register the platform GPU execution provider (CoreML on macOS, CUDA
-/// elsewhere) ahead of CPU. ONNX Runtime falls back to CPU automatically if the
-/// provider can't initialise, so machines with no accelerator still work.
-fn with_accel(
-    builder: ort::session::builder::SessionBuilder,
-) -> ort::Result<ort::session::builder::SessionBuilder> {
-    #[cfg(target_os = "macos")]
-    {
-        builder.with_execution_providers([ort::execution_providers::CoreML::default().build()])
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        builder.with_execution_providers([ort::execution_providers::CUDA::default().build()])
-    }
-}
-
-/// Build-time-baked models dir (set by `build.rs`; empty if the fetch was
-/// skipped). The model + tokenizer + languages files are fetched at build time
-/// and loaded from disk at runtime.
-const MODELS_DIR: &str = match option_env!("LIVEKIT_MODELS_DIR") {
-    Some(d) => d,
-    None => "",
-};
-
 /// Maximum number of input_ids the model attends to (per the model card).
 const MAX_TOKENS: usize = 128;
 /// Qwen2.5 tokenizer token literal for end-of-turn.
@@ -69,22 +45,10 @@ pub struct LiveKitTurn {
 
 impl LiveKitTurn {
     pub fn new(cfg: &LiveKitTurnConfig) -> anyhow::Result<Self> {
-        // Resolve the three build-provisioned files from disk (config overrides win).
-        let tok_path = if !cfg.tokenizer.as_os_str().is_empty() && cfg.tokenizer.exists() {
-            cfg.tokenizer.clone()
-        } else {
-            vesper::model_path::resolve("tokenizer.json", None, MODELS_DIR)?
-        };
-        let model_path = if !cfg.model.as_os_str().is_empty() && cfg.model.exists() {
-            cfg.model.clone()
-        } else {
-            vesper::model_path::resolve("model_q8.onnx", None, MODELS_DIR)?
-        };
-        let lang_path = if !cfg.languages_json.as_os_str().is_empty() && cfg.languages_json.exists() {
-            cfg.languages_json.clone()
-        } else {
-            vesper::model_path::resolve("languages.json", None, MODELS_DIR)?
-        };
+        // The three build-provisioned files (a configured override must exist).
+        let tok_path = vesper::resolve_model!("livekit-turn/tokenizer.json", Some(&cfg.tokenizer))?;
+        let model_path = vesper::resolve_model!("livekit-turn/model_q8.onnx", Some(&cfg.model))?;
+        let lang_path = vesper::resolve_model!("livekit-turn/languages.json", Some(&cfg.languages_json))?;
 
         let tokenizer = Tokenizer::from_file(&tok_path)
             .map_err(|e| anyhow::anyhow!("loading tokenizer.json: {e}"))?;
@@ -92,8 +56,7 @@ impl LiveKitTurn {
             .token_to_id(IM_END_TOKEN)
             .ok_or_else(|| anyhow::anyhow!("tokenizer does not contain `{IM_END_TOKEN}`"))?;
 
-        let session = with_accel(Session::builder()?)?
-            .with_intra_threads(cfg.num_threads.max(1) as usize)?
+        let session = vesper_ort::accelerated(cfg.num_threads as usize)?
             .commit_from_file(&model_path)?;
 
         let input_names: HashSet<String> =

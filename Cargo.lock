@@ -76,7 +76,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bzip2",
- "dirs",
  "serde",
  "sherpa-rs",
  "tar",
@@ -84,6 +83,7 @@ dependencies = [
  "tracing",
  "ureq 2.12.1",
  "vesper",
+ "vesper-build",
 ]
 
 [[package]]
@@ -95,8 +95,8 @@ dependencies = [
  "serde",
  "tokio",
  "tracing",
- "ureq 2.12.1",
  "vesper",
+ "vesper-build",
  "whisper-rs",
 ]
 
@@ -1683,23 +1683,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "llm-gemini"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "bytes",
- "futures",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tracing",
- "vesper",
-]
-
-[[package]]
 name = "llm-local"
 version = "0.1.0"
 dependencies = [
@@ -1712,8 +1695,8 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
- "ureq 2.12.1",
  "vesper",
+ "vesper-build",
 ]
 
 [[package]]
@@ -1722,13 +1705,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "bytes",
  "futures",
  "reqwest",
  "serde",
  "serde_json",
- "tokio",
- "tokio-stream",
  "tracing",
  "vesper",
 ]
@@ -3664,13 +3644,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "dirs",
  "kokoros",
- "rubato",
  "tokio",
  "tracing",
- "ureq 2.12.1",
  "vesper",
+ "vesper-build",
 ]
 
 [[package]]
@@ -3679,17 +3657,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "dirs",
  "hound",
  "libc",
  "ndarray 0.17.2",
  "ort",
- "ort-sys",
  "rand 0.8.6",
  "rand_distr",
  "rayon",
  "regex",
- "rubato",
  "rustfft",
  "serde",
  "serde_json",
@@ -3697,8 +3672,9 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-normalization",
- "ureq 2.12.1",
  "vesper",
+ "vesper-build",
+ "vesper-ort",
 ]
 
 [[package]]
@@ -3709,7 +3685,6 @@ dependencies = [
  "async-trait",
  "ndarray 0.17.2",
  "ort",
- "ort-sys",
  "regex",
  "serde",
  "serde_json",
@@ -3717,9 +3692,9 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-normalization",
- "unicode-segmentation",
- "ureq 2.12.1",
  "vesper",
+ "vesper-build",
+ "vesper-ort",
 ]
 
 [[package]]
@@ -3730,14 +3705,13 @@ dependencies = [
  "async-trait",
  "ndarray 0.17.2",
  "ort",
- "ort-sys",
  "rustfft",
  "serde",
- "sha2",
  "tokio",
  "tracing",
- "ureq 2.12.1",
  "vesper",
+ "vesper-build",
+ "vesper-ort",
 ]
 
 [[package]]
@@ -3932,11 +3906,12 @@ dependencies = [
  "async-trait",
  "ndarray 0.17.2",
  "ort",
- "ort-sys",
  "serde",
  "tokio",
  "tracing",
  "vesper",
+ "vesper-build",
+ "vesper-ort",
 ]
 
 [[package]]
@@ -3973,6 +3948,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vesper-build"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "ureq 2.12.1",
+]
+
+[[package]]
 name = "vesper-cli"
 version = "0.1.0"
 dependencies = [
@@ -3988,13 +3971,11 @@ dependencies = [
  "flate2",
  "futures",
  "libc",
- "llm-gemini",
  "llm-local",
  "llm-openai",
  "ratatui",
  "serde",
  "serde_json",
- "sherpa-rs-sys",
  "stt-deepgram",
  "tar",
  "tokio",
@@ -4015,6 +3996,13 @@ dependencies = [
  "vesper",
  "webrtc-audio-processing",
  "zip 0.6.6",
+]
+
+[[package]]
+name = "vesper-ort"
+version = "0.1.0"
+dependencies = [
+ "ort",
 ]
 
 [[package]]

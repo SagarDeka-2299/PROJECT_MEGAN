@@ -1,169 +1,37 @@
-//! Downloads all Supertonic 3 files into `OUT_DIR`.
-//!
-//! Four ONNX models, two JSON configs, plus one preset voice style so the
-//! crate is immediately usable without the user supplying a clone target.
+//! Fetches Supertonic 3 (four ONNX graphs, two configs, six preset voices)
+//! into `<models>/supertonic/` at build time.
+use vesper_build::Model;
 
-use std::env;
-use std::fs;
-use std::io::{Read, Write};
-use std::path::PathBuf;
+const HF: &str = "https://huggingface.co/Supertone/supertonic-3/resolve/main";
 
-/// `expected_size == 0` means "accept any size ≥ MIN_VOICE_BYTES" — used for
-/// voice-style presets where the exact byte counts aren't known upstream.
-const MIN_VOICE_BYTES: u64 = 1_000;
-
-const FILES: &[(&str, &str, u64)] = &[
-    (
-        "duration_predictor.onnx",
-        "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/duration_predictor.onnx?download=true",
-        3_700_147,
-    ),
-    (
-        "text_encoder.onnx",
-        "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/text_encoder.onnx?download=true",
-        36_416_150,
-    ),
-    (
-        "vector_estimator.onnx",
-        "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/vector_estimator.onnx?download=true",
-        256_534_781,
-    ),
-    (
-        "vocoder.onnx",
-        "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/vocoder.onnx?download=true",
-        101_424_195,
-    ),
-    (
-        "tts.json",
-        "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/tts.json?download=true",
-        8_253,
-    ),
-    (
-        "unicode_indexer.json",
-        "https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/unicode_indexer.json?download=true",
-        277_676,
-    ),
-    // Voice-style presets — six bundled voices. Sizes pinned where known,
-    // 0 (≥ MIN_VOICE_BYTES) for the rest until we extract exact numbers.
-    (
-        "F1.json",
-        "https://huggingface.co/Supertone/supertonic-3/resolve/main/voice_styles/F1.json?download=true",
-        292_046,
-    ),
-    (
-        "F2.json",
-        "https://huggingface.co/Supertone/supertonic-3/resolve/main/voice_styles/F2.json?download=true",
-        0,
-    ),
-    (
-        "M1.json",
-        "https://huggingface.co/Supertone/supertonic-3/resolve/main/voice_styles/M1.json?download=true",
-        0,
-    ),
-    (
-        "M2.json",
-        "https://huggingface.co/Supertone/supertonic-3/resolve/main/voice_styles/M2.json?download=true",
-        0,
-    ),
-    (
-        "M3.json",
-        "https://huggingface.co/Supertone/supertonic-3/resolve/main/voice_styles/M3.json?download=true",
-        0,
-    ),
-    (
-        "M4.json",
-        "https://huggingface.co/Supertone/supertonic-3/resolve/main/voice_styles/M4.json?download=true",
-        0,
-    ),
+const FILES: &[(&str, &str, u64, &str)] = &[
+    ("onnx/duration_predictor.onnx", "duration_predictor.onnx", 3_700_147, "c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db"),
+    ("onnx/text_encoder.onnx", "text_encoder.onnx", 36_416_150, "c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff"),
+    ("onnx/vector_estimator.onnx", "vector_estimator.onnx", 256_534_781, "883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c"),
+    ("onnx/vocoder.onnx", "vocoder.onnx", 101_424_195, "085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba"),
+    ("onnx/tts.json", "tts.json", 8_253, "42078d3aef1cd43ab43021f3c54f47d2d75ceb4e75f627f118890128b06a0d09"),
+    ("onnx/unicode_indexer.json", "unicode_indexer.json", 277_676, "9bf7346e43883a81f8645c81224f786d43c5b57f3641f6e7671a7d6c493cb24f"),
+    ("voice_styles/F1.json", "F1.json", 292_046, "bbdec6ee00231c2c742ad05483df5334cab3b52fda3ba38e6a07059c4563dbc2"),
+    ("voice_styles/F2.json", "F2.json", 292_423, "7c722c6a72707b1a77f035d67f0d1351ba187738e06f7683e8c72b1df3477fc6"),
+    ("voice_styles/M1.json", "M1.json", 291_748, "e35604687f5d23694b8e91593a93eec0e4eca6c0b02bb8ed69139ab2ea6b0a5b"),
+    ("voice_styles/M2.json", "M2.json", 292_055, "b76cbf62bac707c710cf0ae5aba5e31eea1a6339a9734bfae33ab98499534a50"),
+    ("voice_styles/M3.json", "M3.json", 290_198, "ea1ac35ccb91b0d7ecad533a2fbd0eec10c91513d8951e3b25fbba99954e159b"),
+    ("voice_styles/M4.json", "M4.json", 291_522, "ca8eefad4fcd989c9379032ff3e50738adc547eeb5e221b82593a6d7b3bac303"),
 ];
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=VESPER_MODEL_CACHE_DIR");
-    println!("cargo:rerun-if-env-changed=VESPER_SKIP_MODEL_FETCH");
-
-    // Fetch all Supertonic files at build time into the shared models dir (under a
-    // `supertonic/` subdir); the runtime loads them from there. Bake the dir.
-    let dir = models_dir().join("supertonic");
-    println!("cargo:rustc-env=SUPERTONIC_DIR={}", dir.display());
-
-    if env::var_os("VESPER_SKIP_MODEL_FETCH").is_some() {
-        println!("cargo:warning=tts-supertonic: VESPER_SKIP_MODEL_FETCH set — skipping model fetch");
-        return;
-    }
-
-    fs::create_dir_all(&dir).expect("create models dir");
-    for (name, url, size) in FILES {
-        let target = dir.join(name);
-        if let Err(e) = ensure(*size, &target, url, name, None) {
-            panic!("supertonic `{name}` download failed: {e}");
-        }
-    }
-}
-
-fn models_dir() -> PathBuf {
-    if let Some(d) = env::var_os("VESPER_MODEL_CACHE_DIR") {
-        return PathBuf::from(d);
-    }
-    if let Some(h) = env::var_os("HOME") {
-        return PathBuf::from(h).join(".cache").join("vesper-models");
-    }
-    env::temp_dir().join("vesper-models")
-}
-
-fn ensure(
-    size: u64,
-    target: &std::path::Path,
-    url: &str,
-    name: &str,
-    cache: Option<&std::path::Path>,
-) -> Result<(), String> {
-    if valid(target, size) { return Ok(()); }
-    if let Some(c) = cache {
-        let p = c.join(name);
-        if valid(&p, size) {
-            fs::copy(&p, target).map_err(|e| format!("copy cache→out: {e}"))?;
-            return Ok(());
-        }
-    }
-    eprintln!(
-        "supertonic {name}: downloading{}",
-        if size == 0 { "".into() } else { format!(" ({size} bytes)") }
-    );
-    let mut resp = ureq::get(url).call().map_err(|e| format!("GET: {e}"))?.into_reader();
-    let mut bytes = Vec::with_capacity(size.max(MIN_VOICE_BYTES) as usize);
-    resp.read_to_end(&mut bytes).map_err(|e| format!("body: {e}"))?;
-    if size > 0 && bytes.len() as u64 != size {
-        return Err(format!("size mismatch: got {}, expected {size}", bytes.len()));
-    }
-    if size == 0 && (bytes.len() as u64) < MIN_VOICE_BYTES {
-        return Err(format!(
-            "downloaded `{name}` looks empty ({} bytes < {MIN_VOICE_BYTES})",
-            bytes.len()
-        ));
-    }
-    let staging = target.with_extension("partial");
-    {
-        let mut f = fs::File::create(&staging).map_err(|e| format!("create: {e}"))?;
-        f.write_all(&bytes).map_err(|e| format!("write: {e}"))?;
-        f.sync_data().ok();
-    }
-    fs::rename(&staging, target).map_err(|e| format!("rename: {e}"))?;
-    if let Some(c) = cache {
-        fs::create_dir_all(c).ok();
-        fs::copy(target, c.join(name)).ok();
-    }
-    Ok(())
-}
-
-fn valid(path: &std::path::Path, size: u64) -> bool {
-    fs::metadata(path)
-        .map(|m| {
-            if size == 0 {
-                m.len() >= MIN_VOICE_BYTES
-            } else {
-                m.len() == size
-            }
+    let models: Vec<Model> = FILES
+        .iter()
+        .map(|&(remote, local, size, sha)| Model {
+            file: leak(format!("supertonic/{local}")),
+            url: leak(format!("{HF}/{remote}?download=true")),
+            size,
+            sha256: Some(sha),
         })
-        .unwrap_or(false)
+        .collect();
+    vesper_build::provide(&models);
+}
+
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
 }

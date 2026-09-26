@@ -1,16 +1,14 @@
 //! # `vad-silero` — Silero VAD Adapter
 //!
 //! Implements [`vesper::traits::VoiceActivation`] over `ort` against
-//! the bundled Silero v6.2.1 ONNX model (~2.22 MiB, `include_bytes!`d into
-//! this crate's binary).
+//! the Silero v6.2.1 ONNX model (~2.22 MiB, vendored in-repo, copied to the
+//! shared models dir at build time and loaded from disk at runtime).
 //!
 //! Supports 8 kHz and 16 kHz audio; 16 kHz is the default.
 //!
 //! ## Runtime
-//! Requires a dynamically-loaded ONNX Runtime. Set `ORT_DYLIB_PATH` to the
-//! `libonnxruntime.{dylib,so,dll}` you want to use — same convention as the
-//! other ORT-based crates in this workspace
-//! (`crates/turn-detector-smart-v3`, `crates/tts-supertonic`).
+//! Uses the ONNX Runtime the composition root provides (`vesper-cli` sets
+//! `ORT_DYLIB_PATH` before any session is created).
 //!
 //! ## Usage
 //! ```no_run

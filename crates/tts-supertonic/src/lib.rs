@@ -1,7 +1,8 @@
 //! # tts-supertonic
 //!
 //! Plug-and-play TTS adapter for [`vesper`]'s [`SpeechSynth`] trait,
-//! powered by Supertone's [Supertonic 3] ONNX models running entirely on CPU.
+//! powered by Supertone's [Supertonic 3] ONNX models (fetched at build time,
+//! loaded from disk; native 44.1 kHz output — the core resamples).
 //!
 //! ## Threading model
 //!
@@ -32,13 +33,12 @@
 //! [`SpeechSynth`]: vesper::traits::SpeechSynth
 
 mod config;
-mod embedded;
 mod engine;
 mod helper;
-mod resample;
+mod models;
 mod voice;
 
 pub use config::SupertonicConfig;
-pub use embedded::{default_voice_style_path, extract as extract_embedded, preset_names};
+pub use models::preset_names;
 pub use engine::SupertonicSynth;
 pub use voice::VoiceSelection;

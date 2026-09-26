@@ -10,8 +10,8 @@ fn default_threads() -> i16 { 1 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct SmartTurnV3Config {
-    /// Optional override path to a smart-turn-v3 ONNX model file. When empty
-    /// or non-existent, the binary-embedded blob is used.
+    /// Optional override path to a smart-turn-v3 ONNX model (must exist).
+    /// Empty = the build-provisioned file.
     pub model: PathBuf,
 
     /// Number of intra-op CPU threads for ONNX Runtime.

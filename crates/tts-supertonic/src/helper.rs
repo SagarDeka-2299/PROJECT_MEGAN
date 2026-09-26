@@ -554,22 +554,6 @@ pub fn sanitize_filename(text: &str, max_len: usize) -> String {
 use ort::session::{Session, SessionInputValue};
 use ort::value::Value;
 
-/// Register the platform GPU execution provider (CoreML on macOS, CUDA
-/// elsewhere) ahead of CPU. ONNX Runtime falls back to CPU automatically if the
-/// provider can't initialise, so machines with no accelerator still work.
-fn with_accel(
-    builder: ort::session::builder::SessionBuilder,
-) -> ort::Result<ort::session::builder::SessionBuilder> {
-    #[cfg(target_os = "macos")]
-    {
-        builder.with_execution_providers([ort::execution_providers::CoreML::default().build()])
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        builder.with_execution_providers([ort::execution_providers::CUDA::default().build()])
-    }
-}
-
 pub struct Style {
     pub ttl: Array3<f32>,
     pub dp: Array3<f32>,
@@ -857,13 +841,13 @@ pub fn load_text_to_speech(onnx_dir: &str, use_gpu: bool) -> Result<TextToSpeech
     let vector_est_path = format!("{}/vector_estimator.onnx", onnx_dir);
     let vocoder_path = format!("{}/vocoder.onnx", onnx_dir);
 
-    let dp_ort = with_accel(Session::builder()?)?
+    let dp_ort = vesper_ort::accelerated(1)?
         .commit_from_file(&dp_path)?;
-    let text_enc_ort = with_accel(Session::builder()?)?
+    let text_enc_ort = vesper_ort::accelerated(1)?
         .commit_from_file(&text_enc_path)?;
-    let vector_est_ort = with_accel(Session::builder()?)?
+    let vector_est_ort = vesper_ort::accelerated(1)?
         .commit_from_file(&vector_est_path)?;
-    let vocoder_ort = with_accel(Session::builder()?)?
+    let vocoder_ort = vesper_ort::accelerated(1)?
         .commit_from_file(&vocoder_path)?;
 
     let unicode_indexer_path = format!("{}/unicode_indexer.json", onnx_dir);

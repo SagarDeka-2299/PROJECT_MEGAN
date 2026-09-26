@@ -2,60 +2,41 @@
 name        = "tts-supertonic"
 version     = "0.1.0"
 edition     = "2021"
+rust-version.workspace = true
 description = "Supertonic 3 ONNX TTS adapter implementing vesper::SpeechSynth"
 license     = "MIT"
 build       = "build.rs"
 
 [build-dependencies]
-ureq = { version = "2", default-features = false, features = ["tls"] }
+vesper-build = { path = "../vesper-build" }
 
 [dependencies]
 # Parent crate — for the SpeechSynth trait
 vesper = { path = "../.." }
-dirs          = "5"
 
 # Async + trait glue
-async-trait = "0.1"
-tokio       = { version = "1", features = ["sync", "rt"] }
-anyhow      = "1"
-thiserror   = "1"
-tracing     = "0.1"
+async-trait = { workspace = true }
+tokio       = { workspace = true, features = ["sync", "rt"] }
+anyhow      = { workspace = true }
+thiserror   = { workspace = true }
+tracing     = { workspace = true }
 
-# Vendored helper.rs dependencies — mirror temp/supertonic/rust/Cargo.toml.
-# ort pinned to rc.11 across the workspace (matches upstream `kokoros` so
-# tts-kokoro can live in the same binary). `download-binaries` disabled and
-# `load-dynamic` enabled — runtime sets ORT_DYLIB_PATH via
-# crates/vesper-cli/src/embedded_onnx.rs.
-# See https://ort.pyke.io/setup/linking
-ort                   = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "half", "ndarray"] }
-ort-sys               = { version = "=2.0.0-rc.11" }
-# ndarray pinned to 0.17 — ort 2.0.0-rc.11 was compiled against this major, and
-# semver-incompatible ndarray versions would yield "trait not implemented"
-# errors on Value::from_array because Array3<T> is a different type per major.
-ndarray               = { version = "=0.17", features = ["rayon"] }
+# Vendored helper.rs dependencies. `ort` is the workspace pin (load-dynamic);
+# `vesper-ort` supplies the accelerated session builder.
+ort                   = { workspace = true }
+vesper-ort = { path = "../vesper-ort" }
+ndarray               = { workspace = true, features = ["rayon"] }
 rand                  = "0.8"
 rand_distr            = "0.4"
 rayon                 = "1.10"
 hound                 = "3.5"
-rustfft               = "6.2"
-regex                 = "1.10"
-unicode-normalization = "0.1"
-serde                 = { version = "1", features = ["derive"] }
-serde_json            = "1"
-libc                  = "0.2"
+rustfft               = { workspace = true }
+regex                 = { workspace = true }
+unicode-normalization = { workspace = true }
+serde                 = { workspace = true }
+serde_json            = { workspace = true }
+libc                  = { workspace = true }
 
-# Resampler: Supertonic native 44.1 kHz → caller-configured target rate
-rubato = "0.16"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
-
-# Platform GPU execution provider for ONNX Runtime — CoreML on macOS, CUDA
-# elsewhere. Features union with the base `ort` dep. Registered ahead of CPU in
-# the session builder; ort falls back to CPU automatically if unavailable, so a
-# machine with no accelerator still works.
-[target.'cfg(target_os = "macos")'.dependencies]
-ort = { version = "=2.0.0-rc.11", default-features = false, features = ["coreml"] }
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-ort = { version = "=2.0.0-rc.11", default-features = false, features = ["cuda"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

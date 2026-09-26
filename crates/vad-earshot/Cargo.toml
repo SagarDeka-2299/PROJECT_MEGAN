@@ -2,6 +2,7 @@
 name        = "vad-earshot"
 version     = "0.1.0"
 edition     = "2021"
+rust-version.workspace = true
 description = "Earshot VAD adapter implementing vesper::VoiceActivation (pure-Rust, no ONNX Runtime)"
 license     = "MIT"
 
@@ -12,16 +13,14 @@ vesper = { path = "../.." }
 # pyke/earshot — pure-Rust VAD; weights are baked into the crate (~75 KiB).
 # No ORT, no dylib, no model file on disk.
 #
-# NOTE: earshot 1.x sets `edition = "2024"` and `rust-version = "1.87"`. Enabling
-# this crate's parent feature therefore requires Rust ≥ 1.87. The default
-# `vesper-cli` build (stub VAD) is unaffected and still works on Rust 1.83.
+# earshot 1.x sets `rust-version = "1.87"` — this is what fixes the workspace MSRV.
 earshot = "1"
 
 # Async + trait glue
-async-trait = "0.1"
-tokio       = { version = "1", features = ["sync", "rt"] }
-anyhow      = "1"
-tracing     = "0.1"
+async-trait = { workspace = true }
+tokio       = { workspace = true, features = ["sync", "rt"] }
+anyhow      = { workspace = true }
+tracing     = { workspace = true }
 
 # Config deserialization
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true }

@@ -10,8 +10,8 @@ use vesper::traits::SpeechSynth;
 
 use crate::config::SupertonicConfig;
 use crate::helper::{load_text_to_speech, load_voice_style, Style, TextToSpeech};
-use crate::resample::Resampler;
 
+/// Native output rate of Supertonic (the core resamples to the output rate).
 const SUPERTONIC_NATIVE_SR: u32 = 44_100;
 
 /// One synthesis request handed to the worker thread.
@@ -24,7 +24,6 @@ struct Request {
 struct Worker {
     tts: TextToSpeech,
     style: Style,
-    resampler: Resampler,
     lang: String,
     total_step: usize,
     speed: f32,
@@ -33,7 +32,7 @@ struct Worker {
 
 impl Worker {
     fn synthesize(&mut self, text: &str) -> anyhow::Result<Vec<f32>> {
-        let (wav_44k, _dur) = self.tts.call(
+        let (wav, _dur) = self.tts.call(
             text,
             &self.lang,
             &self.style,
@@ -41,7 +40,7 @@ impl Worker {
             self.speed,
             self.chunk_silence_secs,
         )?;
-        self.resampler.process(&wav_44k)
+        Ok(wav)
     }
 
     fn run(mut self, mut rx: mpsc::Receiver<Request>) {
@@ -61,21 +60,6 @@ impl Worker {
     }
 }
 
-fn has_supertonic_files(dir: &std::path::Path) -> bool {
-    if dir.as_os_str().is_empty() { return false; }
-    for f in [
-        "duration_predictor.onnx",
-        "text_encoder.onnx",
-        "vector_estimator.onnx",
-        "vocoder.onnx",
-        "tts.json",
-        "unicode_indexer.json",
-    ] {
-        if !dir.join(f).exists() { return false; }
-    }
-    true
-}
-
 /// Plug-and-play [`SpeechSynth`] backed by Supertonic 3 ONNX models.
 ///
 /// Models load on the constructing thread (so load errors surface
@@ -91,13 +75,12 @@ pub struct SupertonicSynth {
     // the channel is what tells the worker to exit, so we must release this
     // sender first or the join would deadlock.
     tx: Option<mpsc::Sender<Request>>,
-    target_sample_rate_hz: u32,
     worker: Option<JoinHandle<()>>,
 }
 
 impl SupertonicSynth {
     /// Convenience constructor used by the vesper-cli orchestrator. Picks a
-    /// preset by name (extracted from the embedded blob set) or accepts a
+    /// bundled preset by name or accepts a
     /// user-supplied JSON style descriptor via [`VoiceSelection::Custom`].
     /// Raw audio in `Custom` is rejected with a clear error.
     pub fn spawn_with_voice(
@@ -106,15 +89,13 @@ impl SupertonicSynth {
     ) -> anyhow::Result<Self> {
         let voice_path = voice.resolve()?;
         let cfg = SupertonicConfig {
-            // Empty `onnx_dir` → engine extracts the binary-embedded model
-            // files to the cache dir on first use.
+            // Empty → the build-provisioned model files.
             onnx_dir: std::path::PathBuf::new(),
             voice_style_paths: vec![voice_path],
             lang: "en".into(),
             total_step: 8,
             speed: if speed > 0.0 { speed } else { 1.05 },
             chunk_silence_secs: 0.3,
-            target_sample_rate_hz: 16_000,
             request_queue_capacity: 8,
             verbose_voice_load: false,
         };
@@ -125,20 +106,12 @@ impl SupertonicSynth {
     ///
     /// # Errors
     ///
-    /// Returns an error if any ONNX session, voice-style JSON, or the
-    /// resampler fail to initialise. These failures surface synchronously on
+    /// Returns an error if any ONNX session or voice-style JSON fails to load. These failures surface synchronously on
     /// the calling thread — the worker is only spawned after a successful load.
     pub fn spawn(cfg: SupertonicConfig) -> anyhow::Result<Self> {
         info!(target: "supertonic", onnx_dir = %cfg.onnx_dir.display(),
               voice_styles = ?cfg.voice_style_paths, "🛠️ Supertonic spawn starting");
-        // Resolve the ONNX directory: prefer cfg.onnx_dir if it has the expected
-        // files, otherwise extract the binary-embedded blobs to the cache dir.
-        let onnx_dir_pathbuf = if has_supertonic_files(&cfg.onnx_dir) {
-            cfg.onnx_dir.clone()
-        } else {
-            crate::embedded::extract()?
-        };
-        let onnx_dir = onnx_dir_pathbuf.to_string_lossy().into_owned();
+        let onnx_dir = crate::models::onnx_dir(&cfg.onnx_dir)?.to_string_lossy().into_owned();
         info!(target: "supertonic", %onnx_dir, "Supertonic loading ONNX sessions");
         let tts = load_text_to_speech(&onnx_dir, /* use_gpu */ false)
             .map_err(|e| {
@@ -153,10 +126,9 @@ impl SupertonicSynth {
             tts.sample_rate,
         );
 
-        // Resolve voice styles: caller-supplied if any, else fall back to the
-        // embedded F1.json preset extracted into the cache dir.
+        // Caller-supplied voice styles, else the bundled F1 preset.
         let voice_paths: Vec<String> = if cfg.voice_style_paths.is_empty() {
-            vec![crate::embedded::default_voice_style_path()?
+            vec![crate::models::voice_style_path("F1")?
                 .to_string_lossy()
                 .into_owned()]
         } else {
@@ -173,12 +145,9 @@ impl SupertonicSynth {
             })?;
         info!(target: "supertonic", "Supertonic voice style loaded");
 
-        let resampler = Resampler::new(SUPERTONIC_NATIVE_SR, cfg.target_sample_rate_hz)?;
-
         let worker_state = Worker {
             tts,
             style,
-            resampler,
             lang: cfg.lang.clone(),
             total_step: cfg.total_step,
             speed: cfg.speed,
@@ -191,16 +160,7 @@ impl SupertonicSynth {
             .name("supertonic-tts".into())
             .spawn(move || worker_state.run(rx))?;
 
-        Ok(Self {
-            tx: Some(tx),
-            target_sample_rate_hz: cfg.target_sample_rate_hz,
-            worker: Some(worker),
-        })
-    }
-
-    /// Sample rate of the `Vec<f32>` returned by [`SpeechSynth::synthesize`].
-    pub fn target_sample_rate_hz(&self) -> u32 {
-        self.target_sample_rate_hz
+        Ok(Self { tx: Some(tx), worker: Some(worker) })
     }
 }
 
@@ -221,6 +181,10 @@ impl SpeechSynth for SupertonicSynth {
         reply_rx
             .await
             .map_err(|_| anyhow::anyhow!("supertonic-tts worker dropped the reply"))?
+    }
+
+    fn sample_rate_hz(&self) -> u32 {
+        SUPERTONIC_NATIVE_SR
     }
 }
 

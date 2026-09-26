@@ -21,19 +21,14 @@ pub struct WhisperAsr {
     sample_rate: u32,
 }
 
-/// Build-time-baked models dir (set by `build.rs`; empty if the fetch was skipped).
 /// The ~190 MB GGML weights are fetched at build time and loaded from disk here.
-const MODELS_DIR: &str = match option_env!("WHISPER_MODELS_DIR") {
-    Some(d) => d,
-    None => "",
-};
 const WHISPER_FILE: &str = "whisper-small.bin";
 
 impl WhisperAsr {
     /// Construct from a [`WhisperBackendConfig`].
     ///
-    /// Uses the embedded Whisper-small Q5_1 model unless `cfg.model` points
-    /// at an existing file (override hook for a larger Whisper variant).
+    /// Uses the build-provisioned Whisper-small Q5_1 unless `cfg.model` is set
+    /// (override hook for a larger Whisper variant; it must exist).
     pub fn new(cfg: &WhisperBackendConfig) -> anyhow::Result<Self> {
         // Resolve the build-provisioned GGML from disk (config path override wins).
         let override_path = if cfg.model.as_os_str().is_empty() {
@@ -41,7 +36,7 @@ impl WhisperAsr {
         } else {
             Some(cfg.model.as_path())
         };
-        let model_path = vesper::model_path::resolve(WHISPER_FILE, override_path, MODELS_DIR)?;
+        let model_path = vesper::resolve_model!(WHISPER_FILE, override_path)?;
         // GPU offload when a backend was compiled in; whisper.cpp silently falls
         // back to CPU if there's no device, and `use_gpu=false` forces CPU.
         let mut ctx_params = WhisperContextParameters::default();

@@ -51,6 +51,19 @@ pub fn is_transient_status(status: u16) -> bool {
     status == 408 || status == 429 || (500..=599).contains(&status)
 }
 
+/// Error for a failed HTTP call to a provider: transient for 408/429/5xx,
+/// permanent otherwise (bad key, bad request). The body is truncated so a
+/// verbose error page can't flood logs.
+pub fn http_error(provider: &str, status: u16, body: &str) -> anyhow::Error {
+    let body: String = body.chars().take(300).collect();
+    let err = anyhow::anyhow!("{provider} HTTP {status}: {body}");
+    if is_transient_status(status) {
+        transient(err)
+    } else {
+        err
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +82,6 @@ mod tests {
     fn status_classification() {
         assert!(is_transient_status(429) && is_transient_status(503) && is_transient_status(408));
         assert!(!is_transient_status(400) && !is_transient_status(401) && !is_transient_status(200));
+        assert!(is_transient(&http_error("x", 503, "busy")) && !is_transient(&http_error("x", 401, "no")));
     }
 }

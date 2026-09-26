@@ -7,6 +7,8 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use vesper::audio::{f32_to_i16_bytes, rms};
+use vesper::error::{http_error, transient};
 use vesper::traits::SpeechDecoder;
 
 const DEFAULT_BASE_URL: &str = "https://api.deepgram.com";
@@ -83,8 +85,10 @@ impl DeepgramStt {
         if cfg.api_key.trim().is_empty() {
             anyhow::bail!("Deepgram api_key is empty");
         }
+        // The core bounds each call (`Spec::stt_timeout_ms`); only connecting
+        // gets its own short limit here.
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
+            .connect_timeout(std::time::Duration::from_secs(5))
             .build()?;
         Ok(Self { cfg: cfg.clone(), client })
     }
@@ -93,20 +97,11 @@ impl DeepgramStt {
 #[async_trait]
 impl SpeechDecoder for DeepgramStt {
     async fn transcribe(&self, chunk: &[f32]) -> anyhow::Result<Option<String>> {
-        if chunk.is_empty() {
+        // Drop (near-)silence so we don't waste credits on background noise.
+        if rms(chunk) < 0.005 {
             return Ok(None);
         }
-        // Drop near-silence so we don't waste Deepgram credits on background noise.
-        let rms = (chunk.iter().map(|&s| s * s).sum::<f32>() / chunk.len() as f32).sqrt();
-        if rms < 0.005 {
-            return Ok(None);
-        }
-
-        let mut pcm = Vec::with_capacity(chunk.len() * 2);
-        for &s in chunk {
-            let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-            pcm.extend_from_slice(&v.to_le_bytes());
-        }
+        let pcm = f32_to_i16_bytes(chunk);
 
         let mut url = format!(
             "{}/v1/listen?encoding=linear16&sample_rate={}&channels=1&model={}&language={}",
@@ -129,15 +124,13 @@ impl SpeechDecoder for DeepgramStt {
             .header("Content-Type", "audio/raw")
             .body(pcm)
             .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Deepgram STT HTTP {}: {}", status, text);
+            .await
+            .map_err(|e| transient(e.without_url()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(http_error("Deepgram STT", status.as_u16(), &resp.text().await.unwrap_or_default()));
         }
-
-        let parsed: DgResponse = resp.json().await?;
+        let parsed: DgResponse = resp.json().await.map_err(|e| transient(e.without_url()))?;
         let transcript = parsed
             .results
             .and_then(|r| r.channels.into_iter().next())

@@ -1,0 +1,18 @@
+[package]
+name        = "vesper-ort"
+version     = "0.1.0"
+edition     = "2021"
+rust-version.workspace = true
+description = "Shared ONNX Runtime setup for VESPER backends: the one place the platform execution provider (CoreML / CUDA) is enabled and registered"
+license     = "MIT"
+
+[dependencies]
+ort = { workspace = true }
+
+# The platform GPU execution provider. Cargo unifies features, so every crate
+# using the workspace `ort` gets it from here — no per-crate target blocks.
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { workspace = true, features = ["coreml"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ort = { workspace = true, features = ["cuda"] }

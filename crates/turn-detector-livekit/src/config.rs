@@ -10,14 +10,14 @@ fn default_threads() -> i16 { 1 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct LiveKitTurnConfig {
-    /// Optional override path to `model_q8.onnx`. Leave empty to use the
-    /// binary-embedded blob.
+    /// Optional override path to `model_q8.onnx` (must exist). Empty = the
+    /// build-provisioned file.
     pub model: PathBuf,
 
-    /// Optional override path to `tokenizer.json`. Empty = use embedded.
+    /// Optional override path to `tokenizer.json`. Empty = build-provisioned.
     pub tokenizer: PathBuf,
 
-    /// Optional override path to `languages.json`. Empty = use embedded.
+    /// Optional override path to `languages.json`. Empty = build-provisioned.
     pub languages_json: PathBuf,
 
     /// Number of intra-op CPU threads for ONNX Runtime.
