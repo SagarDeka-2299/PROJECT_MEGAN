@@ -13,8 +13,8 @@
 //! - **turn judge** (fast path) — after each transcript the judge (system 1)
 //!   rules on the whole query so far, reading the conversation from the
 //!   context engine. *Complete* → the brain starts now. *Not complete* → its
-//!   filler phrase (if any) is played from the [`FillerBank`] while the user
-//!   goes on.
+//!   filler phrase (if any) goes to the text queue like any other phrase; the
+//!   TTS phrase cache plays a repeat without a synthesis call.
 //!
 //! A ruling counts only if nothing newer was said meanwhile — a stale verdict
 //! must never end a turn the user is still adding to.
@@ -28,7 +28,8 @@ use tracing::{info, warn};
 use crate::context::ContextEngine;
 use crate::events::{GatePath, SessionEvent};
 use crate::resilience::{Judge, Stt};
-use crate::stages::fillers::FillerBank;
+use crate::stages::ledger::Ledger;
+use crate::stages::oracle::{Body, Turn};
 use crate::stages::pulse::Speech;
 use crate::stages::{Ctx, Heartbeat, Shared};
 use crate::traits::TurnVerdict;
@@ -43,14 +44,14 @@ pub struct ScribeIo {
     pub unsent: watch::Receiver<bool>,
     /// Wakes the Oracle: the turn is over.
     pub brain: Arc<Notify>,
-    pub fillers: Arc<FillerBank>,
+    /// The text queue to TTS (fillers go in as one-phrase turns).
+    pub text: mpsc::Sender<Turn>,
 }
 
 pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<Stt>, judge: Judge, context: ContextEngine) {
     let spec = ctx.spec.clone();
     let mut seg_rx = io.seg_rx.lock().await;
     let mut judging: JoinSet<(String, anyhow::Result<TurnVerdict>)> = JoinSet::new();
-    let mut voicing: JoinSet<()> = JoinSet::new();
     let slot_is = |q: &str| io.slot.lock().unwrap_or_else(|p| p.into_inner()).as_deref() == Some(q);
     let fire = |path: GatePath| {
         // Only a real query ends a turn (a second trigger for an already
@@ -68,8 +69,6 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
             biased;
             _ = ctx.halt.killed() => break,
 
-            Some(_) = voicing.join_next() => {}
-
             Some(done) = judging.join_next() => match done {
                 Ok((query, Ok(verdict))) => {
                     if !slot_is(&query) || *io.unsent.borrow() || !seg_rx.is_empty() {
@@ -79,7 +78,7 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
                     if verdict.complete {
                         fire(GatePath::Fast);
                     } else if let Some(f) = verdict.filler.filter(|f| !f.trim().is_empty()) {
-                        voicing.spawn(io.fillers.clone().say(ctx.clone(), f));
+                        filler(&ctx, &io.text, f);
                     }
                 }
                 Ok((_, Err(e))) => ctx.events.emit(SessionEvent::TurnJudgeFailed(format!("{e:#}"))),
@@ -89,9 +88,8 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
 
             seg = seg_rx.recv() => {
                 let Some(Speech { pcm, end_of_turn }) = seg else { break };
-                // New speech: earlier rulings (and their fillers) are moot.
+                // New speech: earlier rulings are moot.
                 judging.abort_all();
-                voicing.abort_all();
                 if !pcm.is_empty() {
                     let _busy = hb.busy();
                     ctx.events.emit(SessionEvent::AsrBusy(true));
@@ -126,6 +124,16 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
     info!(target: "scribe", "🔇 Scribe stopped");
 }
 
+/// Queue a filler phrase for speech. It is not part of any reply: a
+/// throwaway ledger keeps it out of the conversation. Dropped if the text
+/// queue is full (a filler is never worth waiting for).
+fn filler(ctx: &Ctx, text: &mpsc::Sender<Turn>, phrase: String) {
+    let (tx, rx) = mpsc::channel(1);
+    let _ = tx.try_send(phrase);
+    let turn = Turn { epoch: ctx.halt.epoch(), body: Body::Sentences(rx), ledger: Arc::new(Ledger::default()) };
+    let _ = text.try_send(turn);
+}
+
 /// Append `text` to the pending query (same turn) or start a new one.
 /// Returns the merged query and whether it started a new turn.
 pub fn merge(slot: &QuerySlot, text: String) -> (String, bool) {
@@ -145,10 +153,8 @@ mod tests {
     use crate::context::ContextConfig;
     use crate::events::Events;
     use crate::interrupt::Halt;
-    use crate::resilience::Tts;
-    use crate::stages::chorus::Segment;
     use crate::stages::shared;
-    use crate::traits::{ChatPrompt, EchoLlm, SineSynth, SpeechDecoder, TurnJudge};
+    use crate::traits::{ChatPrompt, EchoLlm, SpeechDecoder, TurnJudge};
     use async_trait::async_trait;
     use std::time::Duration;
 
@@ -182,15 +188,14 @@ mod tests {
         let (events, _rx) = Events::channel(256);
         let ctx = Ctx::new(spec.clone(), Arc::new(Halt::new()), events.clone());
         let (seg_tx, seg_rx) = mpsc::channel(8);
-        let (audio_tx, mut audio_rx) = mpsc::channel::<Segment>(8);
-        let tts = Arc::new(Tts::new(vec![Arc::new(SineSynth::default())], &spec, events.clone()));
+        let (text_tx, mut text_rx) = mpsc::channel::<Turn>(8);
         let brain = Arc::new(Notify::new());
         let io = ScribeIo {
             seg_rx: shared(seg_rx),
             slot: Arc::default(),
             unsent: watch::channel(false).1,
             brain: brain.clone(),
-            fillers: Arc::new(FillerBank::new(tts, spec.output_sample_rate_hz, audio_tx)),
+            text: text_tx,
         };
         let slot = io.slot.clone();
         let stt = Arc::new(Stt::new(vec![Arc::new(asr)], &spec, events));
@@ -200,7 +205,13 @@ mod tests {
             seg_tx.send(Speech { pcm: vec![0.1; 160], end_of_turn }).await.unwrap();
         }
         let fired = tokio::time::timeout(Duration::from_millis(200), brain.notified()).await.is_ok();
-        let filler = tokio::time::timeout(Duration::from_millis(50), audio_rx.recv()).await.ok().flatten().map(|s| s.text);
+        let filler = match tokio::time::timeout(Duration::from_millis(50), text_rx.recv()).await.ok().flatten() {
+            Some(mut turn) => match &mut turn.body {
+                Body::Sentences(rx) => rx.recv().await,
+                Body::Sound { .. } => None,
+            },
+            None => None,
+        };
         ctx.halt.decommission();
         h.await.unwrap();
         Run { slot, fired, filler }

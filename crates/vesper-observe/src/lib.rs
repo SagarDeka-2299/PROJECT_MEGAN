@@ -23,6 +23,8 @@
 //! {"op": "insert_event",  "text": "The taxi has arrived."}
 //! {"op": "insert_speech", "text": "Your order is confirmed."}
 //! {"op": "insert_sound",  "pcm_base64": "<i16 LE mono>", "sample_rate": 16000}
+//! {"op": "cache_answer",  "question": "When does the shop open?", "answer": "At nine."}
+//! {"op": "clear_cache"}
 //! ```
 //!
 //! Semantics are the [`Director`]'s: inserts queue behind what is being
@@ -64,6 +66,8 @@ enum Command {
     InsertEvent { text: String },
     InsertSpeech { text: String },
     InsertSound { pcm_base64: String, sample_rate: u32 },
+    CacheAnswer { question: String, answer: String },
+    ClearCache,
 }
 
 /// The call being streamed.
@@ -203,6 +207,8 @@ async fn command(director: &Director, control: bool, json: &str) -> Message {
             };
             ("insert_sound", result)
         }
+        Command::CacheAnswer { question, answer } => ("cache_answer", director.cache_answer(question, answer).await.map_err(|e| e.to_string())),
+        Command::ClearCache => ("clear_cache", director.clear_cache().map_err(|e| e.to_string())),
     };
     match result {
         Ok(()) => text(Frame::Ack { op }),

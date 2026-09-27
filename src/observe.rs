@@ -44,6 +44,8 @@ pub struct Snapshot {
     pub reply: String,
     /// What the external agent (the `Director`) has queued and is delivering.
     pub agent: Agent,
+    /// The brain's semantic cache.
+    pub cache: Cache,
     pub latency: Latency,
     pub counters: Counters,
     /// The latest warning or error.
@@ -75,6 +77,23 @@ pub struct Agent {
     pub dropped: u64,
     /// Interruptions the agent made.
     pub interrupts: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Cache {
+    pub entries: usize,
+    pub hits: u64,
+    pub misses: u64,
+    /// The latest lookup.
+    pub last: Option<Lookup>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Lookup {
+    pub t_ms: u64,
+    pub score: f32,
+    /// The cached question that answered it (a hit).
+    pub question: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -241,6 +260,15 @@ impl Snapshot {
                 self.tts.busy = false;
             }
             SessionEvent::AgentInterrupt => self.agent.interrupts += 1,
+            SessionEvent::CacheLookup { score, question } => {
+                if question.is_some() {
+                    self.cache.hits += 1;
+                } else {
+                    self.cache.misses += 1;
+                }
+                self.cache.last = Some(Lookup { t_ms, score: *score, question: question.clone() });
+            }
+            SessionEvent::CacheUpdated { entries } => self.cache.entries = *entries,
             SessionEvent::InsertQueued { .. } => self.agent.queued += 1,
             SessionEvent::InsertStarted { kind, .. } => {
                 self.agent.queued = self.agent.queued.saturating_sub(1);

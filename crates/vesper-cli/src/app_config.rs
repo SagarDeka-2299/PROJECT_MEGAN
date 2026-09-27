@@ -8,7 +8,7 @@
 //! [providers.openai]   # base_url + api_key, defined once, used by any task
 //! [blueprint]          # vesper::Spec — pipeline timing, queues, deadlines
 //! [context]            # vesper::context::ContextConfig — system prompt, budget
-//! [vad] [stt] [judge] [llm] [tts]
+//! [vad] [stt] [judge] [llm] [tts] [cache]
 //! ```
 
 use std::collections::BTreeMap;
@@ -31,7 +31,24 @@ pub struct AppConfig {
     pub judge: JudgeTask,
     pub llm: LlmTask,
     pub tts: TtsTask,
+    pub cache: CacheTask,
     pub observe: ObserveConfig,
+}
+
+/// The brain's semantic cache: answers an external agent prepares, looked
+/// up by meaning (embeddings over the OpenAI-compatible API).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheTask {
+    pub enabled: bool,
+    pub provider: String,
+    pub model: String,
+}
+
+impl Default for CacheTask {
+    fn default() -> Self {
+        Self { enabled: false, provider: "openai".into(), model: "text-embedding-3-small".into() }
+    }
 }
 
 /// Stream live calls to other platforms (see `vesper-observe`).
@@ -66,6 +83,7 @@ impl Default for AppConfig {
             judge: JudgeTask::default(),
             llm: LlmTask::default(),
             tts: TtsTask::default(),
+            cache: CacheTask::default(),
             observe: ObserveConfig::default(),
         }
     }
@@ -275,6 +293,9 @@ impl AppConfig {
         anyhow::ensure!(self.tts.sample_rate >= 8_000, "tts: sample_rate must be >= 8000");
         if self.judge.enabled {
             route("judge", &self.judge.provider, &self.judge.model)?;
+        }
+        if self.cache.enabled {
+            route("cache", &self.cache.provider, &self.cache.model)?;
         }
         if !self.llm.summarizer.provider.is_empty() {
             route("llm.summarizer", &self.llm.summarizer.provider, &self.llm.summarizer.model)?;

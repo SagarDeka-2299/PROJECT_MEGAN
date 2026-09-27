@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use openai_compat::{JudgeConfig, LlmConfig, OpenAiJudge, OpenAiLlm, OpenAiStt, OpenAiTts, SttConfig, TtsConfig};
+use openai_compat::{EmbedConfig, JudgeConfig, LlmConfig, OpenAiEmbedder, OpenAiJudge, OpenAiLlm, OpenAiStt, OpenAiTts, SttConfig, TtsConfig};
 use vesper::session::Backends;
-use vesper::traits::{EnergyVad, SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
+use vesper::traits::{Embedder, EnergyVad, SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
 
 use crate::app_config::{AppConfig, Route};
 
@@ -34,7 +34,8 @@ pub fn build(cfg: &AppConfig) -> anyhow::Result<Built> {
         s => build_llm(cfg, &s.provider, &s.model).context("llm.summarizer")?,
     };
     let turn_judge = if cfg.judge.enabled { Some(build_judge(cfg)?) } else { None };
-    Ok(Built { summarizer, backends: Backends { vad: build_vad(cfg)?, stt, llm, tts, turn_judge } })
+    let embedder = if cfg.cache.enabled { Some(build_embedder(cfg)?) } else { None };
+    Ok(Built { summarizer, backends: Backends { vad: build_vad(cfg)?, stt, llm, tts, turn_judge, embedder } })
 }
 
 /// Primary then fallbacks as `(provider, model, voice override)`.
@@ -85,4 +86,10 @@ fn build_judge(cfg: &AppConfig) -> anyhow::Result<Arc<dyn TurnJudge>> {
     let p = cfg.provider(&j.provider)?;
     let c = JudgeConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: j.model.clone(), fillers: j.fillers.clone() };
     Ok(Arc::new(OpenAiJudge::new(&c)?))
+}
+
+fn build_embedder(cfg: &AppConfig) -> anyhow::Result<Arc<dyn Embedder>> {
+    let p = cfg.provider(&cfg.cache.provider)?;
+    let c = EmbedConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: cfg.cache.model.clone() };
+    Ok(Arc::new(OpenAiEmbedder::new(&c)?))
 }

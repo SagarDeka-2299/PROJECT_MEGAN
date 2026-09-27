@@ -182,7 +182,10 @@ fn draw_pipeline(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot, now: u64
         Some(e) if fresh(e.t_ms) => (format!("ended · {}", match e.path { GatePath::Fast => "judge", GatePath::Slow => "silence" }), fg(SUCCESS)),
         _ => ("—".to_string(), idle),
     };
-    let llm = if snap.llm.streaming {
+    let cache_hit = snap.cache.last.as_ref().filter(|l| fresh(l.t_ms) && l.question.is_some());
+    let llm = if let Some(hit) = cache_hit {
+        (format!("cache hit · {:.2} · no LLM call", hit.score), fg(SUCCESS))
+    } else if snap.llm.streaming {
         (format!("streaming · {} tok", snap.llm.tokens), busy)
     } else if snap.llm.tokens > 0 {
         (format!("done · {} tok", snap.llm.tokens), idle)
@@ -194,6 +197,7 @@ fn draw_pipeline(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot, now: u64
     let agent = match snap.agent.active {
         Some(kind) => (format!("{} in progress{}", insert_label(kind), queued(snap.agent.queued)), fg(WARNING)),
         None if snap.agent.queued > 0 => (format!("waiting{}", queued(snap.agent.queued)), fg(TEXT)),
+        None if snap.cache.entries > 0 => (format!("idle · {} cached answer{}", snap.cache.entries, if snap.cache.entries == 1 { "" } else { "s" }), idle),
         None => (format!("idle · {} delivered", snap.agent.delivered), idle),
     };
     let barge = match (snap.counters.barge_ins, snap.agent.interrupts) {

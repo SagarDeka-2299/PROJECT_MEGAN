@@ -11,17 +11,20 @@
 //! | [`OpenAiJudge`] | `TurnJudge` | `POST /chat/completions` (small, fast model) |
 //! | [`OpenAiLlm`] | `ThinkingEngine` | `POST /chat/completions` (streaming) |
 //! | [`OpenAiTts`] | `SpeechSynth` | `POST /audio/speech` (raw PCM) |
+//! | [`OpenAiEmbedder`] | `Embedder` | `POST /embeddings` (semantic cache) |
 //!
-//! All four share one [`Endpoint`] shape and one error policy: network
+//! All share one [`Endpoint`] shape and one error policy: network
 //! failures and HTTP 408/429/5xx are transient (retried / failed over by the
 //! core), everything else is permanent. Deadlines live in the core.
 
+mod embed;
 mod endpoint;
 mod judge;
 mod llm;
 mod stt;
 mod tts;
 
+pub use embed::{EmbedConfig, OpenAiEmbedder};
 pub use endpoint::Endpoint;
 pub use judge::{default_fillers, JudgeConfig, OpenAiJudge};
 pub use llm::{LlmConfig, OpenAiLlm};

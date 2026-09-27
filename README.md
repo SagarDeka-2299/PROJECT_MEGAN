@@ -78,17 +78,21 @@ mic PCM ─► frame ─► pulse ──────► scribe ─────�
      earlier segment is already transcribed);
    - **turn judge** (system 1), asked after each transcript with the
      conversation from the context engine: *complete* → the brain starts now;
-     *not complete* → its filler phrase is looked up in the **filler bank**
-     (phrase → speech, voiced once at call start) and pushed straight to
-     playback. A ruling counts only if the user said nothing newer meanwhile.
-4. **oracle** starts the turn as its own task: composes the prompt, streams
-   the LLM (system 2) and splits sentences with `Clause`. It settles when the
+     *not complete* → its filler phrase goes to the **text queue** like any
+     other phrase. A ruling counts only if the user said nothing newer meanwhile.
+4. **oracle** starts the turn as its own task. The **semantic cache** is
+   asked first (in parallel with opening the LLM stream, so a miss costs
+   nothing): an answer an external brain prepared for a question that *means*
+   the same is spoken without an LLM call. Otherwise it composes the prompt,
+   streams the LLM (system 2) and splits sentences with `Clause`. It settles when the
    turn **completes**, is **interrupted** (aborted within a teardown
    deadline), or the session dies.
 5. **chorus** synthesises sentences in order, coalescing short ones, and
-   resamples to the output rate. **echo** paces audio at most `output_lead_ms`
+   resamples to the output rate. A **phrase cache** (exact text → audio) plays
+   repeats — fillers are voiced at call start — without a TTS call. **echo** paces audio at most `output_lead_ms`
    ahead of real time and records when each sentence becomes audible.
-6. On barge-in, the context engine commits only the **heard prefix**, plus the
+6. On barge-in the turn is aborted and the text and **playback queues are
+   cleared**; the context engine commits only the **heard prefix**, plus the
    unspoken rest as a note. If nothing was heard yet, the query goes back to
    the slot and merges with what the user says next.
 
@@ -138,6 +142,8 @@ through `SessionIo::director`:
 | `insert_event(text)` | the LLM answers the event as a turn of its own | as soon as the current answer is **generated** |
 | `insert_speech(text)` | spoken verbatim (TTS only) | once the current answer is **delivered** |
 | `insert_sound(pcm, rate)` | played as-is | once the current answer is **delivered** |
+| `cache_answer(question, answer)` | teaches the brain's semantic cache | now |
+| `clear_cache()` | empties it | now |
 
 Inserts never cut into what is playing, never talk over the user (the user's
 turn goes first) and run in order. To make one take over *now*, call
@@ -170,7 +176,14 @@ commands. With `control` on, a client drives the `Director`:
 {"op": "insert_event",  "text": "The taxi has arrived."}
 {"op": "insert_speech", "text": "Your order is confirmed."}
 {"op": "insert_sound",  "pcm_base64": "<i16 LE mono>", "sample_rate": 16000}
+{"op": "cache_answer",  "question": "When does the shop open?", "answer": "At nine."}
+{"op": "clear_cache"}
 ```
+
+The semantic cache needs `[cache] enabled = true` (embeddings over the
+OpenAI-compatible `/embeddings`). Its threshold is model-specific: with
+`text-embedding-3-small`, paraphrases score about 0.65–0.75 and
+related-but-different questions about 0.5, hence the default 0.62.
 
 Clients stay connected across calls. Transcripts are sensitive and control
 steers the conversation, so keep it on loopback.
@@ -265,6 +278,7 @@ let backends = Backends {
     llm: vec![llm],
     tts: vec![Arc::new(SineSynth::default())],
     turn_judge: None,                              // Some(..) enables early end of turn + fillers
+    embedder: None,                                // Some(..) enables the semantic answer cache
 };
 let (session, mut io) = NexusSession::awaken(Spec::default(), backends, context)?;
 // io.input_tx  ← i16 LE mono mic PCM      io.output_rx → speaker PCM

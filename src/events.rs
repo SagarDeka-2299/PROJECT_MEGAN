@@ -68,6 +68,11 @@ pub enum SessionEvent {
     InsertDelivered { kind: InsertKind },
     /// An insert in progress was cut off by an interruption (it is not retried).
     InsertDropped { kind: InsertKind },
+    /// The brain looked the user's query up in the semantic cache: the best
+    /// match's `score`; `question` is set when it was used (LLM skipped).
+    CacheLookup { score: f32, question: Option<String> },
+    /// The semantic cache changed (an external brain taught or cleared it).
+    CacheUpdated { entries: usize },
     /// The supervisor restarted a crashed or stalled stage.
     StageRestarted { stage: &'static str },
     /// The session gave up (error budget or restart budget exhausted). It is
@@ -87,7 +92,8 @@ pub enum SessionEvent {
     LlmStreaming(bool),
     LlmTokenCount(usize),
     TtsActive { sentence_idx: usize, chars: usize },
-    TtsSynthesized { sentence_idx: usize, samples: usize },
+    /// `cached`: replayed from the phrase cache, no TTS call.
+    TtsSynthesized { sentence_idx: usize, samples: usize, cached: bool },
     PlaybackQueued { bytes: usize, total_so_far: u64 },
 }
 

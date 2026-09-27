@@ -103,9 +103,9 @@ async fn synth_turn(
         let pcm = {
             let _busy = hb.busy();
             match tts.synthesize(&text).await {
-                Ok((pcm, rate)) => {
-                    ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: idx, samples: pcm.len() });
-                    resample(resamplers, &pcm, rate, out_rate)
+                Ok(speech) => {
+                    ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: idx, samples: speech.pcm.len(), cached: speech.cached });
+                    resample(resamplers, &speech.pcm, speech.rate, out_rate)
                 }
                 Err(e) => Err(e),
             }

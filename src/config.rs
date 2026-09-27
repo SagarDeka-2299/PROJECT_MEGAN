@@ -75,6 +75,10 @@ pub struct Spec {
     pub tts_timeout_ms: u64,
     /// Deadline for one turn-judge call.
     pub judge_timeout_ms: u64,
+    /// Embedding call deadline (semantic cache); a slow lookup is a miss.
+    pub embed_timeout_ms: u64,
+    /// Cosine similarity at which a cached answer is used instead of the LLM.
+    pub semantic_cache_threshold: f32,
     /// Extra attempts for a transient failure (per provider).
     pub retry_attempts: u32,
     /// Pause between retry attempts.
@@ -127,6 +131,8 @@ impl Default for Spec {
             llm_stall_timeout_ms: 5_000,
             tts_timeout_ms: 10_000,
             judge_timeout_ms: 1_500,
+            embed_timeout_ms: 1_000,
+            semantic_cache_threshold: 0.62,
             retry_attempts: 1,
             retry_backoff_ms: 150,
             provider_cooldown_ms: 30_000,
@@ -205,12 +211,16 @@ impl Spec {
             self.llm_stall_timeout_ms,
             self.tts_timeout_ms,
             self.judge_timeout_ms,
+            self.embed_timeout_ms,
             self.bargein_teardown_timeout_ms,
             self.watchdog_interval_ms,
             self.stage_restart_window_ms,
         ];
         if deadlines.contains(&0) {
             return bad("timeouts and intervals must be > 0");
+        }
+        if !(self.semantic_cache_threshold > 0.0 && self.semantic_cache_threshold <= 1.0) {
+            return bad("semantic_cache_threshold must be in (0, 1]");
         }
         if self.stage_stall_timeout_ms <= self.longest_call_ms() {
             return bad(

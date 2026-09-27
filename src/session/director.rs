@@ -9,6 +9,8 @@
 //! | [`insert_event`](Director::insert_event) | the LLM answers the event as its own turn | as soon as the current answer is **generated** |
 //! | [`insert_speech`](Director::insert_speech) | the text is spoken as-is (TTS, no LLM) | once the current answer is **delivered** |
 //! | [`insert_sound`](Director::insert_sound) | the audio is played as-is | once the current answer is **delivered** |
+//! | [`cache_answer`](Director::cache_answer) | teaches the brain's semantic cache an answer | now |
+//! | [`clear_cache`](Director::clear_cache) | empties it | now |
 //!
 //! Inserts never cut into what is being delivered, never talk over the user
 //! (they wait while the user is speaking, and the user's own turn goes
@@ -22,6 +24,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+use crate::context::SemanticCache;
 use crate::error::{Fault, VesperResult};
 use crate::events::{Events, SessionEvent};
 use crate::interrupt::Halt;
@@ -59,11 +62,36 @@ pub struct Director {
     tx: mpsc::Sender<Insert>,
     halt: Arc<Halt>,
     events: Events,
+    cache: Option<Arc<SemanticCache>>,
 }
 
 impl Director {
-    pub(crate) fn new(tx: mpsc::Sender<Insert>, halt: Arc<Halt>, events: Events) -> Self {
-        Self { tx, halt, events }
+    pub(crate) fn new(tx: mpsc::Sender<Insert>, halt: Arc<Halt>, events: Events, cache: Option<Arc<SemanticCache>>) -> Self {
+        Self { tx, halt, events, cache }
+    }
+
+    /// Prepare an answer: when the user later asks `question` — or anything
+    /// that means the same — `answer` is spoken without calling the LLM.
+    /// Needs an embedder in the session's backends.
+    pub async fn cache_answer(&self, question: impl Into<String>, answer: impl Into<String>) -> VesperResult<()> {
+        let cache = self.cache()?;
+        let entries = cache
+            .learn(&non_empty(question.into())?, &non_empty(answer.into())?)
+            .await
+            .map_err(|e| Fault::Session(format!("could not embed the question: {e:#}")))?;
+        self.events.emit(SessionEvent::CacheUpdated { entries });
+        Ok(())
+    }
+
+    /// Forget every cached answer.
+    pub fn clear_cache(&self) -> VesperResult<()> {
+        self.cache()?.clear();
+        self.events.emit(SessionEvent::CacheUpdated { entries: 0 });
+        Ok(())
+    }
+
+    fn cache(&self) -> VesperResult<&SemanticCache> {
+        self.cache.as_deref().ok_or_else(|| Fault::Session("no semantic cache: the session has no embedder".into()))
     }
 
     /// Cut the assistant off exactly as a user barge-in does (queued playback

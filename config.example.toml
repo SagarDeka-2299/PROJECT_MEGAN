@@ -73,6 +73,11 @@ speed = 1.0
 sample_rate = 24000                 # rate of the PCM the provider returns
 fallbacks = []                      # entries may set their own `voice`
 
+[cache]                             # the brain's semantic cache (POST /embeddings)
+enabled = false                     # an external agent fills it via the Director
+provider = "openai"
+model = "text-embedding-3-small"
+
 # ── Context engine (vesper::context::ContextConfig) ─────────────────────────
 [context]
 system_instruction = ""             # THE system prompt, for every LLM
@@ -114,6 +119,8 @@ llm_first_token_timeout_ms = 10000
 llm_stall_timeout_ms = 5000
 tts_timeout_ms = 10000
 judge_timeout_ms = 1500
+embed_timeout_ms = 1000             # semantic cache lookup; slower = a miss
+semantic_cache_threshold = 0.62     # cosine for a cached answer to be used (text-embedding-3-small: paraphrases ~0.65–0.75, related-but-different ~0.5)
 retry_attempts = 1
 retry_backoff_ms = 150
 provider_cooldown_ms = 30000

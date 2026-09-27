@@ -7,10 +7,10 @@
 //! ```text
 //!  mic PCM ─► frame ─► pulse ─► scribe ─► [query slot] ─► oracle ─► turn(LLM) ─► chorus ─► echo ─► speaker PCM
 //!             (chunk)  (VAD,    (ASR + turn judge:        (settle,   sentences   (TTS,     (pacing,
-//!                      pause,    timeout OR complete       commit)               resample)  heard-ledger)
-//!                      timeout)  → wake oracle;                                             ▲
-//!                        │       incomplete → filler ─────────── fillers (phrase → speech) ─┘
-//!                        └─► Halt::barge_in
+//!                      pause,    timeout OR complete       commit)   ─ text ─►   phrase    heard-ledger)
+//!                      timeout)  → wake oracle;                       queue      cache)
+//!                        │       incomplete → filler ────────────────────►┘
+//!                        └─► Halt::barge_in (epoch++: turn aborted, text + playback queues cleared)
 //! ```
 //!
 //! Stages share a [`Ctx`] (spec, halt, events, error budget) and report
@@ -18,7 +18,6 @@
 
 pub mod chorus;
 pub mod echo;
-pub mod fillers;
 pub mod frame;
 pub mod ledger;
 pub mod oracle;

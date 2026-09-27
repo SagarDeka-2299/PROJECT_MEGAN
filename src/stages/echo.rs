@@ -8,8 +8,8 @@
 //!
 //! Output is paced to stay at most `output_lead_ms` ahead of real time, so on
 //! a barge-in only that much audio is in flight (the consumer drains it on
-//! `SessionEvent::BargeIn`). Segments from a stale epoch are dropped and a
-//! barge-in stops a segment mid-way.
+//! `SessionEvent::BargeIn`). A barge-in halts playback mid-segment and clears
+//! the playback queue at once.
 
 use std::time::Duration;
 
@@ -38,20 +38,28 @@ pub async fn echo_loop(ctx: Ctx, io: EchoIo) {
     let mut epoch_seen = ctx.halt.epoch();
     let mut total: u64 = 0;
 
+    // A current-epoch segment found while clearing the queue.
+    let mut held: Option<Segment> = None;
+
     info!(target: "echo", "🔊 Echo online");
     loop {
-        let seg = tokio::select! {
-            biased;
-            _ = ctx.halt.killed() => break,
-            s = seg_rx.recv() => match s { Some(s) => s, None => break },
+        let seg = match held.take() {
+            Some(seg) => seg,
+            None => tokio::select! {
+                biased;
+                _ = ctx.halt.killed() => break,
+                // Barge-in: nothing scheduled is playing any more, and all
+                // queued audio of the interrupted epoch goes.
+                _ = ctx.halt.interrupted(epoch_seen) => {
+                    epoch_seen = ctx.halt.epoch();
+                    audible_until = Instant::now();
+                    held = clear(&mut seg_rx, epoch_seen);
+                    continue;
+                }
+                s = seg_rx.recv() => match s { Some(s) => s, None => break },
+            },
         };
-        let epoch = ctx.halt.epoch();
-        if epoch != epoch_seen {
-            // A barge-in cut the previous turn: nothing scheduled is playing.
-            epoch_seen = epoch;
-            audible_until = Instant::now();
-        }
-        if seg.epoch != epoch {
+        if seg.epoch != ctx.halt.epoch() {
             continue;
         }
         if ctx.halt.is_turn_active() {
@@ -81,4 +89,18 @@ pub async fn echo_loop(ctx: Ctx, io: EchoIo) {
         }
     }
     info!(target: "echo", "🔇 Echo stopped");
+}
+
+/// Drop every queued segment of an older epoch; returns the first one of
+/// `epoch` (queued after the barge-in), which must still play.
+fn clear(rx: &mut mpsc::Receiver<Segment>, epoch: u64) -> Option<Segment> {
+    let mut dropped = 0usize;
+    while let Ok(seg) = rx.try_recv() {
+        if seg.epoch == epoch {
+            return Some(seg);
+        }
+        dropped += 1;
+    }
+    tracing::debug!(target: "echo", dropped, "playback queue cleared");
+    None
 }

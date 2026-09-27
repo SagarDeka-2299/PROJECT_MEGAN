@@ -18,7 +18,7 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -168,20 +168,77 @@ impl Stt {
 pub struct Tts {
     chain: Chain<dyn SpeechSynth>,
     policy: CallPolicy,
+    phrases: Mutex<PhraseCache>,
+}
+
+/// Synthesised speech; `cached` = replayed from the phrase cache, no TTS call.
+pub struct Speech {
+    pub pcm: Vec<f32>,
+    pub rate: u32,
+    pub cached: bool,
+}
+
+/// Audio kept for repeated phrases (fillers, acknowledgements).
+const PHRASE_CACHE_SECONDS: f32 = 120.0;
+
+/// Phrase → its speech, keyed by the exact text. Oldest out once the total
+/// audio passes [`PHRASE_CACHE_SECONDS`].
+#[derive(Default)]
+struct PhraseCache {
+    audio: std::collections::HashMap<String, (Arc<[f32]>, u32)>,
+    order: std::collections::VecDeque<String>,
+    seconds: f32,
+}
+
+impl PhraseCache {
+    fn get(&self, text: &str) -> Option<(Arc<[f32]>, u32)> {
+        self.audio.get(text).cloned()
+    }
+
+    fn put(&mut self, text: &str, pcm: &[f32], rate: u32) {
+        let secs = pcm.len() as f32 / rate.max(1) as f32;
+        if secs > PHRASE_CACHE_SECONDS || self.audio.contains_key(text) {
+            return;
+        }
+        while self.seconds + secs > PHRASE_CACHE_SECONDS {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some((pcm, rate)) = self.audio.remove(&old) {
+                self.seconds -= pcm.len() as f32 / rate.max(1) as f32;
+            }
+        }
+        self.audio.insert(text.to_string(), (pcm.into(), rate));
+        self.order.push_back(text.to_string());
+        self.seconds += secs;
+    }
 }
 
 impl Tts {
     pub fn new(providers: Vec<Arc<dyn SpeechSynth>>, spec: &Spec, events: Events) -> Self {
-        Self { chain: Chain::new("tts", providers, Spec::ms(spec.provider_cooldown_ms), events), policy: policy(spec, spec.tts_timeout_ms) }
+        Self {
+            chain: Chain::new("tts", providers, Spec::ms(spec.provider_cooldown_ms), events),
+            policy: policy(spec, spec.tts_timeout_ms),
+            phrases: Mutex::default(),
+        }
     }
 
-    pub async fn synthesize(&self, text: &str) -> anyhow::Result<(Vec<f32>, u32)> {
-        self.chain
+    /// Speech for `text`: from the phrase cache when this exact text was
+    /// synthesised before, otherwise from the provider chain (then cached).
+    pub async fn synthesize(&self, text: &str) -> anyhow::Result<Speech> {
+        let key = text.trim();
+        if let Some((pcm, rate)) = self.phrases.lock().unwrap_or_else(|p| p.into_inner()).get(key) {
+            return Ok(Speech { pcm: pcm.to_vec(), rate, cached: true });
+        }
+        let (pcm, rate) = self
+            .chain
             .call(|_, p| async move {
                 let pcm = attempt(self.policy, "tts", || p.synthesize(text)).await?;
                 Ok((pcm, p.sample_rate_hz()))
             })
-            .await
+            .await?;
+        if !pcm.is_empty() {
+            self.phrases.lock().unwrap_or_else(|p| p.into_inner()).put(key, &pcm, rate);
+        }
+        Ok(Speech { pcm, rate, cached: false })
     }
 }
 
@@ -372,5 +429,39 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].as_deref().unwrap(), "hi ");
         assert!(items[1].as_ref().is_err_and(is_transient));
+    }
+
+    struct Counting(AtomicU32);
+    #[async_trait]
+    impl SpeechSynth for Counting {
+        async fn synthesize(&self, _: &str) -> anyhow::Result<Vec<f32>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![0.1; 1_600])
+        }
+        fn sample_rate_hz(&self) -> u32 {
+            16_000
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_phrase_plays_from_the_cache_without_a_tts_call() {
+        let (events, _rx) = Events::channel(16);
+        let synth = Arc::new(Counting(AtomicU32::new(0)));
+        let tts = Tts::new(vec![synth.clone()], &Spec::default(), events);
+        assert!(!tts.synthesize("Go on.").await.unwrap().cached);
+        let again = tts.synthesize(" Go on. ").await.unwrap();
+        assert!(again.cached && again.pcm.len() == 1_600);
+        assert!(!tts.synthesize("Mm-hmm.").await.unwrap().cached, "a different phrase is synthesised");
+        assert_eq!(synth.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn the_phrase_cache_evicts_oldest_past_its_audio_budget() {
+        let mut c = PhraseCache::default();
+        let minute = vec![0.0; 60 * 1_000];
+        c.put("a", &minute, 1_000);
+        c.put("b", &minute, 1_000);
+        c.put("c", &minute, 1_000); // 180 s > 120 s budget: "a" goes
+        assert!(c.get("a").is_none() && c.get("b").is_some() && c.get("c").is_some());
     }
 }

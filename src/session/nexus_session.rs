@@ -32,14 +32,14 @@ use crate::session::supervisor::{supervise, StageFn};
 use crate::stages::{
     chorus::{chorus_loop, ChorusIo, Segment},
     echo::{echo_loop, EchoIo},
-    fillers::FillerBank,
     frame::frame_loop,
     oracle::{oracle_loop, OracleIo, Turn},
     pulse::{pulse_loop, PulseIo, Speech},
     scribe::{scribe_loop, QuerySlot, ScribeIo},
     shared, Ctx, Heartbeat, Shared,
 };
-use crate::traits::{SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
+use crate::context::SemanticCache;
+use crate::traits::{Embedder, SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
 
 /// Every injected backend. Multi-provider slots are in priority order: the
 /// first is primary, the rest are runtime fallbacks.
@@ -51,6 +51,9 @@ pub struct Backends {
     /// Optional system-1 turn judge: ends a turn early, or plays a filler
     /// while the user goes on. Without one, only the silence timer ends a turn.
     pub turn_judge: Option<Arc<dyn TurnJudge>>,
+    /// Optional embedder: enables the brain's semantic cache (filled by an
+    /// external agent through the `Director`).
+    pub embedder: Option<Arc<dyn Embedder>>,
 }
 
 /// The consumer's side of a running session.
@@ -91,15 +94,23 @@ impl NexusSession {
 
         let (bus, output_rx) = Bus::new(&ctx, backends, context);
         let prewarm = {
-            let (fillers, phrases, halt) = (bus.fillers.clone(), bus.judge.fillers(), halt.clone());
+            // Voice the judge's fillers now, so the phrase cache plays them instantly.
+            let (tts, phrases, halt) = (bus.tts.clone(), bus.judge.fillers(), halt.clone());
             async move {
+                let voice = async {
+                    for p in phrases {
+                        if let Err(e) = tts.synthesize(&p).await {
+                            tracing::warn!(target: "nexus_session", phrase = %p, "could not pre-voice filler: {e:#}");
+                        }
+                    }
+                };
                 tokio::select! {
                     _ = halt.killed() => {}
-                    _ = fillers.prewarm(phrases) => {}
+                    _ = voice => {}
                 }
             }
         };
-        let director = Director::new(bus.insert_tx.clone(), halt.clone(), events.clone());
+        let director = Director::new(bus.insert_tx.clone(), halt.clone(), events.clone(), bus.cache.clone());
         let io = SessionIo { input_tx: bus.input_tx.clone(), output_rx, events_rx, director };
 
         // Each closure builds a fresh stage from the bus, so restarts reuse its queues.
@@ -144,6 +155,7 @@ struct Bus {
     llm: Arc<Llm>,
     tts: Arc<Tts>,
     context: ContextEngine,
+    cache: Option<Arc<SemanticCache>>,
     // Queues, in pipeline order.
     input_tx: mpsc::Sender<Vec<u8>>,
     input_rx: Shared<mpsc::Receiver<Vec<u8>>>,
@@ -162,7 +174,6 @@ struct Bus {
     unsent: Arc<watch::Sender<bool>>,
     slot: QuerySlot,
     brain: Arc<Notify>,
-    fillers: Arc<FillerBank>,
 }
 
 impl Bus {
@@ -174,8 +185,9 @@ impl Bus {
         let (output_tx, output_rx) = mpsc::channel(spec.output_queue_capacity);
         let (vad_tx, vad_rx) = mpsc::channel(64);
         let (seg_tx, seg_rx) = mpsc::channel(8);
-        // Two: the turn playing and, at most, an event's reply generated behind it.
-        let (turn_tx, turn_rx) = mpsc::channel(2);
+        // The text queue: the turn playing, an event's reply generated behind
+        // it, and room for a filler.
+        let (turn_tx, turn_rx) = mpsc::channel(4);
         let (insert_tx, insert_rx) = mpsc::channel(64);
         let (audio_tx, audio_rx) = mpsc::channel(spec.audio_out_queue_capacity);
         let bus = Self {
@@ -183,9 +195,9 @@ impl Bus {
             stt: Arc::new(Stt::new(backends.stt, spec, events.clone())),
             judge: Judge::new(backends.turn_judge, spec),
             llm: Arc::new(Llm::new(backends.llm, spec, events.clone())),
-            fillers: Arc::new(FillerBank::new(tts.clone(), spec.output_sample_rate_hz, audio_tx.clone())),
             tts,
             context,
+            cache: backends.embedder.map(|e| Arc::new(SemanticCache::new(e, spec))),
             input_tx,
             input_rx: shared(input_rx),
             vad_tx,
@@ -217,12 +229,18 @@ impl Bus {
             slot: self.slot.clone(),
             unsent: self.unsent.subscribe(),
             brain: self.brain.clone(),
-            fillers: self.fillers.clone(),
+            text: self.turn_tx.clone(),
         }
     }
 
     fn oracle(&self) -> OracleIo {
-        OracleIo { brain: self.brain.clone(), slot: self.slot.clone(), turn_tx: self.turn_tx.clone(), inserts: self.insert_rx.clone() }
+        OracleIo {
+            brain: self.brain.clone(),
+            slot: self.slot.clone(),
+            turn_tx: self.turn_tx.clone(),
+            inserts: self.insert_rx.clone(),
+            cache: self.cache.clone(),
+        }
     }
 
     fn chorus(&self) -> ChorusIo {

@@ -10,7 +10,7 @@
 //!          │  Backends / Spec / ContextConfig
 //!  ┌───────▼──────────────────────────────────────────────────────────┐
 //!  │ session   NexusSession::awaken → supervised stages + SessionIo    │
-//!  │ stages    frame ▸ pulse ▸ scribe ▸ oracle ▸ chorus ▸ echo  (+fillers)│
+//!  │ stages    frame ▸ pulse ▸ scribe ▸ oracle ▸ chorus ▸ echo          │
 //!  │ resilience deadlines · retries · provider failover                │
 //!  │ context   ContextEngine (sources → ChatPrompt, heard turns, summary)│
 //!  │ interrupt Halt (barge-in epoch, kill switch) · events · audio     │
@@ -35,6 +35,7 @@
 //!         llm: vec![llm],
 //!         tts: vec![Arc::new(SineSynth::default())],
 //!         turn_judge: None,
+//!         embedder: None,
 //!     };
 //!     let (session, mut io) = NexusSession::awaken(Spec::default(), backends, context)?;
 //!     io.input_tx.send(vec![0u8; 640]).await?;          // mic PCM in

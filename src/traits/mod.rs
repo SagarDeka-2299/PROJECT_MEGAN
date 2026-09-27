@@ -9,13 +9,16 @@
 //! | [`TurnJudge`] | end of turn + filler (system 1) | scribe | — (optional) |
 //! | [`ThinkingEngine`] | reply generation (system 2) | oracle | `EchoLlm` |
 //! | [`SpeechSynth`] | text → speech | chorus | `SineSynth` |
+//! | [`Embedder`] | text → vector (semantic cache) | oracle | `BagOfWords` |
 
+pub mod embedder;
 pub mod speech_decoder;
 pub mod speech_synth;
 pub mod thinking_engine;
 pub mod turn_judge;
 pub mod voice_activation;
 
+pub use embedder::{BagOfWords, Embedder};
 pub use speech_decoder::{EchoStt, SpeechDecoder};
 pub use speech_synth::{SineSynth, SpeechSynth};
 pub use thinking_engine::{ChatMessage, ChatPrompt, EchoLlm, Role, ThinkingEngine, TokenStream};

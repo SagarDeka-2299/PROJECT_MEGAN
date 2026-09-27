@@ -67,6 +67,9 @@ fn draw_home(f: &mut Frame, app: &mut App) {
         kv("tts", 10, with_fallbacks(format!("{} · {}", route(&c.tts.provider, &c.tts.model), c.tts.voice), c.tts.fallbacks.len())),
         kv("vad", 10, format!("{} · on-device", c.vad.backend)),
     ];
+    if c.cache.enabled {
+        stack.push(kv("cache", 10, format!("{} · semantic", route(&c.cache.provider, &c.cache.model))));
+    }
     if let Some(server) = &app.observe {
         stack.push(kv("observe", 10, format!("ws://{}", server.local_addr())));
     }

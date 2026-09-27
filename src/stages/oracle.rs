@@ -34,7 +34,7 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::audio::Clause;
-use crate::context::{ContextEngine, TurnRecord};
+use crate::context::{ContextEngine, SemanticCache, TurnRecord};
 use crate::events::{Phase, SessionEvent};
 use crate::resilience::Llm;
 use crate::session::{Insert, InsertKind};
@@ -74,6 +74,8 @@ pub struct OracleIo {
     pub turn_tx: mpsc::Sender<Turn>,
     /// The external agent's inserts, in order.
     pub inserts: Shared<mpsc::Receiver<Insert>>,
+    /// Answers prepared by an external brain, looked up by meaning.
+    pub cache: Option<Arc<SemanticCache>>,
 }
 
 /// What a live turn is delivering.
@@ -238,13 +240,14 @@ async fn start(
     }
     let ledger = Arc::new(Ledger::default());
     let (sentence_tx, sentences) = mpsc::channel(ctx.spec.text_queue_capacity);
-    let llm_turn = |query: String, note: Option<String>| {
-        Owned(tokio::spawn(think(ctx.clone(), llm.clone(), context.clone(), query, note, sentence_tx.clone(), ledger.clone())))
+    let llm_turn = |query: String, note: Option<String>, cache: Option<Arc<SemanticCache>>| {
+        let brain = Brain { ctx: ctx.clone(), llm: llm.clone(), context: context.clone(), cache };
+        Owned(tokio::spawn(think(brain, query, note, sentence_tx.clone(), ledger.clone())))
     };
     let (what, body, task) = match next {
         Next::User(query) => {
             info!(target: "oracle", %query, "💭 turn start");
-            let task = llm_turn(query.clone(), None);
+            let task = llm_turn(query.clone(), None, io.cache.clone());
             (What::User(query), Body::Sentences(sentences), Some(task))
         }
         Next::Insert(insert) => {
@@ -256,7 +259,7 @@ async fn start(
                     let playing: Vec<String> = live.iter().map(|l| l.ledger.full_text()).filter(|t| !t.is_empty()).collect();
                     let note = (!playing.is_empty())
                         .then(|| format!("You are still saying: \"{}\". Your reply follows it directly.", playing.join(" ")));
-                    let task = llm_turn(query.clone(), note);
+                    let task = llm_turn(query.clone(), note, None);
                     (What::Event(query), Body::Sentences(sentences), Some(task), event)
                 }
                 Insert::Speech(text) => {
@@ -366,22 +369,53 @@ async fn speak(ctx: Ctx, text: String, tx: mpsc::Sender<String>, ledger: Arc<Led
     Ok(())
 }
 
-/// The LLM turn: compose → stream → split sentences → Chorus queue.
-async fn think(
+/// What a turn thinks with. The cache is only consulted for the user's queries.
+struct Brain {
     ctx: Ctx,
     llm: Arc<Llm>,
     context: ContextEngine,
-    query: String,
-    note: Option<String>,
-    sentence_tx: mpsc::Sender<String>,
-    ledger: Arc<Ledger>,
-) -> anyhow::Result<()> {
-    let mut prompt = context.compose(&query).await;
-    if let Some(note) = note {
-        prompt.system.push_str("\n\n");
-        prompt.system.push_str(&note);
+    cache: Option<Arc<SemanticCache>>,
+}
+
+/// The brain's turn: a cached answer if the semantic cache knows one,
+/// otherwise compose → stream the LLM → split sentences → Chorus queue.
+/// The cache lookup runs alongside composing and opening the LLM stream, so
+/// a miss costs no extra latency; a hit drops the stream unread.
+async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: mpsc::Sender<String>, ledger: Arc<Ledger>) -> anyhow::Result<()> {
+    let Brain { ctx, llm, context, cache } = brain;
+    let lookup = async {
+        let cache = cache.as_ref()?;
+        match cache.recall(&query).await {
+            Ok(found) => found,
+            Err(e) => {
+                warn!(target: "oracle", "semantic cache lookup failed: {e:#}");
+                None
+            }
+        }
+    };
+    let open = async {
+        let mut prompt = context.compose(&query).await;
+        if let Some(note) = note {
+            prompt.system.push_str("\n\n");
+            prompt.system.push_str(&note);
+        }
+        llm.generate(&prompt).await
+    };
+    let (found, stream) = tokio::join!(lookup, open);
+    if let Some((best, hit)) = found {
+        ctx.events.emit(SessionEvent::CacheLookup { score: best.score, question: hit.then(|| best.question.clone()) });
+        if hit {
+            info!(target: "oracle", question = %best.question, score = best.score, "📚 answered from the semantic cache");
+            let mut clause = Clause::new(ctx.spec.str_accumulator_min_len, ctx.spec.str_accumulator_max_len);
+            for sentence in clause.push(&best.answer).into_iter().chain(clause.flush()) {
+                if !send(&ctx, &sentence_tx, &ledger, sentence).await {
+                    break;
+                }
+            }
+            return Ok(());
+        }
     }
-    let mut stream = llm.generate(&prompt).await?;
+    let mut stream = stream?;
     ctx.events.emit(SessionEvent::LlmStreaming(true));
     let mut clause = Clause::new(ctx.spec.str_accumulator_min_len, ctx.spec.str_accumulator_max_len);
     let mut tokens = 0usize;
