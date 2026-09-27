@@ -64,4 +64,4 @@ pub use config::Spec;
 pub use error::{Fault, VesperResult};
 pub use events::{GatePath, Phase, SessionEvent, SessionEventRx};
 pub use observe::{Observer, Snapshot, Stamped};
-pub use session::{Backends, NexusSession, SessionIo};
+pub use session::{Backends, Director, Insert, InsertKind, NexusSession, SessionIo};

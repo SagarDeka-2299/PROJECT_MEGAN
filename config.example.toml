@@ -128,3 +128,4 @@ max_consecutive_failures = 3
 # ── Observability (vesper-observe) ───────────────────────────────────────────
 [observe]
 listen = ""                         # e.g. "127.0.0.1:7878": live snapshot + events as JSON over WebSocket
+control = false                     # true: clients may interrupt and insert events / speech / sound

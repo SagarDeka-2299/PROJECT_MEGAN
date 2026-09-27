@@ -9,6 +9,7 @@
 //! let (session, io) = NexusSession::awaken(spec, backends, context)?;
 //! io.input_tx  ← mic PCM          io.output_rx → speaker PCM
 //! io.events_rx → SessionEvent stream (UI / transcripts / errors)
+//! io.director  → external agents: interrupt · insert event / speech / sound
 //! session.decommission().await;
 //! ```
 
@@ -26,6 +27,7 @@ use crate::error::{Fault, VesperResult};
 use crate::events::{Events, Phase, SessionEvent, SessionEventRx};
 use crate::interrupt::Halt;
 use crate::resilience::{Judge, Llm, Stt, Tts, Vad};
+use crate::session::director::{Director, Insert};
 use crate::session::supervisor::{supervise, StageFn};
 use crate::stages::{
     chorus::{chorus_loop, ChorusIo, Segment},
@@ -60,6 +62,8 @@ pub struct SessionIo {
     pub output_rx: mpsc::Receiver<Vec<u8>>,
     /// Bounded event stream; telemetry is shed if it is not drained.
     pub events_rx: SessionEventRx,
+    /// For external agents: interrupt, or insert events, speech and sound.
+    pub director: Director,
 }
 
 /// A running voice conversation. Dropping it shuts everything down.
@@ -95,7 +99,8 @@ impl NexusSession {
                 }
             }
         };
-        let io = SessionIo { input_tx: bus.input_tx.clone(), output_rx, events_rx };
+        let director = Director::new(bus.insert_tx.clone(), halt.clone(), events.clone());
+        let io = SessionIo { input_tx: bus.input_tx.clone(), output_rx, events_rx, director };
 
         // Each closure builds a fresh stage from the bus, so restarts reuse its queues.
         let stages = vec![
@@ -151,6 +156,8 @@ struct Bus {
     audio_tx: mpsc::Sender<Segment>,
     audio_rx: Shared<mpsc::Receiver<Segment>>,
     output_tx: mpsc::Sender<Vec<u8>>,
+    insert_tx: mpsc::Sender<Insert>,
+    insert_rx: Shared<mpsc::Receiver<Insert>>,
     // Signals.
     unsent: Arc<watch::Sender<bool>>,
     slot: QuerySlot,
@@ -167,7 +174,9 @@ impl Bus {
         let (output_tx, output_rx) = mpsc::channel(spec.output_queue_capacity);
         let (vad_tx, vad_rx) = mpsc::channel(64);
         let (seg_tx, seg_rx) = mpsc::channel(8);
-        let (turn_tx, turn_rx) = mpsc::channel(1);
+        // Two: the turn playing and, at most, an event's reply generated behind it.
+        let (turn_tx, turn_rx) = mpsc::channel(2);
+        let (insert_tx, insert_rx) = mpsc::channel(64);
         let (audio_tx, audio_rx) = mpsc::channel(spec.audio_out_queue_capacity);
         let bus = Self {
             vad: Arc::new(Vad::new(backends.vad, spec)),
@@ -188,6 +197,8 @@ impl Bus {
             audio_tx,
             audio_rx: shared(audio_rx),
             output_tx,
+            insert_tx,
+            insert_rx: shared(insert_rx),
             unsent: Arc::new(watch::Sender::new(false)),
             slot: QuerySlot::default(),
             brain: Arc::new(Notify::new()),
@@ -211,7 +222,7 @@ impl Bus {
     }
 
     fn oracle(&self) -> OracleIo {
-        OracleIo { brain: self.brain.clone(), slot: self.slot.clone(), turn_tx: self.turn_tx.clone() }
+        OracleIo { brain: self.brain.clone(), slot: self.slot.clone(), turn_tx: self.turn_tx.clone(), inserts: self.insert_rx.clone() }
     }
 
     fn chorus(&self) -> ChorusIo {

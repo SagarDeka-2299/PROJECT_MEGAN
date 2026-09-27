@@ -4,7 +4,7 @@
 
 use tokio::sync::{broadcast, watch};
 use vesper::context::ContextEngine;
-use vesper::{NexusSession, Observer, SessionEvent, Snapshot, Stamped};
+use vesper::{Director, NexusSession, Observer, SessionEvent, Snapshot, Stamped};
 
 use crate::app_config::AppConfig;
 use crate::audio::{Duplex, FileAudio, Levels};
@@ -17,6 +17,8 @@ pub struct SessionHandle {
     pub observer: Observer,
     pub events: broadcast::Receiver<Stamped>,
     pub snapshot: watch::Receiver<Snapshot>,
+    /// Lets external agents steer the call (via the WebSocket server).
+    pub director: Director,
     /// A turn judge is configured (early end of turn + fillers).
     pub judge_armed: bool,
     // Field order = drop order: the session stops before the devices close.
@@ -70,11 +72,13 @@ pub async fn build_session(cfg: &AppConfig) -> anyhow::Result<SessionHandle> {
         Ok(files) if !files.is_empty() => Audio::File(FileAudio::start(&files, input_rate, output_rate, io.input_tx, io.output_rx)?),
         _ => Audio::Devices(Duplex::start(input_rate, output_rate, io.input_tx, io.output_rx)?),
     };
+    let director = io.director.clone();
     let observer = Observer::spawn(io.events_rx);
     Ok(SessionHandle {
         events: observer.events(),
         snapshot: observer.snapshot(),
         observer,
+        director,
         judge_armed,
         session: Some(session),
         audio,

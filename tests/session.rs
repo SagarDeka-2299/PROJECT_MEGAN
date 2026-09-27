@@ -295,3 +295,107 @@ async fn an_incomplete_ruling_plays_the_filler_and_the_timeout_still_ends_the_tu
     assert!(matches!(items[fired], Item::Event(SessionEvent::GateFired { path: vesper::GatePath::Slow })));
     rig.session.decommission().await;
 }
+
+// ── Director: an external agent steering the session ────────────────────────
+
+fn pos(items: &[Item], f: impl Fn(&SessionEvent) -> bool) -> Option<usize> {
+    items.iter().position(|i| matches!(i, Item::Event(e) if f(e)))
+}
+
+fn audio_between(items: &[Item], from: usize, to: usize) -> usize {
+    items[from..to].iter().map(|i| if let Item::Audio(n) = i { *n } else { 0 }).sum()
+}
+
+/// Speak one question and wait until the reply is audible.
+async fn until_speaking(rig: &mut Rig) {
+    say(&rig.io, 300).await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let _ = rig.io.input_tx.try_send(pcm(30, 0.0));
+        if let Ok(Some(SessionEvent::State(vesper::Phase::Speaking))) = tokio::time::timeout(Duration::from_millis(30), rig.io.events_rx.recv()).await {
+            return;
+        }
+    }
+    panic!("never started speaking");
+}
+
+#[tokio::test]
+async fn inserted_speech_waits_for_the_reply_to_be_delivered() {
+    let mut rig = start(Arc::new(Words("hello")), vec![Arc::new(EchoLlm)], Arc::new(LongTone(0.4)), spec());
+    until_speaking(&mut rig).await;
+    rig.io.director.insert_speech("Your pizza is ready.").await.unwrap();
+    let items = timeline(&mut rig, Duration::from_millis(4_000)).await;
+    let queued = pos(&items, |e| matches!(e, SessionEvent::InsertQueued { .. })).expect("queued");
+    let started = pos(&items, |e| matches!(e, SessionEvent::InsertStarted { .. })).expect("never started");
+    let said = pos(&items, |e| matches!(e, SessionEvent::AssistantSentence(s) if s == "Your pizza is ready.")).expect("never spoken");
+    assert!(audio_between(&items, queued, started) > 0, "the reply must keep playing until it is delivered");
+    assert!(started < said && pos(&items, |e| matches!(e, SessionEvent::InsertDelivered { .. })).is_some());
+    assert!(pos(&items, |e| matches!(e, SessionEvent::BargeIn)).is_none(), "an insert never interrupts");
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn an_inserted_event_is_answered_as_soon_as_the_reply_is_generated() {
+    let mut rig = start(Arc::new(Words("hello")), vec![Arc::new(EchoLlm)], Arc::new(LongTone(1.0)), spec());
+    until_speaking(&mut rig).await;
+    rig.io.director.insert_event("The user's taxi has arrived.").await.unwrap();
+    let items = timeline(&mut rig, Duration::from_millis(6_000)).await;
+    let queued = pos(&items, |e| matches!(e, SessionEvent::InsertQueued { .. })).expect("queued");
+    let started = pos(&items, |e| matches!(e, SessionEvent::InsertStarted { kind: vesper::InsertKind::Event, .. })).expect("never started");
+    assert!(pos(&items[queued..started], |e| matches!(e, SessionEvent::State(vesper::Phase::Listening))).is_none(), "the event's LLM turn must not wait for playback");
+    assert!(pos(&items, |e| matches!(e, SessionEvent::InsertDelivered { kind: vesper::InsertKind::Event })).is_some(), "event reply never delivered");
+    assert!(pos(&items, |e| matches!(e, SessionEvent::BargeIn)).is_none());
+    let prompt = rig.memory.compose("next").await;
+    assert!(prompt.messages.iter().any(|m| m.content.contains("taxi has arrived")), "the event is part of the conversation");
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn agent_interrupt_cuts_like_a_barge_in_and_queued_inserts_survive() {
+    let mut rig = start(Arc::new(Words("tell me a story")), vec![Arc::new(EchoLlm)], Arc::new(LongTone(1.5)), spec());
+    until_speaking(&mut rig).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    rig.io.director.insert_speech("After the interruption.").await.unwrap();
+    assert!(rig.io.director.interrupt(), "a reply was being delivered");
+    let items = timeline(&mut rig, Duration::from_millis(3_000)).await;
+    let barge = pos(&items, |e| matches!(e, SessionEvent::BargeIn)).expect("no BargeIn");
+    let agent = pos(&items, |e| matches!(e, SessionEvent::AgentInterrupt)).expect("no AgentInterrupt");
+    let started = pos(&items, |e| matches!(e, SessionEvent::InsertStarted { .. })).expect("the queued insert was lost");
+    assert!(barge < agent && agent < started);
+    assert!(audio_between(&items, barge, started) <= 8_000, "old reply kept playing after the interrupt");
+    assert!(pos(&items, |e| matches!(e, SessionEvent::InsertDelivered { .. })).is_some());
+    // Remembered as for a user barge-in: only what was heard, then the insert.
+    let prompt = rig.memory.compose("go on").await;
+    let said = &prompt.messages[1].content;
+    assert!(said.starts_with("I am VESPER") && said.contains("After the interruption."), "{:?}", prompt.messages);
+    assert!(!said.contains("How can I help"), "unheard text stored as spoken: {said}");
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn inserted_sound_plays_as_is_when_idle() {
+    let mut rig = start(Arc::new(Words("hello")), vec![Arc::new(EchoLlm)], Arc::new(LongTone(0.1)), spec());
+    rig.io.director.insert_sound(vec![0.1; 8_000], 8_000).await.unwrap(); // 1 s at 8 kHz
+    let items = timeline(&mut rig, Duration::from_millis(2_000)).await;
+    let bytes = audio_between(&items, 0, items.len());
+    assert!(bytes >= 30_000, "1 s at 16 kHz is 32 kB of PCM, got {bytes}");
+    assert!(pos(&items, |e| matches!(e, SessionEvent::InsertDelivered { kind: vesper::InsertKind::Sound })).is_some());
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn inserts_wait_while_the_user_speaks_and_the_user_goes_first() {
+    let mut rig = start(Arc::new(Words("hello")), vec![Arc::new(EchoLlm)], Arc::new(LongTone(0.1)), spec());
+    let director = rig.io.director.clone();
+    let speaking = say(&rig.io, 400);
+    let insert = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        director.insert_speech("Meanwhile.").await.unwrap();
+    };
+    tokio::join!(speaking, insert);
+    let items = timeline(&mut rig, Duration::from_millis(3_000)).await;
+    let user_turn = pos(&items, |e| matches!(e, SessionEvent::GateFired { .. })).expect("no user turn");
+    let started = pos(&items, |e| matches!(e, SessionEvent::InsertStarted { .. })).expect("insert never started");
+    assert!(user_turn < started, "the user's turn goes before a waiting insert");
+    rig.session.decommission().await;
+}

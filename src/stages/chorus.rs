@@ -19,7 +19,7 @@ use crate::audio::Resampler;
 use crate::events::SessionEvent;
 use crate::resilience::Tts;
 use crate::stages::ledger::Ledger;
-use crate::stages::oracle::Turn;
+use crate::stages::oracle::{Body, Turn};
 use crate::stages::{Ctx, Heartbeat, Shared};
 
 /// One synthesized sentence on its way to the speaker.
@@ -70,16 +70,30 @@ async fn synth_turn(
 ) {
     let max_chars = ctx.spec.tts_max_segment_chars;
     let out_rate = ctx.spec.output_sample_rate_hz;
+    let sentences = match &mut turn.body {
+        Body::Sentences(rx) => rx,
+        Body::Sound { pcm, sample_rate } => {
+            // Inserted audio: straight to playback, at the output rate.
+            match resample(resamplers, pcm, *sample_rate, out_rate) {
+                Ok(pcm) if !pcm.is_empty() => {
+                    let _ = seg_tx.send(Segment { epoch: turn.epoch, text: String::new(), pcm, ledger: turn.ledger.clone() }).await;
+                }
+                Ok(_) => {}
+                Err(e) => ctx.events.emit(SessionEvent::Error(format!("inserted sound: {e:#}"))),
+            }
+            return;
+        }
+    };
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut idx = 0usize;
     loop {
         if queue.is_empty() {
-            match turn.sentences.recv().await {
+            match sentences.recv().await {
                 Some(s) => coalesce(&mut queue, s, max_chars),
                 None => return,
             }
         }
-        while let Ok(s) = turn.sentences.try_recv() {
+        while let Ok(s) = sentences.try_recv() {
             coalesce(&mut queue, s, max_chars);
         }
         let Some(text) = queue.pop_front() else { continue };

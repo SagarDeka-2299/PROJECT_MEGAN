@@ -13,6 +13,7 @@
 //!  silence  —                         llm      streaming · 42 tok
 //!  asr      idle · 310 ms             tts      sentence 3
 //!  judge    complete → reply          audio    playing
+//!  agent    speech in progress        barge-in 1 by you · 1 by agent
 //!  ── conversation ──────────────────────────────────────────────────────────────
 //!  you     what's the weather like in paris
 //!  vesper  It's sunny and 24 degrees right now.▍
@@ -28,7 +29,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use vesper::observe::Judgement;
-use vesper::{GatePath, Phase, Snapshot};
+use vesper::{GatePath, InsertKind, Phase, Snapshot};
 
 use crate::history::{Speaker, TranscriptEntry};
 use crate::tui::app::App;
@@ -66,12 +67,12 @@ pub fn draw(f: &mut Frame, app: &App) {
     let body = theme::chrome(f, "call", right, notice, hints);
 
     // Drop sections, least important first, on short terminals.
-    let show_pipeline = body.height >= 16;
+    let show_pipeline = body.height >= 17;
     let show_waves = body.height >= 10;
     let [waves, pipe_rule, pipeline, conv_rule, conversation, lat_rule, latency] = Layout::vertical([
         Constraint::Length(if show_waves { 5 } else { 0 }),
         Constraint::Length(u16::from(show_pipeline)),
-        Constraint::Length(if show_pipeline { 4 } else { 0 }),
+        Constraint::Length(if show_pipeline { 5 } else { 0 }),
         Constraint::Length(1),
         Constraint::Min(2),
         Constraint::Length(1),
@@ -189,15 +190,34 @@ fn draw_pipeline(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot, now: u64
         ("idle".to_string(), idle)
     };
     let tts = if snap.tts.busy { (format!("sentence {}", snap.tts.sentence), busy) } else { ("idle".to_string(), idle) };
+    let queued = |n: usize| if n > 0 { format!(" · {n} queued") } else { String::new() };
+    let agent = match snap.agent.active {
+        Some(kind) => (format!("{} in progress{}", insert_label(kind), queued(snap.agent.queued)), fg(WARNING)),
+        None if snap.agent.queued > 0 => (format!("waiting{}", queued(snap.agent.queued)), fg(TEXT)),
+        None => (format!("idle · {} delivered", snap.agent.delivered), idle),
+    };
+    let barge = match (snap.counters.barge_ins, snap.agent.interrupts) {
+        (0, _) => ("none".to_string(), idle),
+        (n, 0) => (format!("{n} by you"), fg(TEXT)),
+        (n, a) => (format!("{} by you · {a} by agent", n - a), fg(TEXT)),
+    };
     let audio = if audible(&app.spk_wave) { ("playing".to_string(), fg(SUCCESS)) } else { ("idle".to_string(), idle) };
 
     let [left, right] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(area);
-    let rows = |cells: [(&str, (String, ratatui::style::Style)); 4], width: u16| -> Vec<Line<'static>> {
+    let rows = |cells: [(&str, (String, ratatui::style::Style)); 5], width: u16| -> Vec<Line<'static>> {
         let value_w = (width as usize).saturating_sub(10);
         cells.into_iter().map(|(k, (v, style))| Line::from(vec![Span::styled(format!("{k:<9} "), fg(MUTE)), Span::styled(fit(&v, value_w), style)])).collect()
     };
-    f.render_widget(Paragraph::new(rows([("vad", vad), ("silence", silence), ("asr", asr), ("judge", judge)], left.width)), left);
-    f.render_widget(Paragraph::new(rows([("turn", turn), ("llm", llm), ("tts", tts), ("audio", audio)], right.width)), right);
+    f.render_widget(Paragraph::new(rows([("vad", vad), ("silence", silence), ("asr", asr), ("judge", judge), ("agent", agent)], left.width)), left);
+    f.render_widget(Paragraph::new(rows([("turn", turn), ("llm", llm), ("tts", tts), ("audio", audio), ("barge-in", barge)], right.width)), right);
+}
+
+fn insert_label(kind: InsertKind) -> &'static str {
+    match kind {
+        InsertKind::Event => "event",
+        InsertKind::Speech => "speech",
+        InsertKind::Sound => "sound",
+    }
 }
 
 // ── Conversation ────────────────────────────────────────────────────────────
@@ -235,7 +255,9 @@ pub fn transcript_lines(entries: &[TranscriptEntry], live: Option<&str>, width: 
         let (name, color) = match who {
             Speaker::User => ("you", ACCENT),
             Speaker::Assistant => ("vesper", SUCCESS),
+            Speaker::Agent => ("agent", WARNING),
         };
+        let text_color = if matches!(who, Speaker::Agent) { MUTE } else { TEXT };
         let mut wrapped = wrap(&text, text_w);
         if live.is_some() && i + 1 == count {
             if let Some(last) = wrapped.last_mut() {
@@ -251,7 +273,7 @@ pub fn transcript_lines(entries: &[TranscriptEntry], live: Option<&str>, width: 
         let last = wrapped.len() - 1;
         for (j, line) in wrapped.into_iter().enumerate() {
             let label = if j == 0 { format!("{name:<NAME_W$}") } else { " ".repeat(NAME_W) };
-            let mut spans = vec![Span::styled(label, bold(color)), Span::styled(line, fg(TEXT))];
+            let mut spans = vec![Span::styled(label, bold(color)), Span::styled(line, fg(text_color))];
             if interrupted && j == last {
                 spans.push(Span::styled(if tag_inline { format!("  {CUT}") } else { CUT.to_string() }, fg(MUTE)));
             }

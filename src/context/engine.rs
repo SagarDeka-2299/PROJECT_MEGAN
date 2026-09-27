@@ -45,7 +45,8 @@ use crate::traits::{ChatMessage, ChatPrompt, ThinkingEngine};
 /// One settled conversation turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnRecord {
-    /// The user's full query.
+    /// The user's full query (an external event's text; empty for speech an
+    /// external agent inserted).
     pub user: String,
     /// The part of the reply the user actually heard.
     pub assistant: String,
@@ -72,8 +73,10 @@ struct Engine {
     compacting: Option<JoinHandle<(usize, anyhow::Result<String>)>>,
 }
 
-fn render(t: &TurnRecord) -> [String; 2] {
-    [format!("user: {}", t.user), format!("assistant: {}", t.assistant)]
+fn render(t: &TurnRecord) -> Vec<String> {
+    // A turn may be the assistant's alone (speech inserted by an external agent).
+    let user = (!t.user.is_empty()).then(|| format!("user: {}", t.user));
+    user.into_iter().chain([format!("assistant: {}", t.assistant)]).collect()
 }
 
 impl Engine {
@@ -95,7 +98,10 @@ impl Engine {
             .working
             .iter()
             .flat_map(|t| {
-                let mut v = vec![ChatMessage::user(t.user.clone())];
+                let mut v = Vec::with_capacity(2);
+                if !t.user.is_empty() {
+                    v.push(ChatMessage::user(t.user.clone()));
+                }
                 if !t.assistant.is_empty() {
                     v.push(ChatMessage::assistant(t.assistant.clone()));
                 }

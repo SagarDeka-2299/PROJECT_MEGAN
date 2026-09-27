@@ -3,13 +3,14 @@ name        = "vesper-observe"
 version     = "0.1.0"
 edition     = "2021"
 rust-version.workspace = true
-description = "Streams a VESPER session's Observer (snapshot + events) to other platforms as JSON over WebSocket"
+description = "A VESPER session over WebSocket: observe (snapshot + events as JSON) and, opt-in, control it (interrupt, inserts)"
 license     = "MIT"
 
 [dependencies]
 vesper = { path = "../.." }
 
 anyhow            = { workspace = true }
+base64            = "0.22"
 futures           = { workspace = true }
 serde             = { workspace = true }
 serde_json        = { workspace = true }

@@ -21,7 +21,7 @@ pub async fn run(config_path: PathBuf) -> anyhow::Result<()> {
     let mut app = App::new(config_path)?;
     let listen = app.config.observe.listen.trim().to_string();
     if !listen.is_empty() {
-        match vesper_observe::Server::bind(&listen).await {
+        match vesper_observe::Server::bind(&listen, app.config.observe.control).await {
             Ok(server) => app.observe = Some(server),
             Err(e) => app.call_status_msg = format!("observe: cannot listen on {listen}: {e:#}"),
         }

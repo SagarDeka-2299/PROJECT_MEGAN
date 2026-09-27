@@ -30,7 +30,7 @@ all speak the **OpenAI-compatible API**, so any provider plugs in by URL.
 Cargo.toml                    workspace: one dependency table, MSRV 1.87
 src/                          ── vesper (core library) ──────────────────────
 ├── traits/                   one contract per task (VAD, STT, TurnJudge, LLM, TTS)
-├── session/                  NexusSession::awaken → SessionIo · supervisor
+├── session/                  NexusSession::awaken → SessionIo · Director · supervisor
 ├── stages/                   frame · pulse · scribe · oracle · chorus · echo · fillers · ledger
 ├── context/                  ContextEngine · pluggable sources · assembly · summary · recall · charter
 ├── resilience.rs             deadlines · retries · provider failover
@@ -44,7 +44,7 @@ tests/session.rs              end-to-end orchestration tests
 crates/
 ├── vesper-cli/               composition root: TUI, config, factory, audio devices (transport)
 ├── openai-compat/            STT · turn judge · LLM · TTS over the OpenAI-compatible API
-├── vesper-observe/           live calls as JSON over WebSocket, for other platforms
+├── vesper-observe/           live calls over WebSocket: observe (JSON) + optional control
 ├── vad-silero/               Silero v6 ONNX — the one embedded model
 └── vesper-build/             build-time fetch (Silero copy, ONNX Runtime; hash-pinned)
 ```
@@ -127,6 +127,25 @@ LLMs are stateless, so a fallback provider sees the exact same context.
 Summarisation runs off the actor loop and a failed summary loses nothing;
 `[llm.summarizer]` can point it at a cheaper model.
 
+### External agents (`Director`)
+
+A background agent (a slow thinker, a tool runner, an app) steers a live call
+through `SessionIo::director`:
+
+| call | effect | starts |
+|---|---|---|
+| `interrupt()` | cuts the assistant off exactly like a user barge-in (heard prefix remembered) | now |
+| `insert_event(text)` | the LLM answers the event as a turn of its own | as soon as the current answer is **generated** |
+| `insert_speech(text)` | spoken verbatim (TTS only) | once the current answer is **delivered** |
+| `insert_sound(pcm, rate)` | played as-is | once the current answer is **delivered** |
+
+Inserts never cut into what is playing, never talk over the user (the user's
+turn goes first) and run in order. To make one take over *now*, call
+`interrupt()` first: the delivery in progress (an insert too) is dropped, and
+queued inserts are kept. Every step is an event (`insert_queued`,
+`insert_started`, `insert_delivered`, `insert_dropped`, `agent_interrupt`), so
+the agent can follow its requests; the TUI shows them as `agent` lines.
+
 ### Observability
 
 `vesper::Observer` sits between a session and its consumers. It stamps every
@@ -139,11 +158,22 @@ turn detect · ASR · LLM first token · first audio). The TUI draws from it, an
 ```toml
 [observe]
 listen = "127.0.0.1:7878"      # ws://… — one JSON object per frame
+control = true                 # also accept Director commands
 ```
 
 Frames are tagged by `kind`: `idle`, `call_started`, `snapshot` (≤10 Hz),
-`event` (`{t_ms, event: {type, data}}`) and `call_ended`. Clients stay connected
-across calls. Transcripts are sensitive, so keep it on loopback.
+`event` (`{t_ms, event: {type, data}}`), `call_ended`, and `ack` / `error` for
+commands. With `control` on, a client drives the `Director`:
+
+```json
+{"op": "interrupt"}
+{"op": "insert_event",  "text": "The taxi has arrived."}
+{"op": "insert_speech", "text": "Your order is confirmed."}
+{"op": "insert_sound",  "pcm_base64": "<i16 LE mono>", "sample_rate": 16000}
+```
+
+Clients stay connected across calls. Transcripts are sensitive and control
+steers the conversation, so keep it on loopback.
 
 ---
 

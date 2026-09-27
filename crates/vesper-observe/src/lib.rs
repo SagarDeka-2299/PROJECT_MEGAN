@@ -1,10 +1,11 @@
-//! # `vesper-observe` — the session, as JSON over WebSocket
+//! # `vesper-observe` — the session over WebSocket, for other platforms
 //!
-//! Lets any other platform (a web dashboard, a notebook, a log shipper) watch
-//! live calls. The host starts one [`Server`] and [`Server::attach`]es each
-//! call's [`Observer`]; clients stay connected across calls.
+//! **Observe** (always): watch live calls — a web dashboard, a notebook, a
+//! log shipper. **Control** (opt-in): an external agent steers the call
+//! through the session's [`Director`]. The host starts one [`Server`] and
+//! [`Server::attach`]es each call; clients stay connected across calls.
 //!
-//! Every WebSocket text frame is one JSON object, tagged by `kind`:
+//! Server → client, one JSON object per text frame, tagged by `kind`:
 //!
 //! | `kind` | when | payload |
 //! |---|---|---|
@@ -13,19 +14,33 @@
 //! | `snapshot` | on attach, then at most every 100 ms while it changes | `snapshot`: [`vesper::Snapshot`] |
 //! | `event` | every session event | `t_ms`, `event`: `{type, data}` ([`vesper::SessionEvent`]) |
 //! | `call_ended` | the call was detached | — |
+//! | `ack` / `error` | the answer to a command | `op` / `message` |
 //!
-//! Transcripts are sensitive: bind to loopback unless the network is trusted.
+//! Client → server commands (only with `control` on), tagged by `op`:
+//!
+//! ```json
+//! {"op": "interrupt"}
+//! {"op": "insert_event",  "text": "The taxi has arrived."}
+//! {"op": "insert_speech", "text": "Your order is confirmed."}
+//! {"op": "insert_sound",  "pcm_base64": "<i16 LE mono>", "sample_rate": 16000}
+//! ```
+//!
+//! Semantics are the [`Director`]'s: inserts queue behind what is being
+//! delivered; `interrupt` is a barge-in. Transcripts are sensitive and control
+//! drives the conversation: bind to loopback unless the network is trusted.
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use base64::Engine;
 use futures::{SinkExt, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
-use vesper::{Observer, Snapshot, Stamped};
+use vesper::audio::i16_bytes_to_f32;
+use vesper::{Director, Observer, Snapshot, Stamped};
 
 /// Fastest snapshot rate per client.
 const SNAPSHOT_EVERY: Duration = Duration::from_millis(100);
@@ -38,23 +53,42 @@ enum Frame<'a> {
     Snapshot { snapshot: &'a Snapshot },
     Event(&'a Stamped),
     CallEnded,
+    Ack { op: &'a str },
+    Error { message: String },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Command {
+    Interrupt,
+    InsertEvent { text: String },
+    InsertSpeech { text: String },
+    InsertSound { pcm_base64: String, sample_rate: u32 },
+}
+
+/// The call being streamed.
+#[derive(Clone)]
+struct Call {
+    observer: Observer,
+    director: Director,
 }
 
 /// A running WebSocket endpoint. Dropping it stops accepting and closes
 /// every client.
 pub struct Server {
-    call: watch::Sender<Option<Observer>>,
+    call: watch::Sender<Option<Call>>,
     addr: SocketAddr,
     accept: tokio::task::JoinHandle<()>,
 }
 
 impl Server {
-    /// Listen on `addr` (e.g. `127.0.0.1:7878`; port 0 picks one).
-    pub async fn bind(addr: &str) -> anyhow::Result<Self> {
+    /// Listen on `addr` (e.g. `127.0.0.1:7878`; port 0 picks one). With
+    /// `control`, clients may also send commands.
+    pub async fn bind(addr: &str, control: bool) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         if !addr.ip().is_loopback() {
-            warn!(target: "observe", %addr, "observability server is reachable from the network — it streams transcripts");
+            warn!(target: "observe", %addr, control, "observability server is reachable from the network — it streams transcripts");
         }
         let call = watch::Sender::new(None);
         let calls = call.clone();
@@ -62,13 +96,13 @@ impl Server {
             while let Ok((stream, peer)) = listener.accept().await {
                 let calls = calls.subscribe();
                 tokio::spawn(async move {
-                    if let Err(e) = serve(stream, calls).await {
+                    if let Err(e) = serve(stream, calls, control).await {
                         info!(target: "observe", %peer, "client left: {e:#}");
                     }
                 });
             }
         });
-        info!(target: "observe", %addr, "🔭 observability server listening");
+        info!(target: "observe", %addr, control, "🔭 observability server listening");
         Ok(Self { call, addr, accept })
     }
 
@@ -77,8 +111,8 @@ impl Server {
     }
 
     /// Stream this call to every client (replaces any previous call).
-    pub fn attach(&self, observer: Observer) {
-        self.call.send_replace(Some(observer));
+    pub fn attach(&self, observer: Observer, director: Director) {
+        self.call.send_replace(Some(Call { observer, director }));
     }
 
     pub fn detach(&self) {
@@ -92,42 +126,86 @@ impl Drop for Server {
     }
 }
 
-async fn serve(stream: TcpStream, mut calls: watch::Receiver<Option<Observer>>) -> anyhow::Result<()> {
+fn text(frame: Frame) -> Message {
+    Message::text(serde_json::to_string(&frame).unwrap_or_default())
+}
+
+async fn serve(stream: TcpStream, mut calls: watch::Receiver<Option<Call>>, control: bool) -> anyhow::Result<()> {
     let ws = tokio_tungstenite::accept_async(stream).await?;
     let (mut tx, mut rx) = ws.split();
-    let send = |frame: Frame| Message::text(serde_json::to_string(&frame).unwrap_or_default());
 
     loop {
         let Some(call) = calls.borrow_and_update().clone() else {
-            tx.send(send(Frame::Idle)).await?;
-            tokio::select! {
-                r = calls.changed() => { if r.is_err() { return Ok(()) } continue }
-                msg = rx.next() => match msg { Some(Ok(_)) => continue, _ => return Ok(()) },
+            tx.send(text(Frame::Idle)).await?;
+            loop {
+                tokio::select! {
+                    r = calls.changed() => { if r.is_err() { return Ok(()) } break }
+                    msg = rx.next() => match msg {
+                        Some(Ok(Message::Text(_))) => tx.send(text(Frame::Error { message: "no call is running".into() })).await?,
+                        Some(Ok(_)) => {}
+                        _ => return Ok(()),
+                    },
+                }
             }
+            continue;
         };
-        let (mut events, mut snapshot) = (call.events(), call.snapshot());
-        tx.send(send(Frame::CallStarted)).await?;
+        let (mut events, mut snapshot) = (call.observer.events(), call.observer.snapshot());
+        tx.send(text(Frame::CallStarted)).await?;
         let first = snapshot.borrow_and_update().clone();
-        tx.send(send(Frame::Snapshot { snapshot: &first })).await?;
+        tx.send(text(Frame::Snapshot { snapshot: &first })).await?;
         let mut tick = tokio::time::interval(SNAPSHOT_EVERY);
         loop {
             tokio::select! {
                 r = calls.changed() => {
-                    tx.send(send(Frame::CallEnded)).await?;
+                    tx.send(text(Frame::CallEnded)).await?;
                     if r.is_err() { return Ok(()) }
                     break;
                 }
                 ev = events.recv() => match ev {
-                    Ok(stamped) => tx.send(send(Frame::Event(&stamped))).await?,
+                    Ok(stamped) => tx.send(text(Frame::Event(&stamped))).await?,
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => {} // unreachable: `call` holds a sender
                 },
                 _ = tick.tick() => if snapshot.has_changed().unwrap_or(false) {
                     let snap = snapshot.borrow_and_update().clone();
-                    tx.send(send(Frame::Snapshot { snapshot: &snap })).await?;
+                    tx.send(text(Frame::Snapshot { snapshot: &snap })).await?;
                 },
-                msg = rx.next() => match msg { Some(Ok(_)) => {}, _ => return Ok(()) },
+                msg = rx.next() => match msg {
+                    Some(Ok(Message::Text(cmd))) => tx.send(command(&call.director, control, &cmd).await).await?,
+                    Some(Ok(_)) => {}
+                    _ => return Ok(()),
+                },
             }
         }
+    }
+}
+
+/// Run one client command; the reply frame says how it went.
+async fn command(director: &Director, control: bool, json: &str) -> Message {
+    if !control {
+        return text(Frame::Error { message: "control is off ([observe] control = true enables it)".into() });
+    }
+    let cmd = match serde_json::from_str::<Command>(json) {
+        Ok(cmd) => cmd,
+        Err(e) => return text(Frame::Error { message: format!("bad command: {e}") }),
+    };
+    let (op, result) = match cmd {
+        Command::Interrupt => {
+            director.interrupt();
+            ("interrupt", Ok(()))
+        }
+        Command::InsertEvent { text } => ("insert_event", director.insert_event(text).await.map_err(|e| e.to_string())),
+        Command::InsertSpeech { text } => ("insert_speech", director.insert_speech(text).await.map_err(|e| e.to_string())),
+        Command::InsertSound { pcm_base64, sample_rate } => {
+            let result = match base64::engine::general_purpose::STANDARD.decode(pcm_base64.as_bytes()) {
+                Ok(bytes) => director.insert_sound(i16_bytes_to_f32(&bytes), sample_rate).await.map_err(|e| e.to_string()),
+                Err(e) => Err(format!("pcm_base64: {e}")),
+            };
+            ("insert_sound", result)
+        }
+    };
+    match result {
+        Ok(()) => text(Frame::Ack { op }),
+        Err(message) => text(Frame::Error { message }),
     }
 }

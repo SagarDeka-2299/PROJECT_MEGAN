@@ -40,6 +40,8 @@ pub struct AppConfig {
 pub struct ObserveConfig {
     /// WebSocket address, e.g. `127.0.0.1:7878`; empty = off.
     pub listen: String,
+    /// Also accept commands (interrupt, insert event / speech / sound).
+    pub control: bool,
 }
 
 impl Default for AppConfig {

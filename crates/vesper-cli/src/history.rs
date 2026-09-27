@@ -15,6 +15,8 @@ use uuid::Uuid;
 pub enum Speaker {
     User,
     Assistant,
+    /// An external agent's interrupt or insert.
+    Agent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

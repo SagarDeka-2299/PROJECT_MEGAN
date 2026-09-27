@@ -2,9 +2,9 @@
 
 use tokio::sync::oneshot;
 use tracing::warn;
-use vesper::{Phase, SessionEvent};
+use vesper::{InsertKind, Phase, SessionEvent};
 
-use crate::history::CallRecord;
+use crate::history::{CallRecord, Speaker};
 use crate::session_runtime::{self, SessionHandle};
 use crate::tui::app::{App, Screen, WAVE_HISTORY};
 
@@ -75,7 +75,7 @@ impl App {
         match result {
             Ok(handle) => {
                 if let Some(server) = &self.observe {
-                    server.attach(handle.observer.clone());
+                    server.attach(handle.observer.clone(), handle.director.clone());
                 }
                 self.mic_wave.iter_mut().chain(self.spk_wave.iter_mut()).for_each(|v| *v = 0.0);
                 self.session_handle = Some(handle);
@@ -125,6 +125,21 @@ impl App {
                 self.call_assistant_buf.clear();
                 if let Some(rec) = self.call_record.as_mut() {
                     rec.mark_interrupted();
+                }
+            }
+            // The external agent's moves read as lines of their own.
+            SessionEvent::InsertStarted { kind, text } => {
+                if let Some(rec) = self.call_record.as_mut() {
+                    rec.push(Speaker::Agent, match kind {
+                        InsertKind::Event => format!("event · {text}"),
+                        InsertKind::Speech => "inserted speech".into(),
+                        InsertKind::Sound => "inserted sound".into(),
+                    });
+                }
+            }
+            SessionEvent::AgentInterrupt => {
+                if let Some(rec) = self.call_record.as_mut() {
+                    rec.push(Speaker::Agent, "interrupt".into());
                 }
             }
             SessionEvent::Fatal(e) => self.end_call(Some(format!("Call ended: {e}"))),

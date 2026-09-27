@@ -1,20 +1,30 @@
 //! # Stage 7 — `oracle` — the turn controller
 //!
 //! **ORACLE — Online Reasoning And Conversational Language Engine.** Python's
-//! `thinking_loop`: wait for the gate, take the query, start the turn as its
-//! own task, then wait until the turn *settles*:
+//! `thinking_loop`, grown into the one place that decides *what is delivered
+//! next*: the reply to the user's turn, or an external agent's insert
+//! ([`Director`](crate::session::Director)).
 //!
-//! - **completed** — generation done, synthesis done, last audio played out;
-//! - **interrupted** — the user barged in: the turn task is aborted (with a
-//!   teardown deadline), and the context engine records only the **heard prefix** plus the
-//!   unspoken rest. If nothing was heard yet (a false start), the query goes
-//!   back into the slot so the user's continuation merges with it;
+//! Each delivery is a *turn*: a task that produces sentences (LLM or verbatim
+//! text) or a sound, handed to the Chorus in order. A turn **settles** when
+//!
+//! - **completed** — produced, synthesised and played out;
+//! - **interrupted** — the user (or the agent) barged in: every live turn is
+//!   aborted (with a teardown deadline) and the context engine records only
+//!   the **heard prefix** plus the unspoken rest. A user query nothing was
+//!   heard of goes back into the slot so the user's continuation merges with
+//!   it; an interrupted insert is dropped;
 //! - **killed** — session shutdown.
 //!
-//! The turn task composes the prompt, streams the LLM through [`Clause`] and
-//! feeds sentences to the Chorus via a per-turn queue; dropping that queue is
-//! Python's "clear the text queue".
+//! Scheduling, one producing turn at a time:
+//!
+//! - the user's query goes first;
+//! - an **event** starts as soon as the current answer is *generated* (its
+//!   reply queues behind the audio still playing);
+//! - **speech** and **sound** start once everything is *delivered*;
+//! - no insert starts while the user is speaking.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,19 +34,30 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::audio::Clause;
-use crate::events::{Phase, SessionEvent};
 use crate::context::{ContextEngine, TurnRecord};
+use crate::events::{Phase, SessionEvent};
 use crate::resilience::Llm;
+use crate::session::{Insert, InsertKind};
 use crate::stages::ledger::Ledger;
 use crate::stages::scribe::QuerySlot;
-use crate::stages::{Ctx, Owned};
+use crate::stages::{Ctx, Owned, Shared};
 
-/// One assistant reply handed to the Chorus.
+/// While an insert waits for the user to finish, re-check this often.
+const USER_POLL: Duration = Duration::from_millis(50);
+
+/// One delivery handed to the Chorus.
 pub struct Turn {
     /// Barge-in epoch the turn belongs to; stale once the epoch moves on.
     pub epoch: u64,
-    pub sentences: mpsc::Receiver<String>,
+    pub body: Body,
     pub ledger: Arc<Ledger>,
+}
+
+pub enum Body {
+    /// Sentences to synthesise, in order, until the sender is dropped.
+    Sentences(mpsc::Receiver<String>),
+    /// Audio to play as-is (mono, `sample_rate` Hz).
+    Sound { pcm: Vec<f32>, sample_rate: u32 },
 }
 
 impl Drop for Turn {
@@ -51,106 +72,263 @@ pub struct OracleIo {
     pub brain: Arc<Notify>,
     pub slot: QuerySlot,
     pub turn_tx: mpsc::Sender<Turn>,
+    /// The external agent's inserts, in order.
+    pub inserts: Shared<mpsc::Receiver<Insert>>,
 }
 
-enum Outcome {
-    Completed,
-    Interrupted,
+/// What a live turn is delivering.
+enum What {
+    User(String),
+    /// The event, as the user message the LLM answered.
+    Event(String),
+    Speech,
+    Sound,
+}
+
+impl What {
+    fn insert_kind(&self) -> Option<InsertKind> {
+        match self {
+            What::User(_) => None,
+            What::Event(_) => Some(InsertKind::Event),
+            What::Speech => Some(InsertKind::Speech),
+            What::Sound => Some(InsertKind::Sound),
+        }
+    }
+}
+
+struct Live {
+    what: What,
+    epoch: u64,
+    ledger: Arc<Ledger>,
+    gen_err: Option<anyhow::Error>,
+}
+
+enum Step {
     Killed,
+    Interrupted,
+    Produced(Option<anyhow::Error>),
+    PlayedOut,
+    UserTurn,
+    Inserted(Insert),
+    InsertsClosed,
+    Recheck,
 }
 
 pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: ContextEngine) {
+    let mut inserts = io.inserts.lock().await;
+    let mut inserts_open = true;
+    let mut queue: VecDeque<Insert> = VecDeque::new();
+    // Started turns, oldest first; only the newest can still be producing.
+    let mut live: VecDeque<Live> = VecDeque::new();
+    let mut producing: Option<Owned<anyhow::Result<()>>> = None;
+    let mut user_ready = false;
+
     info!(target: "oracle", "🧠 Oracle online");
     loop {
-        tokio::select! {
-            biased;
-            _ = ctx.halt.killed() => break,
-            _ = io.brain.notified() => {}
+        // ── Start the next delivery, if one may start now ────────────────
+        let mut waiting_on_user = false;
+        if producing.is_none() {
+            let query = if std::mem::take(&mut user_ready) { io.slot.lock().unwrap_or_else(|p| p.into_inner()).take() } else { None };
+            let next = match query {
+                Some(q) => Some(Next::User(q)),
+                None => match queue.front() {
+                    None => None,
+                    Some(_) if user_speaking(&ctx, &io.slot) => {
+                        waiting_on_user = true;
+                        None
+                    }
+                    Some(Insert::Event(_)) if live.len() <= 1 => queue.pop_front().map(Next::Insert),
+                    Some(Insert::Speech(_) | Insert::Sound { .. }) if live.is_empty() => queue.pop_front().map(Next::Insert),
+                    Some(_) => None,
+                },
+            };
+            if let Some(next) = next {
+                match start(&ctx, &io, &llm, &context, &live, next).await {
+                    Some((turn, task)) => {
+                        live.push_back(turn);
+                        producing = task;
+                    }
+                    None => break, // the Chorus is gone
+                }
+            }
         }
-        let Some(query) = io.slot.lock().unwrap_or_else(|p| p.into_inner()).take() else {
-            continue; // silent / phantom fire
+
+        // ── Wait for something to happen ─────────────────────────────────
+        let epoch = live.front().map(|l| l.epoch);
+        let front_produced = live.len() > 1 || producing.is_none();
+        let played_out = live.front().filter(|_| front_produced).and_then(|l| l.ledger.playback_end());
+        let step = tokio::select! {
+            biased;
+            _ = ctx.halt.killed() => Step::Killed,
+            _ = ctx.halt.interrupted(epoch.unwrap_or_default()), if epoch.is_some() => Step::Interrupted,
+            r = async { (&mut producing.as_mut().expect("guarded").0).await }, if producing.is_some() => Step::Produced(match r {
+                Ok(r) => r.err(),
+                Err(e) => Some(anyhow::anyhow!("turn task failed: {e}")),
+            }),
+            _ = sleep_until(played_out), if played_out.is_some() => Step::PlayedOut,
+            _ = async { live.front().expect("guarded").ledger.changed.notified().await }, if !live.is_empty() => Step::Recheck,
+            _ = io.brain.notified() => Step::UserTurn,
+            i = inserts.recv(), if inserts_open => i.map_or(Step::InsertsClosed, Step::Inserted),
+            _ = tokio::time::sleep(USER_POLL), if waiting_on_user => Step::Recheck,
         };
 
-        let epoch = ctx.halt.epoch();
-        ctx.halt.begin_turn();
-        ctx.events.phase(Phase::Thinking);
-        info!(target: "oracle", %query, "💭 turn start");
-
-        let ledger = Arc::new(Ledger::default());
-        let (sentence_tx, sentences) = mpsc::channel(ctx.spec.text_queue_capacity);
-        if io.turn_tx.send(Turn { epoch, sentences, ledger: ledger.clone() }).await.is_err() {
-            break;
-        }
-        let mut gen = Owned(tokio::spawn(think(ctx.clone(), llm.clone(), context.clone(), query.clone(), sentence_tx, ledger.clone())));
-        let (outcome, gen_err) = settle(&ctx, epoch, &mut gen, &ledger).await;
-        let (heard, unspoken) = ledger.split_at(Instant::now());
-
-        match outcome {
-            Outcome::Killed => break,
-            Outcome::Interrupted if heard.is_empty() => {
-                // False start: nothing reached the user — give the query back so
-                // what they say next is merged with it into one turn.
-                info!(target: "oracle", "↩️ interrupted before any audio — query restored");
-                let mut slot = io.slot.lock().unwrap_or_else(|p| p.into_inner());
-                *slot = Some(match slot.take() {
-                    Some(newer) => format!("{query} {newer}"),
-                    None => query,
-                });
-            }
-            Outcome::Interrupted => {
-                info!(target: "oracle", %heard, "⚡ turn interrupted");
-                ctx.turn_ok();
-                context.commit(TurnRecord { user: query, assistant: heard, unspoken, interrupted: true }).await;
-            }
-            Outcome::Completed => {
-                ctx.halt.end_turn();
-                ctx.events.phase(Phase::Listening);
-                match (&gen_err, heard.is_empty()) {
-                    (Some(e), true) => ctx.turn_failed(&format!("LLM: {e:#}")),
-                    (Some(e), false) => ctx.events.emit(SessionEvent::Error(format!("LLM reply cut short: {e:#}"))),
-                    (None, true) if ledger.full_text().is_empty() => ctx.turn_failed("LLM returned an empty reply"),
-                    (None, true) => ctx.turn_failed("TTS produced no audio for the reply"),
-                    (None, false) => ctx.turn_ok(),
+        match step {
+            Step::Killed => break,
+            Step::Interrupted => {
+                if let Some(mut task) = producing.take() {
+                    teardown(&ctx, &mut task).await;
                 }
-                info!(target: "oracle", "✅ turn complete");
-                context.commit(TurnRecord { user: query, assistant: heard, unspoken, interrupted: false }).await;
+                let now = Instant::now();
+                for turn in live.drain(..) {
+                    let (heard, unspoken) = turn.ledger.split_at(now);
+                    interrupted(&ctx, &io.slot, &context, turn, heard, unspoken).await;
+                }
+                if matches!(ctx.events.current_phase(), Phase::Thinking | Phase::Speaking) {
+                    ctx.events.phase(Phase::Listening);
+                }
             }
+            Step::Produced(err) => {
+                producing = None;
+                if let Some(turn) = live.back_mut() {
+                    turn.gen_err = err;
+                }
+            }
+            Step::PlayedOut => {
+                if let Some(turn) = live.pop_front() {
+                    let (heard, unspoken) = turn.ledger.split_at(Instant::now());
+                    completed(&ctx, &context, turn, heard, unspoken).await;
+                }
+                if live.is_empty() {
+                    ctx.halt.end_turn();
+                    ctx.events.phase(Phase::Listening);
+                }
+            }
+            Step::UserTurn => user_ready = true,
+            Step::Inserted(insert) => queue.push_back(insert),
+            Step::InsertsClosed => inserts_open = false,
+            Step::Recheck => {}
         }
     }
     info!(target: "oracle", "🔇 Oracle stopped");
 }
 
-/// Wait until the turn completes, is interrupted, or the session dies.
-async fn settle(
+enum Next {
+    User(String),
+    Insert(Insert),
+}
+
+/// The user is mid-utterance, or their finished turn is about to start.
+fn user_speaking(ctx: &Ctx, slot: &QuerySlot) -> bool {
+    ctx.events.current_phase() == Phase::HearingUser || slot.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+}
+
+/// Begin delivering `next`: hand its turn to the Chorus and start producing it.
+async fn start(
     ctx: &Ctx,
-    epoch: u64,
-    gen: &mut Owned<anyhow::Result<()>>,
-    ledger: &Ledger,
-) -> (Outcome, Option<anyhow::Error>) {
-    let mut gen_err = None;
-    let mut gen_done = false;
-    loop {
-        let played_out = if gen_done { ledger.playback_end() } else { None };
-        tokio::select! {
-            biased;
-            _ = ctx.halt.killed() => return (Outcome::Killed, gen_err),
-            _ = ctx.halt.interrupted(epoch) => {
-                if !gen_done {
-                    teardown(ctx, gen).await;
-                }
-                return (Outcome::Interrupted, gen_err);
-            }
-            r = &mut gen.0, if !gen_done => {
-                gen_done = true;
-                gen_err = match r {
-                    Ok(r) => r.err(),
-                    Err(e) => Some(anyhow::anyhow!("turn task failed: {e}")),
-                };
-            }
-            _ = ledger.changed.notified() => {}
-            _ = sleep_until(played_out), if played_out.is_some() => return (Outcome::Completed, gen_err),
-        }
+    io: &OracleIo,
+    llm: &Arc<Llm>,
+    context: &ContextEngine,
+    live: &VecDeque<Live>,
+    next: Next,
+) -> Option<(Live, Option<Owned<anyhow::Result<()>>>)> {
+    let epoch = ctx.halt.epoch();
+    ctx.halt.begin_turn();
+    if live.is_empty() {
+        ctx.events.phase(Phase::Thinking);
     }
+    let ledger = Arc::new(Ledger::default());
+    let (sentence_tx, sentences) = mpsc::channel(ctx.spec.text_queue_capacity);
+    let llm_turn = |query: String, note: Option<String>| {
+        Owned(tokio::spawn(think(ctx.clone(), llm.clone(), context.clone(), query, note, sentence_tx.clone(), ledger.clone())))
+    };
+    let (what, body, task) = match next {
+        Next::User(query) => {
+            info!(target: "oracle", %query, "💭 turn start");
+            let task = llm_turn(query.clone(), None);
+            (What::User(query), Body::Sentences(sentences), Some(task))
+        }
+        Next::Insert(insert) => {
+            let kind = insert.kind();
+            let (what, body, task, text) = match insert {
+                Insert::Event(event) => {
+                    let query = format!("[external event — not said by the user] {event}");
+                    // Its reply follows audio still playing: tell the LLM what that says.
+                    let playing: Vec<String> = live.iter().map(|l| l.ledger.full_text()).filter(|t| !t.is_empty()).collect();
+                    let note = (!playing.is_empty())
+                        .then(|| format!("You are still saying: \"{}\". Your reply follows it directly.", playing.join(" ")));
+                    let task = llm_turn(query.clone(), note);
+                    (What::Event(query), Body::Sentences(sentences), Some(task), event)
+                }
+                Insert::Speech(text) => {
+                    let task = Owned(tokio::spawn(speak(ctx.clone(), text.clone(), sentence_tx.clone(), ledger.clone())));
+                    (What::Speech, Body::Sentences(sentences), Some(task), text)
+                }
+                Insert::Sound { pcm, sample_rate } => (What::Sound, Body::Sound { pcm, sample_rate }, None, String::new()),
+            };
+            info!(target: "oracle", ?kind, "📥 insert start");
+            ctx.events.emit(SessionEvent::InsertStarted { kind, text });
+            (what, body, task)
+        }
+    };
+    drop(sentence_tx); // the producing task holds the only sender
+    io.turn_tx.send(Turn { epoch, body, ledger: ledger.clone() }).await.ok()?;
+    Some((Live { what, epoch, ledger, gen_err: None }, task))
+}
+
+/// A live turn was cut off by a barge-in.
+async fn interrupted(ctx: &Ctx, slot: &QuerySlot, context: &ContextEngine, turn: Live, heard: String, unspoken: String) {
+    if let Some(kind) = turn.what.insert_kind() {
+        ctx.events.emit(SessionEvent::InsertDropped { kind });
+    }
+    let user = match turn.what {
+        What::User(query) if heard.is_empty() => {
+            // False start: nothing reached the user — give the query back so
+            // what they say next is merged with it into one turn.
+            info!(target: "oracle", "↩️ interrupted before any audio — query restored");
+            let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+            *slot = Some(match slot.take() {
+                Some(newer) => format!("{query} {newer}"),
+                None => query,
+            });
+            return;
+        }
+        What::User(query) | What::Event(query) => query,
+        What::Speech => String::new(),
+        What::Sound => return,
+    };
+    if heard.is_empty() {
+        return;
+    }
+    info!(target: "oracle", %heard, "⚡ turn interrupted");
+    ctx.turn_ok();
+    context.commit(TurnRecord { user, assistant: heard, unspoken, interrupted: true }).await;
+}
+
+/// A live turn was produced and played out in full.
+async fn completed(ctx: &Ctx, context: &ContextEngine, turn: Live, heard: String, unspoken: String) {
+    if let Some(kind) = turn.what.insert_kind() {
+        ctx.events.emit(SessionEvent::InsertDelivered { kind });
+    }
+    let user = match turn.what {
+        What::User(query) | What::Event(query) => {
+            match (&turn.gen_err, heard.is_empty()) {
+                (Some(e), true) => ctx.turn_failed(&format!("LLM: {e:#}")),
+                (Some(e), false) => ctx.events.emit(SessionEvent::Error(format!("LLM reply cut short: {e:#}"))),
+                (None, true) if turn.ledger.full_text().is_empty() => ctx.turn_failed("LLM returned an empty reply"),
+                (None, true) => ctx.turn_failed("TTS produced no audio for the reply"),
+                (None, false) => ctx.turn_ok(),
+            }
+            query
+        }
+        What::Speech if heard.is_empty() => {
+            ctx.events.emit(SessionEvent::Warn("TTS produced no audio for the inserted speech".into()));
+            return;
+        }
+        What::Speech => String::new(),
+        What::Sound => return,
+    };
+    info!(target: "oracle", "✅ turn complete");
+    context.commit(TurnRecord { user, assistant: heard, unspoken, interrupted: false }).await;
 }
 
 /// Barge-in teardown watchdog: abort the turn and make sure it is really gone.
@@ -170,24 +348,39 @@ async fn sleep_until(t: Option<Instant>) {
     }
 }
 
-/// The turn task: compose → stream LLM → split sentences → Chorus queue.
+/// Record, announce and queue one sentence; `false` once the Chorus let go.
+async fn send(ctx: &Ctx, tx: &mpsc::Sender<String>, ledger: &Ledger, s: String) -> bool {
+    ledger.generated(&s);
+    ctx.events.emit(SessionEvent::AssistantSentence(s.clone()));
+    tx.send(s).await.is_ok()
+}
+
+/// Verbatim speech: split into sentences for a fast first audio.
+async fn speak(ctx: Ctx, text: String, tx: mpsc::Sender<String>, ledger: Arc<Ledger>) -> anyhow::Result<()> {
+    let mut clause = Clause::new(ctx.spec.str_accumulator_min_len, ctx.spec.str_accumulator_max_len);
+    for sentence in clause.push(&text).into_iter().chain(clause.flush()) {
+        if !send(&ctx, &tx, &ledger, sentence).await {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The LLM turn: compose → stream → split sentences → Chorus queue.
 async fn think(
     ctx: Ctx,
     llm: Arc<Llm>,
     context: ContextEngine,
     query: String,
+    note: Option<String>,
     sentence_tx: mpsc::Sender<String>,
     ledger: Arc<Ledger>,
 ) -> anyhow::Result<()> {
-    let send = |s: String| {
-        let (tx, ledger, events) = (&sentence_tx, &ledger, &ctx.events);
-        async move {
-            ledger.generated(&s);
-            events.emit(SessionEvent::AssistantSentence(s.clone()));
-            tx.send(s).await.is_ok()
-        }
-    };
-    let prompt = context.compose(&query).await;
+    let mut prompt = context.compose(&query).await;
+    if let Some(note) = note {
+        prompt.system.push_str("\n\n");
+        prompt.system.push_str(&note);
+    }
     let mut stream = llm.generate(&prompt).await?;
     ctx.events.emit(SessionEvent::LlmStreaming(true));
     let mut clause = Clause::new(ctx.spec.str_accumulator_min_len, ctx.spec.str_accumulator_max_len);
@@ -208,14 +401,14 @@ async fn think(
             ctx.events.emit(SessionEvent::LlmTokenCount(tokens));
         }
         for sentence in clause.push(&token) {
-            if !send(sentence).await {
+            if !send(&ctx, &sentence_tx, &ledger, sentence).await {
                 break 'stream; // Chorus dropped the turn
             }
         }
     }
     // Speak whatever was generated, even if the stream broke afterwards.
     if let Some(rest) = clause.flush() {
-        send(rest).await;
+        send(&ctx, &sentence_tx, &ledger, rest).await;
     }
     ctx.events.emit(SessionEvent::LlmStreaming(false));
     ctx.events.emit(SessionEvent::LlmTokenCount(tokens));

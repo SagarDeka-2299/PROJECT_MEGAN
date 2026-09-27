@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+use crate::session::InsertKind;
+
 /// What ended the user's turn (either one wakes the brain).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +58,16 @@ pub enum SessionEvent {
     Warn(String),
     /// A provider failed and the next one in the chain took over.
     ProviderFailover { slot: &'static str, from: usize, to: usize, reason: String },
+    /// An external agent cut the assistant off (always follows `BargeIn`).
+    AgentInterrupt,
+    /// An external agent queued an insert.
+    InsertQueued { kind: InsertKind },
+    /// An insert started: an event's text, a speech's text, or empty for a sound.
+    InsertStarted { kind: InsertKind, text: String },
+    /// An insert was delivered in full.
+    InsertDelivered { kind: InsertKind },
+    /// An insert in progress was cut off by an interruption (it is not retried).
+    InsertDropped { kind: InsertKind },
     /// The supervisor restarted a crashed or stalled stage.
     StageRestarted { stage: &'static str },
     /// The session gave up (error budget or restart budget exhausted). It is

@@ -19,6 +19,7 @@ use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 
 use crate::events::{GatePath, Phase, SessionEvent, SessionEventRx};
+use crate::session::InsertKind;
 
 /// An event with its time since the call started.
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +42,8 @@ pub struct Snapshot {
     pub tts: Tts,
     /// The assistant's reply for the current turn so far.
     pub reply: String,
+    /// What the external agent (the `Director`) has queued and is delivering.
+    pub agent: Agent,
     pub latency: Latency,
     pub counters: Counters,
     /// The latest warning or error.
@@ -59,6 +62,19 @@ pub struct User {
     pub silence_left_ms: Option<u64>,
     /// What the user has said this turn (transcribed so far).
     pub said: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Agent {
+    /// Inserts waiting their turn.
+    pub queued: usize,
+    /// The insert being delivered.
+    pub active: Option<InsertKind>,
+    pub delivered: u64,
+    /// Inserts cut off by an interruption.
+    pub dropped: u64,
+    /// Interruptions the agent made.
+    pub interrupts: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -223,6 +239,25 @@ impl Snapshot {
                 self.counters.barge_ins += 1;
                 self.marks.end_of_turn = None;
                 self.tts.busy = false;
+            }
+            SessionEvent::AgentInterrupt => self.agent.interrupts += 1,
+            SessionEvent::InsertQueued { .. } => self.agent.queued += 1,
+            SessionEvent::InsertStarted { kind, .. } => {
+                self.agent.queued = self.agent.queued.saturating_sub(1);
+                self.agent.active = Some(*kind);
+                if *kind == InsertKind::Event {
+                    // An event's reply is a new reply (latency stays per user turn).
+                    self.reply.clear();
+                    self.llm.tokens = 0;
+                }
+            }
+            SessionEvent::InsertDelivered { .. } => {
+                self.agent.delivered += 1;
+                self.agent.active = None;
+            }
+            SessionEvent::InsertDropped { .. } => {
+                self.agent.dropped += 1;
+                self.agent.active = None;
             }
             SessionEvent::Warn(text) => self.notice(t_ms, false, text.clone()),
             SessionEvent::ProviderFailover { slot, reason, .. } => self.notice(t_ms, false, format!("{slot} failed over: {reason}")),
