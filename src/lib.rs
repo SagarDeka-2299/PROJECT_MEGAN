@@ -14,6 +14,7 @@
 //!  │ resilience deadlines · retries · provider failover                │
 //!  │ context   ContextEngine (sources → ChatPrompt, heard turns, summary)│
 //!  │ interrupt Halt (barge-in epoch, kill switch) · events · audio     │
+//!  │ observe   Observer: events → Snapshot, fanned out (TUI, WebSocket) │
 //!  └───────▲──────────────────────────────────────────────────────────┘
 //!          │  traits (VoiceActivation, SpeechDecoder, TurnJudge, ThinkingEngine, SpeechSynth)
 //!  backends: vad-silero (embedded) · openai-compat (STT, turn judge, LLM, TTS over HTTP)
@@ -53,6 +54,7 @@ pub mod events;
 pub mod interrupt;
 pub mod context;
 pub mod model_path;
+pub mod observe;
 mod resilience;
 pub mod session;
 mod stages;
@@ -61,4 +63,5 @@ pub mod traits;
 pub use config::Spec;
 pub use error::{Fault, VesperResult};
 pub use events::{GatePath, Phase, SessionEvent, SessionEventRx};
+pub use observe::{Observer, Snapshot, Stamped};
 pub use session::{Backends, NexusSession, SessionIo};

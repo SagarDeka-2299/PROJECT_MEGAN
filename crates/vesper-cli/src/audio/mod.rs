@@ -15,6 +15,7 @@
 mod aec;
 #[cfg(not(vpio))]
 mod cpal_io;
+mod file;
 mod ring;
 #[cfg(vpio)]
 mod vpio;
@@ -27,6 +28,7 @@ use tokio::sync::mpsc;
 
 #[cfg(feature = "aec-webrtc")]
 pub use aec::EchoCanceller as Aec;
+pub use file::FileAudio;
 pub use ring::PLAYBACK_LATENCY_MS;
 
 /// No echo canceller in this build (uninhabited: `Option<Arc<Aec>>` is always `None`).

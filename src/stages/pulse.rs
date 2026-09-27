@@ -72,7 +72,11 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                 deadline = None;
                 talking = false;
                 pause_since = None;
-                ctx.events.phase(Phase::Listening);
+                // Only if the user's turn was still open: the judge may have
+                // ended it already and the reply be under way.
+                if ctx.events.current_phase() == Phase::HearingUser {
+                    ctx.events.phase(Phase::Listening);
+                }
                 if !*io.unsent.borrow() {
                     speech.clear(); // only trailing silence since the last flush
                 }
@@ -226,6 +230,20 @@ mod tests {
         let seg = next(&mut seg_rx).await;
         assert_eq!(seg.pcm.len(), 960);
         assert!(seg.end_of_turn);
+        ctx.halt.decommission();
+        h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_silence_timeout_leaves_the_reply_phase_alone() {
+        let spec = Spec { silence_timeout_ms: 50, ..Spec::default() };
+        let (ctx, vad_tx, mut seg_rx, io, vad) = rig(spec);
+        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad));
+        vad_tx.send(vec![0.3; 480]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        ctx.events.phase(Phase::Thinking); // the judge ended the turn first
+        assert!(next(&mut seg_rx).await.end_of_turn);
+        assert_eq!(ctx.events.current_phase(), Phase::Thinking);
         ctx.halt.decommission();
         h.await.unwrap();
     }

@@ -124,3 +124,7 @@ watchdog_interval_ms = 1000
 max_stage_restarts = 3
 stage_restart_window_ms = 60000
 max_consecutive_failures = 3
+
+# ── Observability (vesper-observe) ───────────────────────────────────────────
+[observe]
+listen = ""                         # e.g. "127.0.0.1:7878": live snapshot + events as JSON over WebSocket

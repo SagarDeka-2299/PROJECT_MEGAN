@@ -4,6 +4,7 @@ members = [
     "crates/openai-compat",
     "crates/vesper-build",
     "crates/vesper-cli",
+    "crates/vesper-observe",
 ]
 default-members = ["crates/vesper-cli"]
 resolver        = "2"
@@ -78,6 +79,7 @@ serde = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+serde_json = { workspace = true }
 
 # ── BUILD PROFILES ───────────────────────────────────────────────────────────
 # Two-axis strategy: fast iteration in `dev`, hard-optimized + small in `release`.

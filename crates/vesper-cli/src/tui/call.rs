@@ -4,9 +4,9 @@ use tokio::sync::oneshot;
 use tracing::warn;
 use vesper::{Phase, SessionEvent};
 
-use crate::history::{CallRecord, Speaker};
+use crate::history::CallRecord;
 use crate::session_runtime::{self, SessionHandle};
-use crate::tui::app::{App, Screen, METER_WIDTH};
+use crate::tui::app::{App, Screen, WAVE_HISTORY};
 
 impl App {
     pub fn start_call(&mut self) {
@@ -46,8 +46,8 @@ impl App {
         });
 
         let c = &self.config;
-        self.loading_label = "Booting VESPER…".into();
-        self.loading_stack = format!("stt={}  llm={}  tts={}  vad={}", c.stt.provider, c.llm.provider, c.tts.provider, c.vad.backend);
+        self.loading_label = "Starting call".into();
+        self.loading_stack = format!("{}  ·  {}  ·  {}", route(&c.stt.provider, &c.stt.model), route(&c.llm.provider, &c.llm.model), route(&c.tts.provider, &c.tts.model));
         self.loading_tick = 0;
         self.loading_cancelled = false;
         self.loading_rx = Some(rx);
@@ -74,16 +74,16 @@ impl App {
         }
         match result {
             Ok(handle) => {
-                self.lane_state = crate::tui::lanes::LaneState {
-                    judge_armed: handle.judge_armed,
-                    ..Default::default()
-                };
+                if let Some(server) = &self.observe {
+                    server.attach(handle.observer.clone());
+                }
+                self.mic_wave.iter_mut().chain(self.spk_wave.iter_mut()).for_each(|v| *v = 0.0);
                 self.session_handle = Some(handle);
                 let c = &self.config;
                 self.call_record = Some(CallRecord::new(
-                    format!("{}:{}", c.stt.provider, c.stt.model),
-                    format!("{}:{}", c.tts.provider, c.tts.model),
-                    format!("{}:{}", c.llm.provider, c.llm.model),
+                    route(&c.stt.provider, &c.stt.model),
+                    route(&c.tts.provider, &c.tts.model),
+                    route(&c.llm.provider, &c.llm.model),
                     c.vad.backend.clone(),
                 ));
                 self.call_assistant_buf.clear();
@@ -102,7 +102,6 @@ impl App {
         if let Some(h) = &self.session_handle {
             h.observe(&ev); // barge-in → flush the speaker at once
         }
-        self.lane_state.apply(&ev);
         match ev {
             SessionEvent::State(s) => {
                 self.session_state = s;
@@ -110,7 +109,7 @@ impl App {
             }
             SessionEvent::UserTranscript(t) => {
                 if let Some(rec) = self.call_record.as_mut() {
-                    rec.push(Speaker::User, t);
+                    rec.push_user_segment(&t);
                 }
                 self.call_assistant_buf.clear();
             }
@@ -124,11 +123,9 @@ impl App {
             }
             SessionEvent::BargeIn => {
                 self.call_assistant_buf.clear();
-                self.call_status_msg = "(you interrupted VESPER)".into();
-            }
-            SessionEvent::Error(e) => self.call_status_msg = e,
-            SessionEvent::ProviderFailover { slot, reason, .. } => {
-                self.call_status_msg = format!("{slot} switched provider: {reason}");
+                if let Some(rec) = self.call_record.as_mut() {
+                    rec.mark_interrupted();
+                }
             }
             SessionEvent::Fatal(e) => self.end_call(Some(format!("Call ended: {e}"))),
             _ => {}
@@ -139,14 +136,18 @@ impl App {
     pub fn tick_meters(&mut self) {
         let Some(h) = &self.session_handle else { return };
         let levels = h.levels();
-        self.mic_level = levels.mic;
-        if self.spk_meter.len() >= METER_WIDTH {
-            self.spk_meter.pop_front();
+        for (wave, level) in [(&mut self.mic_wave, levels.mic), (&mut self.spk_wave, levels.speaker)] {
+            if wave.len() >= WAVE_HISTORY {
+                wave.pop_front();
+            }
+            wave.push_back(level);
         }
-        self.spk_meter.push_back(((levels.speaker.min(0.3) / 0.3) * 100.0) as u64);
     }
 
     pub fn end_call(&mut self, reason: Option<String>) {
+        if let Some(server) = &self.observe {
+            server.detach();
+        }
         if let Some(handle) = self.session_handle.take() {
             tokio::spawn(handle.end()); // graceful teardown off the UI loop
         }
@@ -165,4 +166,9 @@ impl App {
         self.call_status_msg = reason.unwrap_or_default();
         self.screen = Screen::Home;
     }
+}
+
+/// `provider:model`, as shown in the UI and saved in history.
+pub fn route(provider: &str, model: &str) -> String {
+    format!("{provider}:{model}")
 }

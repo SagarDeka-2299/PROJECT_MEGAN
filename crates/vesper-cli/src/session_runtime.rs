@@ -2,34 +2,50 @@
 //! [`Duplex`] audio devices wired to its PCM channels. Pipeline logic stays in
 //! the core; this file only composes.
 
+use tokio::sync::{broadcast, watch};
 use vesper::context::ContextEngine;
-use vesper::{NexusSession, SessionEvent, SessionEventRx};
+use vesper::{NexusSession, Observer, SessionEvent, Snapshot, Stamped};
 
 use crate::app_config::AppConfig;
-use crate::audio::{Duplex, Levels};
+use crate::audio::{Duplex, FileAudio, Levels};
 use crate::factory;
 
 /// A running call. `end()` shuts it down gracefully; dropping it also stops
 /// everything (session kill switch, devices, worker threads).
 pub struct SessionHandle {
-    pub events: SessionEventRx,
+    /// The call's observability feed (also handed to the WebSocket server).
+    pub observer: Observer,
+    pub events: broadcast::Receiver<Stamped>,
+    pub snapshot: watch::Receiver<Snapshot>,
     /// A turn judge is configured (early end of turn + fillers).
     pub judge_armed: bool,
     // Field order = drop order: the session stops before the devices close.
     session: Option<NexusSession>,
-    duplex: Duplex,
+    audio: Audio,
+}
+
+/// Real devices, or `VESPER_MIC_FILE` for a headless run.
+enum Audio {
+    Devices(Duplex),
+    File(FileAudio),
 }
 
 impl SessionHandle {
     /// Feed every session event through here: a barge-in flushes queued playback.
     pub fn observe(&self, ev: &SessionEvent) {
         if matches!(ev, SessionEvent::BargeIn) {
-            self.duplex.flush();
+            match &self.audio {
+                Audio::Devices(d) => d.flush(),
+                Audio::File(f) => f.flush(),
+            }
         }
     }
 
     pub fn levels(&self) -> Levels {
-        self.duplex.levels()
+        match &self.audio {
+            Audio::Devices(d) => d.levels(),
+            Audio::File(f) => f.levels(),
+        }
     }
 
     pub async fn end(mut self) {
@@ -50,11 +66,17 @@ pub async fn build_session(cfg: &AppConfig) -> anyhow::Result<SessionHandle> {
     spec.output_latency_ms = spec.output_latency_ms.saturating_add(crate::audio::PLAYBACK_LATENCY_MS);
     let (input_rate, output_rate) = (spec.input_sample_rate_hz, spec.output_sample_rate_hz);
     let (session, io) = NexusSession::awaken(spec, built.backends, context)?;
-    let duplex = Duplex::start(input_rate, output_rate, io.input_tx, io.output_rx)?;
+    let audio = match std::env::var("VESPER_MIC_FILE") {
+        Ok(files) if !files.is_empty() => Audio::File(FileAudio::start(&files, input_rate, output_rate, io.input_tx, io.output_rx)?),
+        _ => Audio::Devices(Duplex::start(input_rate, output_rate, io.input_tx, io.output_rx)?),
+    };
+    let observer = Observer::spawn(io.events_rx);
     Ok(SessionHandle {
-        events: io.events_rx,
+        events: observer.events(),
+        snapshot: observer.snapshot(),
+        observer,
         judge_armed,
         session: Some(session),
-        duplex,
+        audio,
     })
 }

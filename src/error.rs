@@ -25,20 +25,27 @@ pub enum Fault {
 /// Convenience alias used throughout the pipeline.
 pub type VesperResult<T> = Result<T, Fault>;
 
-/// Context marker: the wrapped failure is transient (timeout, connection reset,
-/// HTTP 408/429/5xx) and safe to retry or fail over.
-#[derive(Debug, Clone, Copy)]
-pub struct Transient;
+/// Marker: the wrapped failure is transient (timeout, connection reset, HTTP
+/// 408/429/5xx) and safe to retry or fail over. It displays as the wrapped
+/// error, so the marker never shows up in messages.
+#[derive(Debug)]
+pub struct Transient(anyhow::Error);
 
 impl std::fmt::Display for Transient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("transient")
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for Transient {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
     }
 }
 
 /// Mark `err` as transient (retry-safe).
 pub fn transient(err: impl Into<anyhow::Error>) -> anyhow::Error {
-    err.into().context(Transient)
+    anyhow::Error::new(Transient(err.into()))
 }
 
 /// `true` if `err` (or anything it wraps) was marked with [`transient`].
@@ -72,7 +79,7 @@ mod tests {
     fn transient_marker_roundtrips() {
         let e = transient(anyhow::anyhow!("503 upstream"));
         assert!(is_transient(&e));
-        assert!(format!("{e:#}").contains("503 upstream"));
+        assert_eq!(format!("{e:#}"), "503 upstream", "the marker never shows in messages");
         assert!(!is_transient(&anyhow::anyhow!("401 bad key")));
         // survives further context layers
         assert!(is_transient(&e.context("calling openai")));

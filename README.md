@@ -36,6 +36,7 @@ src/                          ── vesper (core library) ───────
 ├── resilience.rs             deadlines · retries · provider failover
 ├── interrupt/halt.rs         barge-in epoch + kill switch
 ├── events.rs                 bounded SessionEvent stream + Phase
+├── observe.rs                Observer: events → serialisable Snapshot, fanned out
 ├── audio/                    PCM utils · Clause sentence splitter · band-limited resampler
 ├── config.rs · error.rs      Spec (validated) · Fault + transient classification
 └── model_path.rs             runtime model resolver (resolve_model!)
@@ -43,6 +44,7 @@ tests/session.rs              end-to-end orchestration tests
 crates/
 ├── vesper-cli/               composition root: TUI, config, factory, audio devices (transport)
 ├── openai-compat/            STT · turn judge · LLM · TTS over the OpenAI-compatible API
+├── vesper-observe/           live calls as JSON over WebSocket, for other platforms
 ├── vad-silero/               Silero v6 ONNX — the one embedded model
 └── vesper-build/             build-time fetch (Silero copy, ONNX Runtime; hash-pinned)
 ```
@@ -125,6 +127,24 @@ LLMs are stateless, so a fallback provider sees the exact same context.
 Summarisation runs off the actor loop and a failed summary loses nothing;
 `[llm.summarizer]` can point it at a cheaper model.
 
+### Observability
+
+`vesper::Observer` sits between a session and its consumers. It stamps every
+`SessionEvent` and folds the stream into a `Snapshot` of *now*: the phase, who
+is talking, each stage's state, the judge's last ruling, counters, and the last
+turn's latencies (**response** = user stopped → first reply audio, split into
+turn detect · ASR · LLM first token · first audio). The TUI draws from it, and
+`vesper-observe` streams it to any other platform:
+
+```toml
+[observe]
+listen = "127.0.0.1:7878"      # ws://… — one JSON object per frame
+```
+
+Frames are tagged by `kind`: `idle`, `call_started`, `snapshot` (≤10 Hz),
+`event` (`{t_ms, event: {type, data}}`) and `call_ended`. Clients stay connected
+across calls. Transcripts are sensitive, so keep it on loopback.
+
 ---
 
 ## 🚀 Quick start
@@ -161,6 +181,15 @@ VESPER_SKIP_MODEL_FETCH=1 cargo test --workspace
 ```
 
 Logs go to `<data dir>/vesper/vesper.log` (`RUST_LOG=debug` for more).
+
+**Headless calls** (demos, end-to-end checks without a microphone): the call
+hears WAV files instead of the mic, each followed by `VESPER_MIC_GAP_MS`
+(default 7000) of silence; replies are paced and metered but not played.
+
+```bash
+say -o q.wav --data-format=LEI16@16000 "What is the tallest mountain?"
+VESPER_MIC_FILE=q.wav cargo run -p vesper-cli
+```
 
 ### Echo cancellation (full duplex)
 

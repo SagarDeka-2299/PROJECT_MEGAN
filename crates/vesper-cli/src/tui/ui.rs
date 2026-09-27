@@ -1,854 +1,243 @@
-//! Drawing functions. Each screen renders into a single `Frame`.
+//! Drawing: one function per screen, all on the shared [`theme::chrome`].
+//! The live call screen is in [`call_view`](crate::tui::call_view).
 
-use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Gauge, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
 use crate::app_config::Slot;
-use crate::history::Speaker;
 use crate::tui::app::{App, Screen};
-use vesper::Phase;
+use crate::tui::call::route;
+use crate::tui::call_view;
 use crate::tui::screens;
-
-const ACCENT: Color = Color::Rgb(255, 73, 109); // VESPER's iconic glow
-const DIM: Color = Color::Rgb(120, 120, 130);
+use crate::tui::theme::{self, bold, fg, fit, selected, ACCENT, DANGER, ELEVATED, HAIRLINE, MUTE, SUCCESS, TEXT};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let area = f.area();
     match app.screen {
-        Screen::Home => draw_home(f, app, area),
-        Screen::Configure => draw_configure(f, app, area),
-        Screen::ConfigureBackend => draw_configure_backend(f, app, area),
-        Screen::ConfigureFields => draw_configure_fields(f, app, area),
-        Screen::Blueprint => draw_blueprint(f, app, area),
-        Screen::History => draw_history(f, app, area),
-        Screen::HistoryDetail => draw_history_detail(f, app, area),
-        Screen::Loading => draw_loading(f, app, area),
-        Screen::Call => draw_call(f, app, area),
+        Screen::Home => draw_home(f, app),
+        Screen::Configure => draw_configure(f, app),
+        Screen::ConfigureBackend => draw_configure_backend(f, app),
+        Screen::ConfigureFields => draw_configure_fields(f, app),
+        Screen::Blueprint => draw_blueprint(f, app),
+        Screen::History => draw_history(f, app),
+        Screen::HistoryDetail => draw_history_detail(f, app),
+        Screen::Loading => draw_loading(f, app),
+        Screen::Call => call_view::draw(f, app),
     }
-
     if app.edit_buffer.is_some() {
-        draw_edit_overlay(f, area, app);
+        draw_edit_overlay(f, app);
     }
 }
 
-fn frame(title: &str) -> Block<'_> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(format!(" {title} "), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
-}
-
-fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(8),
-            Constraint::Min(8),
-            Constraint::Length(3),
-        ])
-        .split(area);
-
-    // Banner
-    let banner = Paragraph::new(vec![
-        Line::from(Span::styled("  V E S P E R", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
-        Line::from(Span::styled("  Voice Exchange & Synchronous Perception-Expression Runtime", Style::default().fg(DIM))),
-        Line::from(""),
-        Line::from(Span::styled(
-            format!("  {}  ·  {}  ·  {}  ·  {}",
-                tag("STT", &app.config.stt.model),
-                tag("TTS", &app.config.tts.model),
-                tag("LLM", &app.config.llm.model),
-                tag("VAD", &app.config.vad.backend),
-            ),
-            Style::default().fg(Color::White),
-        )),
-    ])
-    .block(frame("VESPER"));
-    f.render_widget(banner, chunks[0]);
-
-    // Menu
-    let items = [
-        "▶  Start call",
-        "⚙  Configure backends",
-        "📐 Pipeline blueprint",
-        "📜 History",
-        "🚪 Quit",
-    ];
-    let list_items: Vec<ListItem> = items
-        .iter()
-        .enumerate()
-        .map(|(i, label)| {
-            let style = if i == app.home_selected {
-                Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            ListItem::new(Line::from(Span::styled(format!("  {label}  "), style)))
-        })
-        .collect();
-    let menu = List::new(list_items).block(frame("Menu"));
-    f.render_widget(menu, chunks[1]);
-
-    let hints = Paragraph::new(Line::from(vec![
-        Span::styled("  ↑↓ ", Style::default().fg(ACCENT)),
-        Span::raw("navigate   "),
-        Span::styled("Enter ", Style::default().fg(ACCENT)),
-        Span::raw("select   "),
-        Span::styled("q ", Style::default().fg(ACCENT)),
-        Span::raw("quit"),
-    ]))
-    .style(Style::default().fg(DIM));
-    f.render_widget(hints, chunks[2]);
-
-    if !app.call_status_msg.is_empty() {
-        let msg_area = chunks[1].inner(Margin { horizontal: 2, vertical: 1 });
-        let msg = Paragraph::new(app.call_status_msg.clone())
-            .style(Style::default().fg(Color::Red))
-            .wrap(Wrap { trim: true });
-        f.render_widget(msg, Rect {
-            x: msg_area.x,
-            y: msg_area.y + msg_area.height.saturating_sub(2),
-            width: msg_area.width,
-            height: 2,
-        });
-    }
-}
-
-fn tag(label: &str, value: &str) -> String {
-    format!("{label}={value}")
-}
-
-fn draw_configure(f: &mut Frame, app: &mut App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(3)])
-        .split(area);
-
-    let items: Vec<ListItem> = Slot::ALL
-        .iter()
-        .enumerate()
-        .map(|(i, sec)| {
-            let active = app.active_backend(*sec).to_string();
-            let text = format!("  {:<24}  active: {}", sec.title(), active);
-            let style = if i == app.config_section_selected {
-                Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            ListItem::new(Line::from(Span::styled(text, style)))
-        })
-        .collect();
-
-    let list = List::new(items).block(frame("Configure backends"));
-    f.render_widget(list, chunks[0]);
-
-    let hints = Paragraph::new(Line::from(vec![
-        Span::styled("  ↑↓ ", Style::default().fg(ACCENT)),
-        Span::raw("section   "),
-        Span::styled("Enter ", Style::default().fg(ACCENT)),
-        Span::raw("open   "),
-        Span::styled("Esc ", Style::default().fg(ACCENT)),
-        Span::raw("back"),
-    ]))
-    .style(Style::default().fg(DIM));
-    f.render_widget(hints, chunks[1]);
-}
-
-fn draw_configure_backend(f: &mut Frame, app: &mut App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(3)])
-        .split(area);
-
-    let section = app.current_section();
-    let backends = section.options(&app.config);
-    let active = app.active_backend(section).to_string();
-
-    let items: Vec<ListItem> = backends
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let marker = if *name == active { "●" } else { "○" };
-            let text = format!("  {marker}  {name}");
-            let style = if i == app.config_backend_selected {
-                Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
-            } else if *name == active {
-                Style::default().fg(ACCENT)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            ListItem::new(Line::from(Span::styled(text, style)))
-        })
-        .collect();
-
-    let title = format!("{} — choose backend", section.title());
-    let list = List::new(items).block(frame(&title));
-    f.render_widget(list, chunks[0]);
-
-    let hints = Paragraph::new(Line::from(vec![
-        Span::styled("  ↑↓ ", Style::default().fg(ACCENT)),
-        Span::raw("select   "),
-        Span::styled("Space ", Style::default().fg(ACCENT)),
-        Span::raw("activate   "),
-        Span::styled("Enter ", Style::default().fg(ACCENT)),
-        Span::raw("activate + edit fields   "),
-        Span::styled("Esc ", Style::default().fg(ACCENT)),
-        Span::raw("back"),
-    ]))
-    .style(Style::default().fg(DIM));
-    f.render_widget(hints, chunks[1]);
-}
-
-fn draw_configure_fields(f: &mut Frame, app: &mut App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(3)])
-        .split(area);
-
-    let section = app.current_section();
-    let backend = app.current_backend_name();
-    let fields = screens::fields_for(section, &backend, &app.config);
-
-    let items: Vec<ListItem> = if fields.is_empty() {
-        vec![ListItem::new(Line::from(Span::styled(
-            "  (no editable fields for this backend)",
-            Style::default().fg(DIM),
-        )))]
-    } else {
-        fields
-            .iter()
-            .enumerate()
-            .map(|(i, (name, value))| {
-                let text = format!("  {name:<20}  {value}");
-                let style = if i == app.config_field_selected {
-                    Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::White)
-                };
-                ListItem::new(Line::from(Span::styled(text, style)))
-            })
-            .collect()
-    };
-
-    let title = format!("{} — {} fields", section.title(), backend);
-    let list = List::new(items).block(frame(&title));
-    f.render_widget(list, chunks[0]);
-
-    let hints = Paragraph::new(Line::from(vec![
-        Span::styled("  ↑↓ ", Style::default().fg(ACCENT)),
-        Span::raw("field   "),
-        Span::styled("Enter ", Style::default().fg(ACCENT)),
-        Span::raw("edit   "),
-        Span::styled("Esc ", Style::default().fg(ACCENT)),
-        Span::raw("back"),
-    ]))
-    .style(Style::default().fg(DIM));
-    f.render_widget(hints, chunks[1]);
-}
-
-fn draw_blueprint(f: &mut Frame, app: &mut App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(3)])
-        .split(area);
-
-    let fields = screens::pipeline_fields(&app.config);
-    let items: Vec<ListItem> = fields
-        .iter()
-        .enumerate()
-        .map(|(i, (name, value))| {
-            let text = format!("  {name:<38}  {value}");
-            let style = if i == app.config_field_selected {
-                Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            ListItem::new(Line::from(Span::styled(text, style)))
-        })
-        .collect();
-
-    let list = List::new(items).block(frame("Pipeline — system prompt, memory, timing, resilience"));
-    f.render_widget(list, chunks[0]);
-
-    let hints = Paragraph::new(Line::from(vec![
-        Span::styled("  ↑↓ ", Style::default().fg(ACCENT)),
-        Span::raw("field   "),
-        Span::styled("Enter ", Style::default().fg(ACCENT)),
-        Span::raw("edit   "),
-        Span::styled("Esc ", Style::default().fg(ACCENT)),
-        Span::raw("back"),
-    ]))
-    .style(Style::default().fg(DIM));
-    f.render_widget(hints, chunks[1]);
-}
-
-fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(3)])
-        .split(area);
-
-    let items: Vec<ListItem> = if app.history_cache.is_empty() {
-        vec![ListItem::new(Line::from(Span::styled(
-            "  (no past calls — start one from the main menu)",
-            Style::default().fg(DIM),
-        )))]
-    } else {
-        app.history_cache
-            .iter()
-            .enumerate()
-            .map(|(i, rec)| {
-                let style = if i == app.history_selected {
-                    Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::White)
-                };
-                ListItem::new(Line::from(Span::styled(format!("  {}", rec.summary()), style)))
-            })
-            .collect()
-    };
-
-    let title = format!("History  ({} calls)", app.history_cache.len());
-    let list = List::new(items).block(frame(&title));
-    f.render_widget(list, chunks[0]);
-
-    let hints = Paragraph::new(Line::from(vec![
-        Span::styled("  ↑↓ ", Style::default().fg(ACCENT)),
-        Span::raw("scroll   "),
-        Span::styled("Enter ", Style::default().fg(ACCENT)),
-        Span::raw("view transcript   "),
-        Span::styled("d ", Style::default().fg(ACCENT)),
-        Span::raw("delete   "),
-        Span::styled("Esc ", Style::default().fg(ACCENT)),
-        Span::raw("back"),
-    ]))
-    .style(Style::default().fg(DIM));
-    f.render_widget(hints, chunks[1]);
-}
-
-fn draw_history_detail(f: &mut Frame, app: &mut App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(3)])
-        .split(area);
-
-    let Some(rec) = app.history_cache.get(app.history_selected) else {
-        return;
-    };
-
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(vec![
-        Span::styled("  Started: ", Style::default().fg(DIM)),
-        Span::raw(rec.started_at.format("%Y-%m-%d %H:%M:%S UTC").to_string()),
-        Span::styled("    Duration: ", Style::default().fg(DIM)),
-        Span::raw(format!("{}s", rec.duration_secs())),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("  Stack:   ", Style::default().fg(DIM)),
-        Span::raw(format!(
-            "stt={}  tts={}  llm={}  vad={}",
-            rec.stt_backend, rec.tts_backend, rec.llm_backend, rec.vad_backend
-        )),
-    ]));
-    lines.push(Line::from(""));
-
-    for entry in &rec.transcript {
-        let (who, who_style) = match entry.speaker {
-            Speaker::User => ("you ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Speaker::Assistant => ("vesper", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-        };
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {who}: "), who_style),
-            Span::raw(entry.text.clone()),
-        ]));
-    }
-
-    let title = format!("Call · {}", rec.id);
-    let para = Paragraph::new(lines)
-        .block(frame(&title))
-        .wrap(Wrap { trim: false });
-    f.render_widget(para, chunks[0]);
-
-    let hints = Paragraph::new(Line::from(vec![
-        Span::styled("  Esc ", Style::default().fg(ACCENT)),
-        Span::raw("back to list"),
-    ])).style(Style::default().fg(DIM));
-    f.render_widget(hints, chunks[1]);
-}
-
-fn draw_loading(f: &mut Frame, app: &mut App, area: Rect) {
-    // Centered card with a moving gauge.
-    let card_w = (area.width * 7 / 10).max(50).min(area.width);
-    let card_h = 9u16.min(area.height);
-    let x = area.x + (area.width.saturating_sub(card_w)) / 2;
-    let y = area.y + (area.height.saturating_sub(card_h)) / 2;
-    let card = Rect { x, y, width: card_w, height: card_h };
-
-    f.render_widget(ratatui::widgets::Clear, card);
-
-    // Outer block
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(
-            " Loading ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-    let inner = block.inner(card);
-    f.render_widget(block, card);
-
-    // Lay out inside: label / gauge / stack
-    let inner_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(2),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-
-    let label = if app.loading_label.is_empty() {
-        "Preparing models…".to_string()
-    } else {
-        app.loading_label.clone()
-    };
-    let spinner_frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-    let frame_char = spinner_frames[app.loading_tick % spinner_frames.len()];
-    let row1 = Paragraph::new(Line::from(vec![
-        Span::styled(format!(" {frame_char} "), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-        Span::styled(label, Style::default().fg(Color::White)),
-    ]));
-    f.render_widget(row1, inner_chunks[0]);
-
-    // Indeterminate-style gauge: bounces along.
-    let pct = ((app.loading_tick * 7) % 100) as u16;
-    let gauge = Gauge::default()
-        .gauge_style(Style::default().fg(ACCENT))
-        .ratio((pct as f64) / 100.0)
-        .label(Span::styled(
-            "extracting embedded model weights",
-            Style::default().fg(Color::White),
-        ));
-    f.render_widget(gauge, inner_chunks[2]);
-
-    let stack_line = Paragraph::new(Line::from(Span::styled(
-        format!(" {}", app.loading_stack),
-        Style::default().fg(DIM),
-    )));
-    f.render_widget(stack_line, inner_chunks[3]);
-
-    let hint = Paragraph::new(Line::from(Span::styled(
-        "  Esc to cancel",
-        Style::default().fg(DIM),
-    )));
-    f.render_widget(hint, inner_chunks[4]);
-}
-
-fn draw_call(f: &mut Frame, app: &mut App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(14), // pipeline lanes panel (10 rows + borders)
-            Constraint::Min(8),     // transcript
-            Constraint::Length(3),  // hints
-        ])
-        .split(area);
-
-    draw_pipeline_lanes(f, app, chunks[0]);
-
-    // ── Transcript ──────────────────────────────────────────────────────────
-    let mut lines: Vec<Line> = Vec::new();
-    if let Some(rec) = &app.call_record {
-        for entry in &rec.transcript {
-            let (who, style) = match entry.speaker {
-                Speaker::User      => ("you  ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Speaker::Assistant => ("vesper", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {who}: "), style),
-                Span::raw(entry.text.clone()),
-            ]));
-        }
-    }
-    if !app.call_assistant_buf.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled("  vesper: ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{}▌", app.call_assistant_buf), Style::default().fg(Color::White)),
-        ]));
-    }
-    if !app.call_status_msg.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("  ⚠ {}", app.call_status_msg),
-            Style::default().fg(Color::Red),
-        )));
-    }
-
-    let height = chunks[1].height.saturating_sub(2) as usize;
-    if lines.len() > height {
-        let skip = lines.len() - height;
-        lines = lines.into_iter().skip(skip).collect();
-    }
-
-    let para = Paragraph::new(lines)
-        .block(frame("Transcript"))
-        .wrap(Wrap { trim: false });
-    f.render_widget(para, chunks[1]);
-
-    let hints = Paragraph::new(Line::from(vec![
-        Span::styled("  Esc / Ctrl-C ", Style::default().fg(ACCENT)),
-        Span::raw("end call & save transcript"),
-    ])).style(Style::default().fg(DIM));
-    f.render_widget(hints, chunks[2]);
-}
-
-/// Render the 10-row Pipeline panel. One row per stage; each row shows
-/// an emoji, the stage name, a bar (when applicable), and a status
-/// string with color reflecting active/idle/warn.
-fn draw_pipeline_lanes(f: &mut Frame, app: &mut App, area: Rect) {
-    let lanes = &app.lane_state;
-
-    // Mic / speaker levels come straight from the audio devices (post-AEC mic,
-    // actual speaker feed), sampled every UI tick — not from session events.
-    let mic_rms_bin = ((app.mic_level.min(0.3) / 0.3) * 100.0).clamp(0.0, 100.0) as u64;
-    let spk_recent = lanes.playback_fresh.within(1000);
-    let spk_meter: Vec<u64> = app.spk_meter.iter().copied().collect();
-
-    // Build the 10 lane lines as styled spans.
-    let mut lines: Vec<Line> = Vec::with_capacity(11);
-
-    // Helper: 10-wide block bar.
-    fn bar(v: f32, width: usize) -> String {
-        let filled = ((v.clamp(0.0, 1.0)) * width as f32).round() as usize;
-        let mut s = String::with_capacity(width);
-        for i in 0..width { s.push(if i < filled { '▓' } else { '░' }); }
-        s
-    }
-    // Helper: pick color for a lane.
-    let active = Style::default().fg(Color::Green).add_modifier(Modifier::BOLD);
-    let armed  = Style::default().fg(Color::Yellow);
-    let idle   = Style::default().fg(DIM);
-    let warn   = Style::default().fg(Color::Red);
-    let accent = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
-
-    // 🎤 Mic
-    {
-        let style = if mic_rms_bin > 5 { active } else { idle };
-        lines.push(Line::from(vec![
-            Span::raw(" 🎤  Mic       "),
-            Span::styled(bar(mic_rms_bin as f32 / 100.0, 12), style),
-            Span::raw(format!(" rms {:.3}", app.mic_level)),
-        ]));
-    }
-
-    // 🗣️ VAD
-    {
-        let (emoji, style) = if lanes.vad_fresh.within(500) && lanes.vad_is_speech {
-            ("🗣️ voice", active)
-        } else if lanes.vad_fresh.within(500) {
-            ("🚫 silence", idle)
-        } else {
-            ("💤 idle", idle)
-        };
-        lines.push(Line::from(vec![
-            Span::raw(" 👂  VAD       "),
-            Span::styled(emoji.to_string(), style),
-        ]));
-    }
-
-    // ⏱️ Silence
-    {
-        let timeout = app.config.blueprint.silence_timeout_ms.max(1);
-        let line = match lanes.silence_remaining_ms {
-            Some(r) if lanes.silence_fresh.within(1500) => {
-                let frac = (r as f32 / timeout as f32).clamp(0.0, 1.0);
-                let style = if frac < 0.15 { armed } else { active };
-                Line::from(vec![
-                    Span::raw(" ⏱️   Silence   "),
-                    Span::styled(bar(frac, 12), style),
-                    Span::raw(format!(" {r} / {timeout} ms")),
-                ])
-            }
-            _ => Line::from(vec![
-                Span::raw(" ⏱️   Silence   "),
-                Span::styled("💤 idle".to_string(), idle),
-            ]),
-        };
-        lines.push(line);
-    }
-
-    // 🧠 Turn judge (system 1) — off / waiting / latest ruling (+ filler).
-    {
-        let line = if !lanes.judge_armed {
-            Line::from(vec![Span::raw(" 🧠  Judge     "), Span::styled("💤 off (silence timer only)".to_string(), idle)])
-        } else if let (Some(complete), true) = (lanes.judge_complete, lanes.judge_fresh.within(5000)) {
-            let filler = lanes.judge_filler.as_deref().map(|f| format!("  💬 \"{f}\"")).unwrap_or_default();
-            Line::from(vec![
-                Span::raw(" 🧠  Judge     "),
-                Span::styled(if complete { "🛑 turn complete".to_string() } else { "🎤 still talking…".to_string() }, if complete { active } else { armed }),
-                Span::raw(filler),
-            ])
-        } else {
-            Line::from(vec![Span::raw(" 🧠  Judge     "), Span::styled("👂 waiting for a pause".to_string(), armed)])
-        };
-        lines.push(line);
-    }
-
-    // 🎙️ ASR
-    {
-        let (status, style) = if lanes.asr_busy {
-            ("🎙️ transcribing…".to_string(), accent)
-        } else if !lanes.asr_last_transcript.is_empty() {
-            let preview: String = if lanes.asr_last_transcript.chars().count() > 40 {
-                format!("{}…", lanes.asr_last_transcript.chars().take(40).collect::<String>())
-            } else {
-                lanes.asr_last_transcript.clone()
-            };
-            (format!("✓ idle (last: \"{preview}\")"), idle)
-        } else {
-            ("💤 idle".to_string(), idle)
-        };
-        lines.push(Line::from(vec![
-            Span::raw(" 🎙️   ASR       "),
-            Span::styled(status, style),
-        ]));
-    }
-
-    // 🚪 Gate
-    {
-        let (status, style) = match lanes.gate_last_path {
-            Some(p) if lanes.gate_fresh.within(3000) => (
-                format!("🟢 fired ({})", p.label()),
-                active,
-            ),
-            Some(p) => (
-                format!("◯ last: {} ({}s ago)", p.label(), lanes.gate_fresh.0.elapsed().as_secs()),
-                idle,
-            ),
-            None => ("💤 idle".to_string(), idle),
-        };
-        lines.push(Line::from(vec![
-            Span::raw(" 🚪  Gate      "),
-            Span::styled(status, style),
-        ]));
-    }
-
-    // 💭 LLM
-    {
-        let (status, style) = if lanes.llm_streaming {
-            (format!("💭 streaming ({} tokens)", lanes.llm_token_count), active)
-        } else if lanes.llm_token_count > 0 {
-            (format!("✓ idle (last: {} tokens)", lanes.llm_token_count), idle)
-        } else {
-            ("💤 idle".to_string(), idle)
-        };
-        lines.push(Line::from(vec![
-            Span::raw(" 💭  LLM       "),
-            Span::styled(status, style),
-        ]));
-    }
-
-    // 🔉 TTS
-    {
-        let (status, style) = if lanes.tts_active {
-            (
-                format!("🗣️ synthesising sentence {} ({} chars)", lanes.tts_sentence_idx, lanes.tts_chars),
-                accent,
-            )
-        } else if lanes.tts_sentence_idx > 0 {
-            (
-                format!("✓ idle (last: {} samples)", lanes.tts_last_samples),
-                if lanes.tts_last_samples == 0 { warn } else { idle },
-            )
-        } else {
-            ("💤 idle".to_string(), idle)
-        };
-        lines.push(Line::from(vec![
-            Span::raw(" 🔉  TTS       "),
-            Span::styled(status, style),
-        ]));
-    }
-
-    // 🔊 Speaker
-    {
-        // Use the recent samples from the level meter (post-resample,
-        // pre-cpal) for an amplitude indicator, plus the byte counter
-        // for "has anything ever reached the sink?"
-        let max_recent = spk_meter.iter().rev().take(16).copied().max().unwrap_or(0);
-        let amp = (max_recent as f32 / 100.0).clamp(0.0, 1.0);
-        let style = if spk_recent && lanes.playback_total_bytes > 0 {
-            active
-        } else if lanes.playback_total_bytes == 0 {
-            idle
-        } else {
-            armed
-        };
-        lines.push(Line::from(vec![
-            Span::raw(" 🔊  Speaker   "),
-            Span::styled(bar(amp, 12), style),
-            Span::raw(format!(" {} bytes total", lanes.playback_total_bytes)),
-        ]));
-    }
-
-    // ⚠️ Last warn / 🛑 Last error
-    if let Some(w) = &lanes.last_warn {
-        if lanes.last_warn_fresh.within(10_000) {
-            lines.push(Line::from(vec![
-                Span::raw(" "),
-                Span::styled(format!("⚠️  {w}"), warn),
-            ]));
-        }
-    }
-
-    let stack_line = Line::from(vec![
-        Span::styled(
-            format!(
-                "  stt={} · tts={} · llm={} · vad={}",
-                app.config.stt.model,
-                app.config.tts.model,
-                app.config.llm.model,
-                app.config.vad.backend,
-            ),
-            Style::default().fg(DIM),
-        ),
-    ]);
-
-    let title = match app.session_state {
-        Phase::Listening   => " Pipeline · 💤 listening ",
-        Phase::HearingUser => " Pipeline · 🗣️ hearing user ",
-        Phase::Thinking    => " Pipeline · 💭 thinking ",
-        Phase::Speaking    => " Pipeline · 🔊 vesper speaking ",
-    };
-    let title_color = match app.session_state {
-        Phase::Listening => Color::Green,
-        Phase::HearingUser => Color::Cyan,
-        Phase::Thinking => Color::Yellow,
-        Phase::Speaking => ACCENT,
-    };
-
-    let para = Paragraph::new({
-        let mut all = lines;
-        all.push(stack_line);
-        all
+/// `app.call_status_msg` as a status line (errors in red).
+fn status(app: &App) -> Option<(&str, ratatui::style::Color)> {
+    (!app.call_status_msg.is_empty()).then(|| {
+        let ok = app.call_status_msg.starts_with("Activated");
+        (app.call_status_msg.as_str(), if ok { SUCCESS } else { DANGER })
     })
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(title_color))
-            .title(Span::styled(title, Style::default().fg(title_color).add_modifier(Modifier::BOLD))),
-    );
-    f.render_widget(para, area);
 }
 
-fn draw_edit_overlay(f: &mut Frame, area: Rect, app: &mut App) {
-    let Some(buf) = app.edit_buffer.as_mut() else { return; };
+/// A selectable list whose selected row stays in view.
+fn menu(f: &mut Frame, area: Rect, rows: Vec<Line<'static>>, selected_row: usize) {
+    let items: Vec<ListItem> = rows.into_iter().map(ListItem::new).collect();
+    let list = List::new(items).highlight_style(selected()).highlight_symbol("› ");
+    let mut state = ListState::default().with_selected(Some(selected_row));
+    f.render_stateful_widget(list, area, &mut state);
+}
 
-    // Card spans 80% of the screen width (min 50, max 110) so long paths /
-    // prompts have room. Height is 7 lines: input + hint + (optional) error.
-    let w = (area.width * 8 / 10).clamp(50, 110).min(area.width);
-    let h = 7u16.min(area.height);
-    let x = area.x + (area.width.saturating_sub(w)) / 2;
-    let y = area.y + (area.height.saturating_sub(h)) / 2;
-    let rect = Rect { x, y, width: w, height: h };
+/// Two columns: a muted key and a value.
+fn kv(key: &str, key_w: usize, value: impl Into<String>) -> Line<'static> {
+    Line::from(vec![Span::styled(format!("{key:<key_w$}"), fg(MUTE)), Span::styled(value.into(), fg(TEXT))])
+}
 
-    // Clear underlying frame so the modal stands out.
-    f.render_widget(ratatui::widgets::Clear, rect);
+// ── Home ────────────────────────────────────────────────────────────────────
 
-    // Outer block.
+const HOME_MENU: [&str; 5] = ["start call", "configure backends", "pipeline settings", "call history", "quit"];
+
+fn draw_home(f: &mut Frame, app: &mut App) {
+    let hints = theme::keys(&[("↑↓", "move"), ("enter", "select"), ("q", "quit")]);
+    let body = theme::chrome(f, "", Line::default(), status(app), hints);
+    let c = &app.config;
+
+    let mut stack = vec![
+        kv("stt", 10, route(&c.stt.provider, &c.stt.model)),
+        kv("judge", 10, if c.judge.enabled { route(&c.judge.provider, &c.judge.model) } else { "off · silence timer only".into() }),
+        kv("llm", 10, with_fallbacks(route(&c.llm.provider, &c.llm.model), c.llm.fallbacks.len())),
+        kv("tts", 10, with_fallbacks(format!("{} · {}", route(&c.tts.provider, &c.tts.model), c.tts.voice), c.tts.fallbacks.len())),
+        kv("vad", 10, format!("{} · on-device", c.vad.backend)),
+    ];
+    if let Some(server) = &app.observe {
+        stack.push(kv("observe", 10, format!("ws://{}", server.local_addr())));
+    }
+    let [stack_area, _, menu_area] = Layout::vertical([Constraint::Length(stack.len() as u16), Constraint::Length(1), Constraint::Min(0)]).areas(body);
+    f.render_widget(Paragraph::new(stack), stack_area);
+    let rows = HOME_MENU.iter().map(|m| Line::from(Span::styled(m.to_string(), fg(TEXT)))).collect();
+    menu(f, menu_area, rows, app.home_selected);
+}
+
+fn with_fallbacks(primary: String, n: usize) -> String {
+    match n {
+        0 => primary,
+        n => format!("{primary}  +{n} fallback{}", if n == 1 { "" } else { "s" }),
+    }
+}
+
+// ── Configure ───────────────────────────────────────────────────────────────
+
+fn draw_configure(f: &mut Frame, app: &mut App) {
+    let hints = theme::keys(&[("↑↓", "move"), ("enter", "open"), ("esc", "back")]);
+    let body = theme::chrome(f, "configure", Line::default(), status(app), hints);
+    let rows = Slot::ALL
+        .iter()
+        .map(|slot| {
+            let (name, what) = slot.title().split_once("  ").unwrap_or((slot.title(), ""));
+            Line::from(vec![
+                Span::styled(format!("{name:<12}"), fg(TEXT)),
+                Span::styled(format!("{:<24}", app.active_backend(*slot)), fg(ACCENT)),
+                Span::styled(what.trim().to_string(), fg(MUTE)),
+            ])
+        })
+        .collect();
+    menu(f, body, rows, app.config_section_selected);
+}
+
+fn draw_configure_backend(f: &mut Frame, app: &mut App) {
+    let slot = app.current_section();
+    let hints = if slot == Slot::Providers {
+        theme::keys(&[("↑↓", "move"), ("enter", "edit"), ("esc", "back")])
+    } else {
+        theme::keys(&[("↑↓", "move"), ("space", "use"), ("enter", "use + edit"), ("esc", "back")])
+    };
+    let title = format!("configure  /  {}", slot.title().split("  ").next().unwrap_or_default().to_lowercase());
+    let body = theme::chrome(f, &title, Line::default(), status(app), hints);
+    let active = app.active_backend(slot).to_string();
+    let rows = slot
+        .options(&app.config)
+        .into_iter()
+        .map(|name| {
+            let on = name == active;
+            let mark = if slot == Slot::Providers { "" } else if on { "[x] " } else { "[ ] " };
+            Line::from(vec![Span::styled(mark, fg(if on { ACCENT } else { MUTE })), Span::styled(name, fg(TEXT))])
+        })
+        .collect();
+    menu(f, body, rows, app.config_backend_selected);
+}
+
+fn draw_configure_fields(f: &mut Frame, app: &mut App) {
+    let slot = app.current_section();
+    let backend = app.current_backend_name();
+    let hints = theme::keys(&[("↑↓", "move"), ("enter", "edit"), ("esc", "back")]);
+    let title = format!("configure  /  {}  /  {backend}", slot.title().split("  ").next().unwrap_or_default().to_lowercase());
+    let body = theme::chrome(f, &title, Line::default(), status(app), hints);
+    let fields = screens::fields_for(slot, &backend, &app.config);
+    if fields.is_empty() {
+        f.render_widget(Paragraph::new(Span::styled("Nothing to edit here.", fg(MUTE))), body);
+        return;
+    }
+    let value_w = (body.width as usize).saturating_sub(22);
+    let rows = fields.into_iter().map(|(k, v)| kv(&k, 20, fit(&v, value_w))).collect();
+    menu(f, body, rows, app.config_field_selected);
+}
+
+fn draw_blueprint(f: &mut Frame, app: &mut App) {
+    let hints = theme::keys(&[("↑↓", "move"), ("enter", "edit"), ("esc", "back")]);
+    let body = theme::chrome(f, "pipeline settings", Line::from(Span::styled("system prompt · context · timing · resilience", fg(MUTE))), status(app), hints);
+    let fields = screens::pipeline_fields(&app.config);
+    let key_w = fields.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0).min(40) + 2;
+    let value_w = (body.width as usize).saturating_sub(key_w + 2);
+    let rows = fields.into_iter().map(|(k, v)| kv(&k, key_w, fit(&v.replace('\n', " "), value_w))).collect();
+    menu(f, body, rows, app.config_field_selected);
+}
+
+// ── History ─────────────────────────────────────────────────────────────────
+
+fn draw_history(f: &mut Frame, app: &mut App) {
+    let hints = theme::keys(&[("↑↓", "move"), ("enter", "open"), ("d", "delete"), ("esc", "back")]);
+    let right = Line::from(Span::styled(format!("{} calls", app.history_cache.len()), fg(MUTE)));
+    let body = theme::chrome(f, "call history", right, status(app), hints);
+    if app.history_cache.is_empty() {
+        f.render_widget(Paragraph::new(Span::styled("No calls yet. Start one from the home screen.", fg(MUTE))), body);
+        return;
+    }
+    let w = body.width as usize;
+    let rows = app.history_cache.iter().map(|rec| Line::from(Span::styled(fit(&rec.summary(), w.saturating_sub(2)), fg(TEXT)))).collect();
+    menu(f, body, rows, app.history_selected);
+}
+
+fn draw_history_detail(f: &mut Frame, app: &mut App) {
+    let hints = theme::keys(&[("↑↓", "scroll"), ("esc", "back")]);
+    let Some(rec) = app.history_cache.get(app.history_selected) else { return };
+    let right = Line::from(Span::styled(format!("{} · {}s", rec.started_at.format("%Y-%m-%d %H:%M"), rec.duration_secs()), fg(MUTE)));
+    let body = theme::chrome(f, "call history  /  transcript", right, None, hints);
+    let [meta, _, text] = Layout::vertical([Constraint::Length(3), Constraint::Length(1), Constraint::Min(0)]).areas(body);
+    f.render_widget(
+        Paragraph::new(vec![kv("stt", 8, rec.stt_backend.clone()), kv("llm", 8, rec.llm_backend.clone()), kv("tts", 8, rec.tts_backend.clone())]),
+        meta,
+    );
+    let lines = call_view::transcript_lines(&rec.transcript, None, text.width as usize);
+    let max_scroll = lines.len().saturating_sub(text.height as usize);
+    app.detail_scroll = app.detail_scroll.min(max_scroll);
+    f.render_widget(Paragraph::new(lines.into_iter().skip(app.detail_scroll).collect::<Vec<_>>()), text);
+}
+
+// ── Loading ─────────────────────────────────────────────────────────────────
+
+fn draw_loading(f: &mut Frame, app: &mut App) {
+    let body = theme::chrome(f, "call", Line::default(), None, theme::keys(&[("esc", "cancel")]));
+    const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let spin = SPINNER[app.loading_tick % SPINNER.len()];
+    let secs = app.loading_tick as f32 * 0.033;
+    let lines = vec![
+        Line::from(vec![Span::styled(format!("{spin} "), fg(ACCENT)), Span::styled(app.loading_label.clone(), bold(TEXT)), Span::styled(format!("   {secs:.0}s"), fg(MUTE))]),
+        Line::from(""),
+        Line::from(Span::styled("loading the VAD, opening the audio devices, connecting providers", fg(MUTE))),
+        Line::from(Span::styled(fit(&app.loading_stack, body.width as usize), fg(MUTE))),
+    ];
+    let y = body.y + body.height.saturating_sub(lines.len() as u16) / 3;
+    f.render_widget(Paragraph::new(lines), Rect { y, height: 4.min(body.height), ..body });
+}
+
+// ── Edit overlay ────────────────────────────────────────────────────────────
+
+fn draw_edit_overlay(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    let Some(buf) = app.edit_buffer.as_mut() else { return };
+    let w = (area.width * 8 / 10).clamp(40, 110).min(area.width);
+    let h = 6u16.min(area.height);
+    let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + area.height.saturating_sub(h) / 2, width: w, height: h };
+    f.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(
-            format!(" Edit · {} ", buf.label),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-    let inner = block.inner(rect);
+        .border_type(BorderType::Plain)
+        .border_style(fg(HAIRLINE))
+        .style(ratatui::style::Style::default().bg(ELEVATED))
+        .title(Span::styled(format!(" {} ", buf.label), bold(TEXT)));
+    let inner = block.inner(rect).inner(ratatui::layout::Margin { horizontal: 1, vertical: 0 });
     f.render_widget(block, rect);
+    let [value, _, hint, keys] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
 
-    let inner_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // value row
-            Constraint::Length(1), // hint / error row
-            Constraint::Length(1), // shortcut row
-        ])
-        .split(inner);
-
-    // ── Value row ──────────────────────────────────────────────────────────
-    let prompt = " › ";
-    let prompt_w = prompt.chars().count();
-    // 1 char for the cursor (always rendered as a block so it shows even when
-    // sitting at the very end of the value).
-    let content_width = (inner_chunks[0].width as usize).saturating_sub(prompt_w + 1).max(1);
-    buf.adjust_scroll(content_width);
-    let (visible, vcur) = buf.visible(content_width);
-
-    // Split visible into "before cursor", "cursor char", "after cursor".
+    let prompt = "› ";
+    let content_w = (value.width as usize).saturating_sub(prompt.len() + 1).max(1);
+    buf.adjust_scroll(content_w);
+    let (visible, vcur) = buf.visible(content_w);
     let chars: Vec<char> = visible.chars().collect();
     let before: String = chars.iter().take(vcur).collect();
-    let cur_char: String = chars.get(vcur).copied().map(|c| c.to_string()).unwrap_or(" ".to_string());
-    let after: String = if vcur < chars.len() {
-        chars.iter().skip(vcur + 1).collect()
-    } else {
-        String::new()
-    };
-
-    let value_line = Line::from(vec![
-        Span::styled(prompt, Style::default().fg(ACCENT)),
-        Span::styled(before, Style::default().fg(Color::White)),
-        Span::styled(
-            cur_char,
-            Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(after, Style::default().fg(Color::White)),
-    ]);
-    f.render_widget(Paragraph::new(value_line), inner_chunks[0]);
-
-    // ── Hint or validation error ───────────────────────────────────────────
-    let hint_line = match &buf.error {
-        Some(err) => Line::from(Span::styled(
-            format!("  ⚠ {err}"),
-            Style::default().fg(Color::Red),
-        )),
-        None => Line::from(vec![
-            Span::styled("  ", Style::default()),
-            Span::styled(buf.kind.hint(), Style::default().fg(DIM)),
-            Span::styled(
-                format!("   ·   {}/{} chars", buf.cursor_chars(), buf.char_count()),
-                Style::default().fg(DIM),
-            ),
-        ]),
-    };
-    f.render_widget(Paragraph::new(hint_line), inner_chunks[1]);
-
-    // ── Shortcut row ───────────────────────────────────────────────────────
-    let shortcuts = Line::from(vec![
-        Span::styled("  Enter ", Style::default().fg(ACCENT)),
-        Span::raw("commit  "),
-        Span::styled("Esc ", Style::default().fg(ACCENT)),
-        Span::raw("cancel  "),
-        Span::styled("←/→ ", Style::default().fg(ACCENT)),
-        Span::raw("move  "),
-        Span::styled("⌥←/→ ", Style::default().fg(ACCENT)),
-        Span::raw("word  "),
-        Span::styled("Home/End ", Style::default().fg(ACCENT)),
-        Span::raw("ends  "),
-        Span::styled("⌃W ", Style::default().fg(ACCENT)),
-        Span::raw("del word  "),
-        Span::styled("⌃U/⌃K ", Style::default().fg(ACCENT)),
-        Span::raw("clear"),
-    ]);
+    let cursor: String = chars.get(vcur).map_or(" ".into(), |c| c.to_string());
+    let after: String = chars.iter().skip(vcur + 1).collect();
     f.render_widget(
-        Paragraph::new(shortcuts).style(Style::default().fg(DIM)),
-        inner_chunks[2],
+        Paragraph::new(Line::from(vec![
+            Span::styled(prompt, fg(ACCENT)),
+            Span::styled(before, fg(TEXT)),
+            Span::styled(cursor, ratatui::style::Style::default().fg(ELEVATED).bg(TEXT)),
+            Span::styled(after, fg(TEXT)),
+        ])),
+        value,
     );
+    let hint_line = match &buf.error {
+        Some(err) => Line::from(Span::styled(err.clone(), fg(DANGER))),
+        None => Line::from(Span::styled(format!("{}   {}/{} chars", buf.kind.hint(), buf.cursor_chars(), buf.char_count()), fg(MUTE))),
+    };
+    f.render_widget(Paragraph::new(hint_line), hint);
+    f.render_widget(Paragraph::new(theme::keys(&[("enter", "save"), ("esc", "cancel"), ("⌥←→", "word"), ("⌃U", "clear")])), keys);
 }

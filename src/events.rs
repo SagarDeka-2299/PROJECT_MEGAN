@@ -11,10 +11,12 @@
 
 use std::sync::{Arc, Mutex};
 
+use serde::Serialize;
 use tokio::sync::mpsc;
 
 /// What ended the user's turn (either one wakes the brain).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GatePath {
     /// The silence timer expired.
     Slow,
@@ -31,8 +33,10 @@ impl GatePath {
     }
 }
 
-/// One observable event from a running session.
-#[derive(Debug, Clone)]
+/// One observable event from a running session. Serialises as
+/// `{"type": "user_transcript", "data": "…"}` for external observers.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum SessionEvent {
     // ── Lifecycle ──────────────────────────────────────────────────────────
     /// Coarse phase transition (always a legal edge of [`Phase`]).
@@ -62,6 +66,9 @@ pub enum SessionEvent {
     VadFrame { is_speech: bool, rms: f32 },
     /// The turn judge (system 1) ruled on the user's utterance so far.
     TurnJudged { complete: bool, filler: Option<String> },
+    /// The turn judge failed (timeout, provider error); the silence timer
+    /// still ends the turn.
+    TurnJudgeFailed(String),
     SilenceCountdown { remaining_ms: u64 },
     AsrBusy(bool),
     GateFired { path: GatePath },
@@ -90,9 +97,11 @@ impl SessionEvent {
 }
 
 /// Coarse session phase that drives consumer UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Phase {
     /// Waiting for the user.
+    #[default]
     Listening,
     /// VAD reports speech.
     HearingUser,

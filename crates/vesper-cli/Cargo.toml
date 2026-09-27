@@ -37,6 +37,9 @@ vesper = { path = "../.." }
 vad-silero    = { path = "../vad-silero" }
 openai-compat = { path = "../openai-compat" }
 
+# Streams each call's snapshot + events as JSON over WebSocket (`[observe] listen`).
+vesper-observe = { path = "../vesper-observe" }
+
 tokio              = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs"] }
 tokio-util         = { workspace = true, features = ["rt"] }
 anyhow             = { workspace = true }

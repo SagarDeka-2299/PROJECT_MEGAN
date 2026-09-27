@@ -22,6 +22,9 @@ pub struct TranscriptEntry {
     pub at: DateTime<Utc>,
     pub speaker: Speaker,
     pub text: String,
+    /// The user barged in on this reply (the text is what was generated).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,7 +54,26 @@ impl CallRecord {
     }
 
     pub fn push(&mut self, speaker: Speaker, text: String) {
-        self.transcript.push(TranscriptEntry { at: Utc::now(), speaker, text });
+        self.transcript.push(TranscriptEntry { at: Utc::now(), speaker, text, interrupted: false });
+    }
+
+    /// Append one transcribed speech segment: segments of one turn (split at
+    /// pauses) read as one line.
+    pub fn push_user_segment(&mut self, text: &str) {
+        match self.transcript.last_mut() {
+            Some(last) if matches!(last.speaker, Speaker::User) => {
+                last.text.push(' ');
+                last.text.push_str(text.trim());
+            }
+            _ => self.push(Speaker::User, text.trim().to_string()),
+        }
+    }
+
+    /// The user barged in: mark the reply in progress (if any) as cut off.
+    pub fn mark_interrupted(&mut self) {
+        if let Some(last) = self.transcript.last_mut().filter(|e| matches!(e.speaker, Speaker::Assistant)) {
+            last.interrupted = true;
+        }
     }
 
     /// Append one assistant sentence to the current reply. The LLM is streamed

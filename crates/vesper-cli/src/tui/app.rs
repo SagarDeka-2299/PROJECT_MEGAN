@@ -14,8 +14,9 @@ use crate::tui::edit::{self, EditBuffer};
 use crate::tui::screens;
 use vesper::Phase;
 
-/// Width of the speaker level sparkline.
-pub const METER_WIDTH: usize = 96;
+/// Level samples kept for the waveforms (one per UI tick, ~33 ms; two per
+/// terminal column) — enough for a 256-column terminal.
+pub const WAVE_HISTORY: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -59,13 +60,16 @@ pub struct App {
     // ── Call ──
     pub session_handle: Option<SessionHandle>,
     pub session_state: Phase,
-    pub lane_state: crate::tui::lanes::LaneState,
     pub call_record: Option<CallRecord>,
     pub call_assistant_buf: String,
     pub call_status_msg: String,
-    /// Current mic level and the recent speaker level history.
-    pub mic_level: f32,
-    pub spk_meter: VecDeque<u64>,
+    /// Recent mic / speaker levels (newest last) for the waveforms.
+    pub mic_wave: VecDeque<f32>,
+    pub spk_wave: VecDeque<f32>,
+    /// Streams calls to other platforms when `[observe] listen` is set.
+    pub observe: Option<vesper_observe::Server>,
+    /// First transcript line shown in the history detail view.
+    pub detail_scroll: usize,
 
     // ── Loading ──
     /// The in-flight session build. Kept even after Esc, so a cancelled
@@ -103,11 +107,12 @@ impl App {
             edit_buffer: None,
             session_handle: None,
             session_state: Phase::Listening,
-            lane_state: Default::default(),
             call_record: None,
             call_assistant_buf: String::new(),
-            mic_level: 0.0,
-            spk_meter: VecDeque::from(vec![0; METER_WIDTH]),
+            mic_wave: VecDeque::from(vec![0.0; WAVE_HISTORY]),
+            spk_wave: VecDeque::from(vec![0.0; WAVE_HISTORY]),
+            observe: None,
+            detail_scroll: 0,
             loading_rx: None,
             loading_cancelled: false,
             loading_label: String::new(),
@@ -142,11 +147,14 @@ impl App {
             Screen::ConfigureFields => self.handle_configure_fields(key),
             Screen::Blueprint => self.handle_blueprint(key),
             Screen::History => self.handle_history(key),
-            Screen::HistoryDetail => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace) {
-                    self.screen = Screen::History;
-                }
-            }
+            Screen::HistoryDetail => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => self.screen = Screen::History,
+                KeyCode::Up | KeyCode::Char('k') => self.detail_scroll = self.detail_scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => self.detail_scroll += 1,
+                KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(10),
+                KeyCode::PageDown => self.detail_scroll += 10,
+                _ => {}
+            },
             Screen::Loading => {
                 if key.code == KeyCode::Esc {
                     self.cancel_loading();
@@ -234,7 +242,7 @@ impl App {
                     Ok(()) => {
                         self.config.activate(slot, &chosen);
                         self.dirty = true;
-                        self.call_status_msg = format!("Activated {chosen} ({}).", slot.title());
+                        self.call_status_msg = format!("Activated {chosen} for {}.", slot.title().split("  ").next().unwrap_or_default().to_lowercase());
                     }
                     Err(reason) if open_fields => {
                         self.call_status_msg = format!("{reason} — fill the fields, then activate with Space");
@@ -269,7 +277,7 @@ impl App {
                 let (name, shown) = fields[self.config_field_selected].clone();
                 let value = screens::raw_value(slot, &backend, &name, &self.config).unwrap_or(shown);
                 self.edit_buffer = Some(EditBuffer::new(
-                    format!("{} · {backend} · {name}", slot.title()),
+                    format!("{} · {backend} · {name}", slot.title().split("  ").next().unwrap_or_default()),
                     value,
                     EditTarget::Field { slot, backend, field: name.clone() },
                     screens::field_kind(&name),
@@ -305,7 +313,10 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.history_selected = (self.history_selected + 1).min(self.history_cache.len().saturating_sub(1))
             }
-            KeyCode::Enter if !self.history_cache.is_empty() => self.screen = Screen::HistoryDetail,
+            KeyCode::Enter if !self.history_cache.is_empty() => {
+                self.detail_scroll = 0;
+                self.screen = Screen::HistoryDetail;
+            }
             KeyCode::Char('d') => {
                 if let Some(rec) = self.history_cache.get(self.history_selected) {
                     let _ = self.history.delete(rec.id);

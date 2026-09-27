@@ -15,27 +15,27 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinSet;
 use tracing::info;
 
 use crate::config::Spec;
+use crate::context::ContextEngine;
 use crate::error::{Fault, VesperResult};
 use crate::events::{Events, Phase, SessionEvent, SessionEventRx};
 use crate::interrupt::Halt;
-use crate::context::ContextEngine;
 use crate::resilience::{Judge, Llm, Stt, Tts, Vad};
 use crate::session::supervisor::{supervise, StageFn};
 use crate::stages::{
-    chorus::{chorus_loop, ChorusIo},
+    chorus::{chorus_loop, ChorusIo, Segment},
     echo::{echo_loop, EchoIo},
-    frame::frame_loop,
     fillers::FillerBank,
-    oracle::{oracle_loop, OracleIo},
-    pulse::{pulse_loop, PulseIo},
+    frame::frame_loop,
+    oracle::{oracle_loop, OracleIo, Turn},
+    pulse::{pulse_loop, PulseIo, Speech},
     scribe::{scribe_loop, QuerySlot, ScribeIo},
-    shared,
-    Ctx,
+    shared, Ctx, Heartbeat, Shared,
 };
 use crate::traits::{SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
 
@@ -83,30 +83,11 @@ impl NexusSession {
         let spec = Arc::new(spec);
         let halt = Arc::new(Halt::new());
         let (events, events_rx) = Events::channel(spec.event_queue_capacity);
-        let ctx = Ctx::new(spec.clone(), halt.clone(), events.clone());
+        let ctx = Ctx::new(spec, halt.clone(), events.clone());
 
-        // ── Resilient backends ────────────────────────────────────────────
-        let vad = Arc::new(Vad::new(backends.vad, &spec));
-        let stt = Arc::new(Stt::new(backends.stt, &spec, events.clone()));
-        let llm = Arc::new(Llm::new(backends.llm, &spec, events.clone()));
-        let tts = Arc::new(Tts::new(backends.tts, &spec, events.clone()));
-        let judge = Judge::new(backends.turn_judge, &spec);
-
-        // ── Queues and gate signals ───────────────────────────────────────
-        let (input_tx, input_rx) = mpsc::channel(256);
-        let (output_tx, output_rx) = mpsc::channel(spec.output_queue_capacity);
-        let (vad_tx, vad_rx) = mpsc::channel(64);
-        let (seg_tx, seg_rx) = mpsc::channel(8);
-        let (turn_tx, turn_rx) = mpsc::channel(1);
-        let (audio_tx, audio_rx) = mpsc::channel(spec.audio_out_queue_capacity);
-        let (input_rx, vad_rx, seg_rx, turn_rx, audio_rx) =
-            (shared(input_rx), shared(vad_rx), shared(seg_rx), shared(turn_rx), shared(audio_rx));
-        let unsent = Arc::new(watch::Sender::new(false));
-        let slot: QuerySlot = Arc::default();
-        let brain = Arc::new(Notify::new());
-        let fillers = Arc::new(FillerBank::new(tts.clone(), spec.output_sample_rate_hz, audio_tx.clone()));
+        let (bus, output_rx) = Bus::new(&ctx, backends, context);
         let prewarm = {
-            let (fillers, phrases, halt) = (fillers.clone(), judge.fillers(), halt.clone());
+            let (fillers, phrases, halt) = (bus.fillers.clone(), bus.judge.fillers(), halt.clone());
             async move {
                 tokio::select! {
                     _ = halt.killed() => {}
@@ -114,59 +95,16 @@ impl NexusSession {
                 }
             }
         };
+        let io = SessionIo { input_tx: bus.input_tx.clone(), output_rx, events_rx };
 
-        // ── Stages (each closure builds a fresh instance for restarts) ────
-        let stages: Vec<(&'static str, StageFn)> = vec![
-            ("frame", {
-                let (ctx, input_rx, vad_tx) = (ctx.clone(), input_rx, vad_tx);
-                Box::new(move |_| Box::pin(frame_loop(ctx.clone(), input_rx.clone(), vad_tx.clone())))
-            }),
-            ("pulse", {
-                let (ctx, vad) = (ctx.clone(), vad);
-                let (vad_rx, seg_tx, unsent) = (vad_rx, seg_tx, unsent.clone());
-                Box::new(move |hb| {
-                    let io = PulseIo { vad_rx: vad_rx.clone(), seg_tx: seg_tx.clone(), unsent: unsent.clone() };
-                    Box::pin(pulse_loop(ctx.clone(), hb, io, vad.clone()))
-                })
-            }),
-            ("scribe", {
-                let (ctx, stt, judge, context) = (ctx.clone(), stt, judge, context.clone());
-                let (seg_rx, slot, unsent, brain, fillers) = (seg_rx, slot.clone(), unsent, brain.clone(), fillers);
-                Box::new(move |hb| {
-                    let io = ScribeIo {
-                        seg_rx: seg_rx.clone(),
-                        slot: slot.clone(),
-                        unsent: unsent.subscribe(),
-                        brain: brain.clone(),
-                        fillers: fillers.clone(),
-                    };
-                    Box::pin(scribe_loop(ctx.clone(), hb, io, stt.clone(), judge.clone(), context.clone()))
-                })
-            }),
-            ("oracle", {
-                let (ctx, llm, context) = (ctx.clone(), llm, context);
-                let (brain, slot, turn_tx) = (brain, slot, turn_tx);
-                Box::new(move |_| {
-                    let io = OracleIo { brain: brain.clone(), slot: slot.clone(), turn_tx: turn_tx.clone() };
-                    Box::pin(oracle_loop(ctx.clone(), io, llm.clone(), context.clone()))
-                })
-            }),
-            ("chorus", {
-                let (ctx, tts) = (ctx.clone(), tts);
-                let (turn_rx, audio_tx) = (turn_rx, audio_tx);
-                Box::new(move |hb| {
-                    let io = ChorusIo { turn_rx: turn_rx.clone(), seg_tx: audio_tx.clone() };
-                    Box::pin(chorus_loop(ctx.clone(), hb, io, tts.clone()))
-                })
-            }),
-            ("echo", {
-                let ctx = ctx.clone();
-                let (audio_rx, output_tx) = (audio_rx, output_tx);
-                Box::new(move |_| {
-                    let io = EchoIo { seg_rx: audio_rx.clone(), output_tx: output_tx.clone() };
-                    Box::pin(echo_loop(ctx.clone(), io))
-                })
-            }),
+        // Each closure builds a fresh stage from the bus, so restarts reuse its queues.
+        let stages = vec![
+            stage(&bus, "frame", |b, _| Box::pin(frame_loop(b.ctx.clone(), b.input_rx.clone(), b.vad_tx.clone()))),
+            stage(&bus, "pulse", |b, hb| Box::pin(pulse_loop(b.ctx.clone(), hb, b.pulse(), b.vad.clone()))),
+            stage(&bus, "scribe", |b, hb| Box::pin(scribe_loop(b.ctx.clone(), hb, b.scribe(), b.stt.clone(), b.judge.clone(), b.context.clone()))),
+            stage(&bus, "oracle", |b, _| Box::pin(oracle_loop(b.ctx.clone(), b.oracle(), b.llm.clone(), b.context.clone()))),
+            stage(&bus, "chorus", |b, hb| Box::pin(chorus_loop(b.ctx.clone(), hb, b.chorus(), b.tts.clone()))),
+            stage(&bus, "echo", |b, _| Box::pin(echo_loop(b.ctx.clone(), b.echo()))),
         ];
 
         let mut tasks = JoinSet::new();
@@ -174,7 +112,7 @@ impl NexusSession {
         tasks.spawn(prewarm);
         events.emit(SessionEvent::State(Phase::Listening));
         info!(target: "nexus_session", "✅ VESPER awake — 6 supervised stages");
-        Ok((Self { halt, tasks }, SessionIo { input_tx, output_rx, events_rx }))
+        Ok((Self { halt, tasks }, io))
     }
 
     /// Stop every stage and wait for them (aborting stragglers after a grace period).
@@ -186,6 +124,109 @@ impl NexusSession {
         }
         info!(target: "nexus_session", "💤 VESPER decommissioned");
     }
+}
+
+/// Every queue, signal and backend of one session, built once. Stages take
+/// only their own ends through the per-stage accessors, so each stage's
+/// inputs and outputs stay explicit in its `*Io` struct.
+#[derive(Clone)]
+struct Bus {
+    ctx: Ctx,
+    // Backends (resilient wrappers) + the context engine.
+    vad: Arc<Vad>,
+    stt: Arc<Stt>,
+    judge: Judge,
+    llm: Arc<Llm>,
+    tts: Arc<Tts>,
+    context: ContextEngine,
+    // Queues, in pipeline order.
+    input_tx: mpsc::Sender<Vec<u8>>,
+    input_rx: Shared<mpsc::Receiver<Vec<u8>>>,
+    vad_tx: mpsc::Sender<Vec<f32>>,
+    vad_rx: Shared<mpsc::Receiver<Vec<f32>>>,
+    seg_tx: mpsc::Sender<Speech>,
+    seg_rx: Shared<mpsc::Receiver<Speech>>,
+    turn_tx: mpsc::Sender<Turn>,
+    turn_rx: Shared<mpsc::Receiver<Turn>>,
+    audio_tx: mpsc::Sender<Segment>,
+    audio_rx: Shared<mpsc::Receiver<Segment>>,
+    output_tx: mpsc::Sender<Vec<u8>>,
+    // Signals.
+    unsent: Arc<watch::Sender<bool>>,
+    slot: QuerySlot,
+    brain: Arc<Notify>,
+    fillers: Arc<FillerBank>,
+}
+
+impl Bus {
+    /// The bus plus the consumer's speaker-PCM receiver.
+    fn new(ctx: &Ctx, backends: Backends, context: ContextEngine) -> (Self, mpsc::Receiver<Vec<u8>>) {
+        let (spec, events) = (&ctx.spec, &ctx.events);
+        let tts = Arc::new(Tts::new(backends.tts, spec, events.clone()));
+        let (input_tx, input_rx) = mpsc::channel(256);
+        let (output_tx, output_rx) = mpsc::channel(spec.output_queue_capacity);
+        let (vad_tx, vad_rx) = mpsc::channel(64);
+        let (seg_tx, seg_rx) = mpsc::channel(8);
+        let (turn_tx, turn_rx) = mpsc::channel(1);
+        let (audio_tx, audio_rx) = mpsc::channel(spec.audio_out_queue_capacity);
+        let bus = Self {
+            vad: Arc::new(Vad::new(backends.vad, spec)),
+            stt: Arc::new(Stt::new(backends.stt, spec, events.clone())),
+            judge: Judge::new(backends.turn_judge, spec),
+            llm: Arc::new(Llm::new(backends.llm, spec, events.clone())),
+            fillers: Arc::new(FillerBank::new(tts.clone(), spec.output_sample_rate_hz, audio_tx.clone())),
+            tts,
+            context,
+            input_tx,
+            input_rx: shared(input_rx),
+            vad_tx,
+            vad_rx: shared(vad_rx),
+            seg_tx,
+            seg_rx: shared(seg_rx),
+            turn_tx,
+            turn_rx: shared(turn_rx),
+            audio_tx,
+            audio_rx: shared(audio_rx),
+            output_tx,
+            unsent: Arc::new(watch::Sender::new(false)),
+            slot: QuerySlot::default(),
+            brain: Arc::new(Notify::new()),
+            ctx: ctx.clone(),
+        };
+        (bus, output_rx)
+    }
+
+    fn pulse(&self) -> PulseIo {
+        PulseIo { vad_rx: self.vad_rx.clone(), seg_tx: self.seg_tx.clone(), unsent: self.unsent.clone() }
+    }
+
+    fn scribe(&self) -> ScribeIo {
+        ScribeIo {
+            seg_rx: self.seg_rx.clone(),
+            slot: self.slot.clone(),
+            unsent: self.unsent.subscribe(),
+            brain: self.brain.clone(),
+            fillers: self.fillers.clone(),
+        }
+    }
+
+    fn oracle(&self) -> OracleIo {
+        OracleIo { brain: self.brain.clone(), slot: self.slot.clone(), turn_tx: self.turn_tx.clone() }
+    }
+
+    fn chorus(&self) -> ChorusIo {
+        ChorusIo { turn_rx: self.turn_rx.clone(), seg_tx: self.audio_tx.clone() }
+    }
+
+    fn echo(&self) -> EchoIo {
+        EchoIo { seg_rx: self.audio_rx.clone(), output_tx: self.output_tx.clone() }
+    }
+}
+
+/// A supervised stage built from the bus.
+fn stage(bus: &Bus, name: &'static str, build: fn(Bus, Arc<Heartbeat>) -> BoxFuture<'static, ()>) -> (&'static str, StageFn) {
+    let bus = bus.clone();
+    (name, Box::new(move |hb| build(bus.clone(), hb)))
 }
 
 impl Drop for NexusSession {

@@ -1,0 +1,341 @@
+//! # `observe` — the observability layer
+//!
+//! A session reports *what happens* as a stream of [`SessionEvent`]s. The
+//! [`Observer`] sits between the session and every consumer: it stamps each
+//! event with the time since the call started, folds the stream into a
+//! [`Snapshot`] — *what is true right now* (phase, who is talking, each
+//! stage's state, latencies, counters) — and fans both out to any number of
+//! subscribers (a TUI, a WebSocket bridge, a logger). Everything is `serde`
+//! serialisable, so another platform can consume it as JSON.
+//!
+//! ```text
+//! NexusSession ── SessionEvent ──► Observer ──┬─► events()   : Stamped stream (broadcast)
+//!                                             └─► snapshot() : latest Snapshot (watch)
+//! ```
+
+use std::time::Instant;
+
+use serde::Serialize;
+use tokio::sync::{broadcast, watch};
+
+use crate::events::{GatePath, Phase, SessionEvent, SessionEventRx};
+
+/// An event with its time since the call started.
+#[derive(Debug, Clone, Serialize)]
+pub struct Stamped {
+    pub t_ms: u64,
+    pub event: SessionEvent,
+}
+
+/// The whole session at one instant.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Snapshot {
+    /// Time of the last event folded in.
+    pub t_ms: u64,
+    pub phase: Phase,
+    pub user: User,
+    pub asr: Asr,
+    pub judge: Option<Ruling>,
+    pub end_of_turn: Option<EndOfTurn>,
+    pub llm: Llm,
+    pub tts: Tts,
+    /// The assistant's reply for the current turn so far.
+    pub reply: String,
+    pub latency: Latency,
+    pub counters: Counters,
+    /// The latest warning or error.
+    pub notice: Option<Notice>,
+    #[serde(skip)]
+    marks: Marks,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct User {
+    /// The VAD hears speech.
+    pub speaking: bool,
+    /// Mic RMS of the latest VAD frame.
+    pub level: f32,
+    /// Silence left before the timeout ends the turn (while it runs).
+    pub silence_left_ms: Option<u64>,
+    /// What the user has said this turn (transcribed so far).
+    pub said: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Asr {
+    pub busy: bool,
+}
+
+/// The turn judge's latest word on the current utterance.
+#[derive(Debug, Clone, Serialize)]
+pub struct Ruling {
+    pub t_ms: u64,
+    #[serde(flatten)]
+    pub outcome: Judgement,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Judgement {
+    /// The turn is over: the reply starts now.
+    Complete,
+    /// The user will go on; `filler` was played meanwhile.
+    NotDone { filler: Option<String> },
+    /// The judge failed; the silence timer decides.
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EndOfTurn {
+    pub t_ms: u64,
+    pub path: GatePath,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Llm {
+    pub streaming: bool,
+    pub tokens: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Tts {
+    pub busy: bool,
+    /// Sentence of the current reply being (or last) synthesised.
+    pub sentence: usize,
+}
+
+/// Latest turn's timings (ms). `None` until measured.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Latency {
+    /// Last speech segment's transcription.
+    pub asr: Option<u64>,
+    /// User stopped speaking → end of turn decided (silence timeout or judge).
+    pub turn_detect: Option<u64>,
+    /// End of turn → first LLM token.
+    pub llm_first_token: Option<u64>,
+    /// End of turn → first reply audio queued.
+    pub first_audio: Option<u64>,
+    /// User stopped speaking → first reply audio: what the user waits.
+    pub response: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Counters {
+    pub turns: u64,
+    pub barge_ins: u64,
+    pub fillers: u64,
+    pub judge_failures: u64,
+    pub warnings: u64,
+    pub errors: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Notice {
+    pub t_ms: u64,
+    pub error: bool,
+    pub text: String,
+}
+
+/// Instants the latencies are measured from.
+#[derive(Debug, Clone, Default)]
+struct Marks {
+    asr_started: Option<u64>,
+    user_stopped: Option<u64>,
+    end_of_turn: Option<u64>,
+}
+
+impl Snapshot {
+    /// Fold one event (at `t_ms`) into the picture.
+    pub fn apply(&mut self, t_ms: u64, ev: &SessionEvent) {
+        self.t_ms = t_ms;
+        match ev {
+            SessionEvent::State(p) => {
+                self.phase = *p;
+                if *p != Phase::HearingUser {
+                    self.user.silence_left_ms = None;
+                }
+            }
+            SessionEvent::VadFrame { is_speech, rms } => {
+                if self.user.speaking && !is_speech {
+                    self.marks.user_stopped = Some(t_ms);
+                }
+                self.user.speaking = *is_speech;
+                self.user.level = *rms;
+            }
+            SessionEvent::SilenceCountdown { remaining_ms } => self.user.silence_left_ms = Some(*remaining_ms),
+            SessionEvent::AsrBusy(busy) => {
+                self.asr.busy = *busy;
+                if *busy {
+                    self.marks.asr_started = Some(t_ms);
+                } else {
+                    self.latency.asr = since(self.marks.asr_started, t_ms);
+                }
+            }
+            SessionEvent::UserTranscript(text) => {
+                if !self.user.said.is_empty() {
+                    self.user.said.push(' ');
+                }
+                self.user.said.push_str(text);
+            }
+            SessionEvent::TurnJudged { complete, filler } => {
+                let outcome = if *complete { Judgement::Complete } else { Judgement::NotDone { filler: filler.clone() } };
+                if !complete && filler.is_some() {
+                    self.counters.fillers += 1;
+                }
+                self.judge = Some(Ruling { t_ms, outcome });
+            }
+            SessionEvent::TurnJudgeFailed(reason) => {
+                self.counters.judge_failures += 1;
+                self.judge = Some(Ruling { t_ms, outcome: Judgement::Failed { reason: reason.clone() } });
+            }
+            SessionEvent::GateFired { path } => {
+                self.end_of_turn = Some(EndOfTurn { t_ms, path: *path });
+                self.counters.turns += 1;
+                self.marks.end_of_turn = Some(t_ms);
+                self.latency = Latency { asr: self.latency.asr, turn_detect: since(self.marks.user_stopped, t_ms), ..Latency::default() };
+                self.user.said.clear();
+                self.reply.clear();
+                self.llm.tokens = 0;
+                self.tts.sentence = 0;
+            }
+            SessionEvent::LlmStreaming(on) => self.llm.streaming = *on,
+            SessionEvent::LlmTokenCount(n) => self.llm.tokens = *n,
+            SessionEvent::AssistantToken(tok) => {
+                if self.latency.llm_first_token.is_none() {
+                    self.latency.llm_first_token = since(self.marks.end_of_turn, t_ms);
+                }
+                self.reply.push_str(tok);
+            }
+            SessionEvent::AssistantSentence(_) => {}
+            SessionEvent::TtsActive { sentence_idx, .. } => {
+                self.tts.busy = true;
+                self.tts.sentence = *sentence_idx;
+            }
+            SessionEvent::TtsSynthesized { .. } => self.tts.busy = false,
+            SessionEvent::PlaybackQueued { .. } => {
+                // Only reply audio counts (a filler plays before the turn ends).
+                if self.latency.first_audio.is_none() && self.marks.end_of_turn.is_some() && self.phase == Phase::Speaking {
+                    self.latency.first_audio = since(self.marks.end_of_turn, t_ms);
+                    self.latency.response = since(self.marks.user_stopped, t_ms);
+                }
+            }
+            SessionEvent::BargeIn => {
+                self.counters.barge_ins += 1;
+                self.marks.end_of_turn = None;
+                self.tts.busy = false;
+            }
+            SessionEvent::Warn(text) => self.notice(t_ms, false, text.clone()),
+            SessionEvent::ProviderFailover { slot, reason, .. } => self.notice(t_ms, false, format!("{slot} failed over: {reason}")),
+            SessionEvent::StageRestarted { stage } => self.notice(t_ms, false, format!("stage {stage} restarted")),
+            SessionEvent::Error(text) | SessionEvent::Fatal(text) => self.notice(t_ms, true, text.clone()),
+        }
+    }
+
+    fn notice(&mut self, t_ms: u64, error: bool, text: String) {
+        if error {
+            self.counters.errors += 1;
+        } else {
+            self.counters.warnings += 1;
+        }
+        self.notice = Some(Notice { t_ms, error, text });
+    }
+}
+
+fn since(mark: Option<u64>, now: u64) -> Option<u64> {
+    mark.map(|m| now.saturating_sub(m))
+}
+
+/// Fans one session's events out to any number of observers. Cheap to clone.
+#[derive(Clone)]
+pub struct Observer {
+    started: Instant,
+    events: broadcast::Sender<Stamped>,
+    snapshot: watch::Sender<Snapshot>,
+}
+
+/// Events a slow subscriber may fall behind by before it skips ahead.
+const BACKLOG: usize = 4096;
+
+impl Observer {
+    /// Take over the session's event stream (must be called inside a Tokio
+    /// runtime). The fold task ends when the session does.
+    pub fn spawn(mut rx: SessionEventRx) -> Self {
+        let started = Instant::now();
+        let (events, _) = broadcast::channel(BACKLOG);
+        let snapshot = watch::Sender::new(Snapshot::default());
+        let (tx, snap) = (events.clone(), snapshot.clone());
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                let t_ms = started.elapsed().as_millis() as u64;
+                snap.send_modify(|s| s.apply(t_ms, &event));
+                let _ = tx.send(Stamped { t_ms, event });
+            }
+        });
+        Self { started, events, snapshot }
+    }
+
+    /// Every event from now on.
+    pub fn events(&self) -> broadcast::Receiver<Stamped> {
+        self.events.subscribe()
+    }
+
+    /// The latest snapshot (changes on every event).
+    pub fn snapshot(&self) -> watch::Receiver<Snapshot> {
+        self.snapshot.subscribe()
+    }
+
+    /// Current time on the snapshot clock.
+    pub fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fold(events: &[(u64, SessionEvent)]) -> Snapshot {
+        let mut s = Snapshot::default();
+        for (t, e) in events {
+            s.apply(*t, e);
+        }
+        s
+    }
+
+    #[test]
+    fn a_turn_yields_its_latencies() {
+        use SessionEvent::*;
+        let s = fold(&[
+            (0, State(Phase::HearingUser)),
+            (0, VadFrame { is_speech: true, rms: 0.2 }),
+            (1_000, VadFrame { is_speech: false, rms: 0.0 }),
+            (1_250, AsrBusy(true)),
+            (1_550, AsrBusy(false)),
+            (1_550, UserTranscript("what time is it".into())),
+            (1_900, GateFired { path: GatePath::Fast }),
+            (1_900, State(Phase::Thinking)),
+            (2_300, AssistantToken("It's".into())),
+            (2_600, State(Phase::Speaking)),
+            (2_650, PlaybackQueued { bytes: 640, total_so_far: 640 }),
+        ]);
+        let l = &s.latency;
+        assert_eq!((l.asr, l.turn_detect, l.llm_first_token, l.first_audio, l.response), (Some(300), Some(900), Some(400), Some(750), Some(1_650)));
+        assert_eq!(s.counters.turns, 1);
+        assert_eq!(s.reply, "It's");
+        assert!(s.user.said.is_empty(), "the utterance moved on to the brain");
+        assert!(serde_json::to_string(&s).unwrap().contains("\"phase\":\"speaking\""));
+    }
+
+    #[test]
+    fn filler_audio_is_not_reply_latency() {
+        use SessionEvent::*;
+        let s = fold(&[
+            (0, VadFrame { is_speech: true, rms: 0.2 }),
+            (500, VadFrame { is_speech: false, rms: 0.0 }),
+            (900, TurnJudged { complete: false, filler: Some("Go on.".into()) }),
+            (950, PlaybackQueued { bytes: 640, total_so_far: 640 }),
+        ]);
+        assert_eq!(s.latency.first_audio, None);
+        assert_eq!(s.counters.fillers, 1);
+    }
+}

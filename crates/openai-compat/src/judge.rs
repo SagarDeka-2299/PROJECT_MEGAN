@@ -32,9 +32,17 @@ impl Default for JudgeConfig {
     }
 }
 
-const INSTRUCTIONS: &str = "You judge turn-taking for a voice assistant. The user is speaking and has just paused. \
-Decide whether they have FINISHED their turn (a complete question, request or statement that expects a reply) \
-or are likely to continue (trailing conjunction, unfinished clause, mid-list, thinking aloud). \
+// Tuned against gpt-4o-mini: a softer "is the user likely to continue?"
+// framing made it answer `false` for everything, so the bias is towards
+// answering unless the words are clearly cut off.
+const INSTRUCTIONS: &str = "You decide, for a voice assistant, whether the user has finished speaking. \
+You get the conversation so far and the user's words up to a pause; they were transcribed in pieces, so stray \
+punctuation inside them means nothing. Judge only how the words END.\n\
+complete = true when they end in a complete question, request, command or reply that the assistant should \
+answer now, however short (\"Hi.\", \"Yes.\", \"What's the time?\").\n\
+complete = false only when they are clearly cut off: they end mid-clause or on a word like \"and\", \"but\", \
+\"to\", \"the\", \"because\", \"um\", \"so\", or announce more to come (\"I have two questions.\").\n\
+When unsure, choose true.\n\
 Reply with JSON only: {\"complete\": true|false, \"filler\": string|null}.";
 
 pub struct OpenAiJudge {
@@ -48,13 +56,10 @@ impl OpenAiJudge {
     pub fn new(cfg: &JudgeConfig) -> anyhow::Result<Self> {
         let fillers: Vec<String> = cfg.fillers.iter().map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect();
         let rule = if fillers.is_empty() {
-            " Always use null for filler.".to_string()
+            " filler is always null.".to_string()
         } else {
             let list = fillers.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>().join(", ");
-            format!(
-                " When complete is false, filler is the one of [{list}] that best shows you are listening, \
-                 or null if staying silent is better. When complete is true, filler is null."
-            )
+            format!(" filler is null when complete is true; when complete is false it is the one of [{list}] that fits best, or null.")
         };
         let endpoint = Endpoint::new("turn judge", &cfg.base_url, &cfg.api_key, &cfg.model)?;
         Ok(Self { endpoint, instructions: format!("{INSTRUCTIONS}{rule}"), fillers, client: Endpoint::client()? })
@@ -95,7 +100,7 @@ impl TurnJudge for OpenAiJudge {
     async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict> {
         let convo = transcript(history);
         let ask = format!(
-            "Conversation so far:\n{}\n\nThe user is saying (possibly unfinished): \"{user_said}\"",
+            "Conversation so far:\n{}\n\nThe user's words up to the pause: \"{user_said}\"",
             if convo.is_empty() { "(none)" } else { convo.as_str() }
         );
         let body = Request {

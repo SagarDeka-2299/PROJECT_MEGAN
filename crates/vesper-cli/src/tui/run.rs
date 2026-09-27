@@ -19,6 +19,13 @@ const FRAME: Duration = Duration::from_millis(33);
 
 pub async fn run(config_path: PathBuf) -> anyhow::Result<()> {
     let mut app = App::new(config_path)?;
+    let listen = app.config.observe.listen.trim().to_string();
+    if !listen.is_empty() {
+        match vesper_observe::Server::bind(&listen).await {
+            Ok(server) => app.observe = Some(server),
+            Err(e) => app.call_status_msg = format!("observe: cannot listen on {listen}: {e:#}"),
+        }
+    }
 
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen)?;
@@ -80,9 +87,13 @@ fn restore_terminal() {
 }
 
 async fn session_event(handle: Option<&mut SessionHandle>) -> Option<vesper::SessionEvent> {
-    match handle {
-        Some(h) => h.events.recv().await,
-        None => std::future::pending().await,
+    let Some(h) = handle else { return std::future::pending().await };
+    loop {
+        match h.events.recv().await {
+            Ok(stamped) => return Some(stamped.event),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+        }
     }
 }
 

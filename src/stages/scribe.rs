@@ -82,7 +82,7 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
                         voicing.spawn(io.fillers.clone().say(ctx.clone(), f));
                     }
                 }
-                Ok((_, Err(e))) => ctx.events.emit(SessionEvent::Warn(format!("turn judge: {e:#}"))),
+                Ok((_, Err(e))) => ctx.events.emit(SessionEvent::TurnJudgeFailed(format!("{e:#}"))),
                 Err(e) if e.is_cancelled() => {}
                 Err(e) => warn!(target: "scribe", "turn judge task failed: {e}"),
             },

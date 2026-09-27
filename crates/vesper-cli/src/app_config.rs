@@ -31,6 +31,15 @@ pub struct AppConfig {
     pub judge: JudgeTask,
     pub llm: LlmTask,
     pub tts: TtsTask,
+    pub observe: ObserveConfig,
+}
+
+/// Stream live calls to other platforms (see `vesper-observe`).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ObserveConfig {
+    /// WebSocket address, e.g. `127.0.0.1:7878`; empty = off.
+    pub listen: String,
 }
 
 impl Default for AppConfig {
@@ -55,6 +64,7 @@ impl Default for AppConfig {
             judge: JudgeTask::default(),
             llm: LlmTask::default(),
             tts: TtsTask::default(),
+            observe: ObserveConfig::default(),
         }
     }
 }
@@ -185,7 +195,7 @@ impl Slot {
             Slot::Providers => "Providers  (API endpoints + keys)",
             Slot::Vad => "VAD  (embedded voice activity)",
             Slot::Stt => "STT  (Speech → Text)",
-            Slot::Judge => "Turn judge  (system 1: end of turn + filler)",
+            Slot::Judge => "Judge  (system 1: end of turn · fillers)",
             Slot::Llm => "LLM  (system 2: the reply)",
             Slot::Tts => "TTS  (Text → Speech)",
         }
