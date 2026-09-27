@@ -35,6 +35,18 @@ impl GatePath {
     }
 }
 
+/// What became of a semantic-cache lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheRoute {
+    /// Nothing close enough: the LLM answers on its own.
+    Miss,
+    /// System 1 approved the cached answer: delivered as it is, no LLM.
+    AsIs,
+    /// The cached answer went to the LLM as context.
+    AsContext,
+}
+
 /// One observable event from a running session. Serialises as
 /// `{"type": "user_transcript", "data": "…"}` for external observers.
 #[derive(Debug, Clone, Serialize)]
@@ -69,8 +81,9 @@ pub enum SessionEvent {
     /// An insert in progress was cut off by an interruption (it is not retried).
     InsertDropped { kind: InsertKind },
     /// The brain looked the user's query up in the semantic cache: the best
-    /// match's `score`; `question` is set when it was used (LLM skipped).
-    CacheLookup { score: f32, question: Option<String> },
+    /// match's `score`, the cached `question` it matched (if any) and how
+    /// system 1 routed it.
+    CacheLookup { score: f32, question: Option<String>, route: CacheRoute },
     /// The semantic cache changed (an external brain taught or cleared it).
     CacheUpdated { entries: usize },
     /// The supervisor restarted a crashed or stalled stage.

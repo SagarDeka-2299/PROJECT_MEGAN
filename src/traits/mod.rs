@@ -10,7 +10,9 @@
 //! | [`ThinkingEngine`] | reply generation (system 2) | oracle | `EchoLlm` |
 //! | [`SpeechSynth`] | text → speech | chorus | `SineSynth` |
 //! | [`Embedder`] | text → vector (semantic cache) | oracle | `BagOfWords` |
+//! | [`AnswerCheck`] | cached answer: as-is or as context (system 1) | oracle | — (optional) |
 
+pub mod answer_check;
 pub mod embedder;
 pub mod speech_decoder;
 pub mod speech_synth;
@@ -18,6 +20,7 @@ pub mod thinking_engine;
 pub mod turn_judge;
 pub mod voice_activation;
 
+pub use answer_check::AnswerCheck;
 pub use embedder::{BagOfWords, Embedder};
 pub use speech_decoder::{EchoStt, SpeechDecoder};
 pub use speech_synth::{SineSynth, SpeechSynth};

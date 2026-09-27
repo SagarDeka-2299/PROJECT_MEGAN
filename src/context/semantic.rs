@@ -1,11 +1,12 @@
 //! # `context::semantic` — the brain's semantic cache
 //!
-//! Answers prepared ahead of time, looked up by *meaning*: a question is
-//! embedded and compared (cosine) with the cached questions; at or above
-//! `semantic_cache_threshold` the cached answer is spoken and the LLM call
-//! is skipped. An external, slow "observer" brain fills it — it watches the
-//! conversation and caches the answers to questions it expects — through the
-//! session's `Director`.
+//! Answers prepared ahead of time, looked up by *meaning*: the user's query is
+//! embedded and compared (cosine) with the cached questions. A match at or
+//! above `semantic_cache_threshold` is a candidate; system 1
+//! ([`AnswerCheck`](crate::traits::AnswerCheck)) then decides whether it is
+//! delivered as it is or given to the LLM as context. An external, slow brain
+//! fills the cache — it watches the conversation and prepares the answers to
+//! questions it expects — through the session's `Director`.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -78,8 +79,8 @@ impl SemanticCache {
         self.entries().clear();
     }
 
-    /// The best cached answer to `query`, with its score; `hit` only at or
-    /// above the threshold. `Ok(None)` when the cache is empty.
+    /// The best cached answer to `query`, and whether it is a candidate (at
+    /// or above the threshold). `Ok(None)` when the cache is empty.
     pub async fn recall(&self, query: &str) -> anyhow::Result<Option<(Hit, bool)>> {
         if self.is_empty() {
             return Ok(None);

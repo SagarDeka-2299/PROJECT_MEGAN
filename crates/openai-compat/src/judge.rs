@@ -1,11 +1,12 @@
-//! Turn judge (system 1) — a small, fast model over `POST /chat/completions`
-//! answering in JSON: is the user done, and if not, which backchannel (from a
-//! fixed list the session voices ahead of time) fits while they go on?
+//! System 1 — a small, fast model over `POST /chat/completions` answering in
+//! JSON. Two jobs: the **turn judge** (is the user done, and if not, which
+//! backchannel from a fixed list fits) and the **answer check** (may a cached
+//! answer be spoken as it is, or should it only inform the LLM?).
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use vesper::error::transient;
-use vesper::traits::{ChatPrompt, TurnJudge, TurnVerdict};
+use vesper::traits::{AnswerCheck, ChatPrompt, TurnJudge, TurnVerdict};
 
 use crate::endpoint::{send, transcript, Endpoint, OPENAI_BASE_URL};
 use crate::llm::Msg;
@@ -95,24 +96,36 @@ struct Ruling {
     filler: Option<String>,
 }
 
-#[async_trait]
-impl TurnJudge for OpenAiJudge {
-    async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict> {
-        let convo = transcript(history);
-        let ask = format!(
-            "Conversation so far:\n{}\n\nThe user's words up to the pause: \"{user_said}\"",
-            if convo.is_empty() { "(none)" } else { convo.as_str() }
-        );
+const CHECK_INSTRUCTIONS: &str = "You check a prepared answer for a voice assistant. An answer was prepared \
+earlier for a question similar to what the user just asked. Decide whether it answers exactly what the user \
+asked now and is still right in this conversation — not a different question, detail, time, place or person. \
+Reply with JSON only: {\"use\": true|false}.";
+
+impl OpenAiJudge {
+    /// One small, deterministic chat call; the reply's text.
+    async fn ask(&self, task: &str, system: &str, user: &str) -> anyhow::Result<String> {
         let body = Request {
             model: &self.endpoint.model,
-            messages: [Msg { role: "system", content: &self.instructions }, Msg { role: "user", content: &ask }],
+            messages: [Msg { role: "system", content: system }, Msg { role: "user", content: user }],
             temperature: 0.0,
             max_tokens: 60,
         };
-        let resp = send("turn judge", self.endpoint.post(&self.client, "chat/completions").json(&body)).await?;
+        let resp = send(task, self.endpoint.post(&self.client, "chat/completions").json(&body)).await?;
         let resp: Response = resp.json().await.map_err(|e| transient(e.without_url()))?;
-        let text = resp.choices.into_iter().next().and_then(|c| c.message.content).unwrap_or_default();
-        parse(&text, &self.fillers)
+        Ok(resp.choices.into_iter().next().and_then(|c| c.message.content).unwrap_or_default())
+    }
+}
+
+fn conversation(history: &ChatPrompt) -> String {
+    let convo = transcript(history);
+    if convo.is_empty() { "(none)".into() } else { convo }
+}
+
+#[async_trait]
+impl TurnJudge for OpenAiJudge {
+    async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict> {
+        let ask = format!("Conversation so far:\n{}\n\nThe user's words up to the pause: \"{user_said}\"", conversation(history));
+        parse(&self.ask("turn judge", &self.instructions, &ask).await?, &self.fillers)
     }
 
     fn fillers(&self) -> Vec<String> {
@@ -120,15 +133,38 @@ impl TurnJudge for OpenAiJudge {
     }
 }
 
+/// System 1's other call: may a cached answer be spoken as it is?
+#[async_trait]
+impl AnswerCheck for OpenAiJudge {
+    async fn fits(&self, history: &ChatPrompt, user_said: &str, question: &str, answer: &str) -> anyhow::Result<bool> {
+        let ask = format!(
+            "Conversation so far:\n{}\n\nThe user asked: \"{user_said}\"\nPrepared for: \"{question}\"\nPrepared answer: \"{answer}\"",
+            conversation(history)
+        );
+        let text = self.ask("answer check", CHECK_INSTRUCTIONS, &ask).await?;
+        let json = json_object(&text).ok_or_else(|| anyhow::anyhow!("answer check returned no JSON: {text:?}"))?;
+        #[derive(Deserialize)]
+        struct Use {
+            #[serde(rename = "use")]
+            ok: bool,
+        }
+        Ok(serde_json::from_str::<Use>(json).map_err(|e| anyhow::anyhow!("answer check returned bad JSON ({e}): {json}"))?.ok)
+    }
+}
+
+/// The outermost `{…}` of a model reply (prose or code fences around it are fine).
+fn json_object(text: &str) -> Option<&str> {
+    match (text.find('{'), text.rfind('}')) {
+        (Some(s), Some(e)) if s < e => Some(&text[s..=e]),
+        _ => None,
+    }
+}
+
 /// Read the JSON verdict, tolerating prose or code fences around it. A filler
 /// is kept only for an incomplete turn and only if it is one of `allowed`
 /// (returned in its listed spelling, so it matches the pre-voiced audio).
 fn parse(text: &str, allowed: &[String]) -> anyhow::Result<TurnVerdict> {
-    let (start, end) = (text.find('{'), text.rfind('}'));
-    let json = match (start, end) {
-        (Some(s), Some(e)) if s < e => &text[s..=e],
-        _ => anyhow::bail!("turn judge returned no JSON: {text:?}"),
-    };
+    let Some(json) = json_object(text) else { anyhow::bail!("turn judge returned no JSON: {text:?}") };
     let r: Ruling = serde_json::from_str(json).map_err(|e| anyhow::anyhow!("turn judge returned bad JSON ({e}): {json}"))?;
     let filler = r
         .filler

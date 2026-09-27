@@ -77,7 +77,8 @@ pub struct Spec {
     pub judge_timeout_ms: u64,
     /// Embedding call deadline (semantic cache); a slow lookup is a miss.
     pub embed_timeout_ms: u64,
-    /// Cosine similarity at which a cached answer is used instead of the LLM.
+    /// Cosine similarity at which a cached answer becomes a candidate for
+    /// system 1 (as-is or as context).
     pub semantic_cache_threshold: f32,
     /// Extra attempts for a transient failure (per provider).
     pub retry_attempts: u32,
@@ -132,7 +133,7 @@ impl Default for Spec {
             tts_timeout_ms: 10_000,
             judge_timeout_ms: 1_500,
             embed_timeout_ms: 1_000,
-            semantic_cache_threshold: 0.62,
+            semantic_cache_threshold: 0.5,
             retry_attempts: 1,
             retry_backoff_ms: 150,
             provider_cooldown_ms: 30_000,

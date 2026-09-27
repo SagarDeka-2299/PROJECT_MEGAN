@@ -36,6 +36,7 @@
 //!         tts: vec![Arc::new(SineSynth::default())],
 //!         turn_judge: None,
 //!         embedder: None,
+//!         answer_check: None,
 //!     };
 //!     let (session, mut io) = NexusSession::awaken(Spec::default(), backends, context)?;
 //!     io.input_tx.send(vec![0u8; 640]).await?;          // mic PCM in
@@ -63,6 +64,6 @@ pub mod traits;
 
 pub use config::Spec;
 pub use error::{Fault, VesperResult};
-pub use events::{GatePath, Phase, SessionEvent, SessionEventRx};
+pub use events::{CacheRoute, GatePath, Phase, SessionEvent, SessionEventRx};
 pub use observe::{Observer, Snapshot, Stamped};
 pub use session::{Backends, Director, Insert, InsertKind, NexusSession, SessionIo};

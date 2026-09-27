@@ -35,8 +35,8 @@ use tracing::{info, warn};
 
 use crate::audio::Clause;
 use crate::context::{ContextEngine, SemanticCache, TurnRecord};
-use crate::events::{Phase, SessionEvent};
-use crate::resilience::Llm;
+use crate::events::{CacheRoute, Phase, SessionEvent};
+use crate::resilience::{Check, Llm};
 use crate::session::{Insert, InsertKind};
 use crate::stages::ledger::Ledger;
 use crate::stages::scribe::QuerySlot;
@@ -76,6 +76,8 @@ pub struct OracleIo {
     pub inserts: Shared<mpsc::Receiver<Insert>>,
     /// Answers prepared by an external brain, looked up by meaning.
     pub cache: Option<Arc<SemanticCache>>,
+    /// System 1's verdict on a cached answer: as-is or as context.
+    pub check: Arc<Check>,
 }
 
 /// What a live turn is delivering.
@@ -241,7 +243,7 @@ async fn start(
     let ledger = Arc::new(Ledger::default());
     let (sentence_tx, sentences) = mpsc::channel(ctx.spec.text_queue_capacity);
     let llm_turn = |query: String, note: Option<String>, cache: Option<Arc<SemanticCache>>| {
-        let brain = Brain { ctx: ctx.clone(), llm: llm.clone(), context: context.clone(), cache };
+        let brain = Brain { ctx: ctx.clone(), llm: llm.clone(), context: context.clone(), cache, check: io.check.clone() };
         Owned(tokio::spawn(think(brain, query, note, sentence_tx.clone(), ledger.clone())))
     };
     let (what, body, task) = match next {
@@ -375,46 +377,65 @@ struct Brain {
     llm: Arc<Llm>,
     context: ContextEngine,
     cache: Option<Arc<SemanticCache>>,
+    check: Arc<Check>,
 }
 
-/// The brain's turn: a cached answer if the semantic cache knows one,
-/// otherwise compose → stream the LLM → split sentences → Chorus queue.
-/// The cache lookup runs alongside composing and opening the LLM stream, so
-/// a miss costs no extra latency; a hit drops the stream unread.
+/// The brain's turn: context → semantic cache → system 1 → text queue.
+///
+/// - no cached answer close enough → the LLM answers on its own;
+/// - a candidate → system 1 decides: **as-is** (spoken verbatim, no LLM) or
+///   **as context** (the LLM answers, knowing it). The LLM stream is opened
+///   with the candidate while system 1 decides, so "as context" costs no
+///   extra latency; "as-is" drops the stream unread.
 async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: mpsc::Sender<String>, ledger: Arc<Ledger>) -> anyhow::Result<()> {
-    let Brain { ctx, llm, context, cache } = brain;
-    let lookup = async {
-        let cache = cache.as_ref()?;
-        match cache.recall(&query).await {
-            Ok(found) => found,
-            Err(e) => {
-                warn!(target: "oracle", "semantic cache lookup failed: {e:#}");
-                None
+    let Brain { ctx, llm, context, cache, check } = brain;
+    let found = match &cache {
+        Some(cache) => cache.recall(&query).await.unwrap_or_else(|e| {
+            warn!(target: "oracle", "semantic cache lookup failed: {e:#}");
+            None
+        }),
+        None => None,
+    };
+    let open = |prepared: Option<String>| {
+        let (llm, context, query, note) = (llm.clone(), context.clone(), query.clone(), note.clone());
+        async move {
+            let mut prompt = context.compose(&query).await;
+            for extra in [note, prepared].into_iter().flatten() {
+                prompt.system.push_str("\n\n");
+                prompt.system.push_str(&extra);
             }
+            llm.generate(&prompt).await
         }
     };
-    let open = async {
-        let mut prompt = context.compose(&query).await;
-        if let Some(note) = note {
-            prompt.system.push_str("\n\n");
-            prompt.system.push_str(&note);
-        }
-        llm.generate(&prompt).await
-    };
-    let (found, stream) = tokio::join!(lookup, open);
-    if let Some((best, hit)) = found {
-        ctx.events.emit(SessionEvent::CacheLookup { score: best.score, question: hit.then(|| best.question.clone()) });
-        if hit {
-            info!(target: "oracle", question = %best.question, score = best.score, "📚 answered from the semantic cache");
-            let mut clause = Clause::new(ctx.spec.str_accumulator_min_len, ctx.spec.str_accumulator_max_len);
-            for sentence in clause.push(&best.answer).into_iter().chain(clause.flush()) {
-                if !send(&ctx, &sentence_tx, &ledger, sentence).await {
-                    break;
+    let stream = match found {
+        Some((hit, true)) => {
+            let prepared = format!(
+                "Prepared answer to a similar question (\"{}\"): \"{}\". Use it if it answers the user; otherwise answer normally.",
+                hit.question, hit.answer
+            );
+            let verdict = async { check.fits(&context.history().await, &query, &hit.question, &hit.answer).await };
+            let (as_is, stream) = tokio::join!(verdict, open(Some(prepared)));
+            let route = if as_is { CacheRoute::AsIs } else { CacheRoute::AsContext };
+            ctx.events.emit(SessionEvent::CacheLookup { score: hit.score, question: Some(hit.question.clone()), route });
+            if as_is {
+                info!(target: "oracle", question = %hit.question, score = hit.score, "📚 cached answer delivered as it is");
+                let mut clause = Clause::new(ctx.spec.str_accumulator_min_len, ctx.spec.str_accumulator_max_len);
+                for sentence in clause.push(&hit.answer).into_iter().chain(clause.flush()) {
+                    if !send(&ctx, &sentence_tx, &ledger, sentence).await {
+                        break;
+                    }
                 }
+                return Ok(());
             }
-            return Ok(());
+            stream
         }
-    }
+        found => {
+            if let Some((best, _)) = found {
+                ctx.events.emit(SessionEvent::CacheLookup { score: best.score, question: None, route: CacheRoute::Miss });
+            }
+            open(None).await
+        }
+    };
     let mut stream = stream?;
     ctx.events.emit(SessionEvent::LlmStreaming(true));
     let mut clause = Clause::new(ctx.spec.str_accumulator_min_len, ctx.spec.str_accumulator_max_len);

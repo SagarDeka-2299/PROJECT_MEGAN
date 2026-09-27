@@ -26,7 +26,7 @@ use crate::context::ContextEngine;
 use crate::error::{Fault, VesperResult};
 use crate::events::{Events, Phase, SessionEvent, SessionEventRx};
 use crate::interrupt::Halt;
-use crate::resilience::{Judge, Llm, Stt, Tts, Vad};
+use crate::resilience::{Check, Judge, Llm, Stt, Tts, Vad};
 use crate::session::director::{Director, Insert};
 use crate::session::supervisor::{supervise, StageFn};
 use crate::stages::{
@@ -39,7 +39,7 @@ use crate::stages::{
     shared, Ctx, Heartbeat, Shared,
 };
 use crate::context::SemanticCache;
-use crate::traits::{Embedder, SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
+use crate::traits::{AnswerCheck, Embedder, SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
 
 /// Every injected backend. Multi-provider slots are in priority order: the
 /// first is primary, the rest are runtime fallbacks.
@@ -54,6 +54,9 @@ pub struct Backends {
     /// Optional embedder: enables the brain's semantic cache (filled by an
     /// external agent through the `Director`).
     pub embedder: Option<Arc<dyn Embedder>>,
+    /// Optional system-1 check of a cached answer: as-is or as context.
+    /// Without one, cached answers only ever reach the LLM as context.
+    pub answer_check: Option<Arc<dyn AnswerCheck>>,
 }
 
 /// The consumer's side of a running session.
@@ -156,6 +159,7 @@ struct Bus {
     tts: Arc<Tts>,
     context: ContextEngine,
     cache: Option<Arc<SemanticCache>>,
+    check: Arc<Check>,
     // Queues, in pipeline order.
     input_tx: mpsc::Sender<Vec<u8>>,
     input_rx: Shared<mpsc::Receiver<Vec<u8>>>,
@@ -198,6 +202,7 @@ impl Bus {
             tts,
             context,
             cache: backends.embedder.map(|e| Arc::new(SemanticCache::new(e, spec))),
+            check: Arc::new(Check::new(backends.answer_check, spec)),
             input_tx,
             input_rx: shared(input_rx),
             vad_tx,
@@ -240,6 +245,7 @@ impl Bus {
             turn_tx: self.turn_tx.clone(),
             inserts: self.insert_rx.clone(),
             cache: self.cache.clone(),
+            check: self.check.clone(),
         }
     }
 

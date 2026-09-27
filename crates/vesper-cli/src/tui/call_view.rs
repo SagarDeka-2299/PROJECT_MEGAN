@@ -29,7 +29,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use vesper::observe::Judgement;
-use vesper::{GatePath, InsertKind, Phase, Snapshot};
+use vesper::{CacheRoute, GatePath, InsertKind, Phase, Snapshot};
 
 use crate::history::{Speaker, TranscriptEntry};
 use crate::tui::app::App;
@@ -182,9 +182,11 @@ fn draw_pipeline(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot, now: u64
         Some(e) if fresh(e.t_ms) => (format!("ended · {}", match e.path { GatePath::Fast => "judge", GatePath::Slow => "silence" }), fg(SUCCESS)),
         _ => ("—".to_string(), idle),
     };
-    let cache_hit = snap.cache.last.as_ref().filter(|l| fresh(l.t_ms) && l.question.is_some());
-    let llm = if let Some(hit) = cache_hit {
-        (format!("cache hit · {:.2} · no LLM call", hit.score), fg(SUCCESS))
+    let cached = snap.cache.last.as_ref().filter(|l| fresh(l.t_ms));
+    let llm = if let Some(l) = cached.filter(|l| l.route == CacheRoute::AsIs) {
+        (format!("cached answer as-is · {:.2} · no LLM call", l.score), fg(SUCCESS))
+    } else if let Some(l) = cached.filter(|l| l.route == CacheRoute::AsContext && snap.llm.streaming) {
+        (format!("streaming · {} tok · cached answer as context ({:.2})", snap.llm.tokens, l.score), busy)
     } else if snap.llm.streaming {
         (format!("streaming · {} tok", snap.llm.tokens), busy)
     } else if snap.llm.tokens > 0 {

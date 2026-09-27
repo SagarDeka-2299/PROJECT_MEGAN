@@ -29,7 +29,7 @@ async fn next_kind(ws: &mut Ws, kind: &str) -> Value {
 fn session() -> (NexusSession, SessionIo) {
     let llm = Arc::new(EchoLlm);
     let context = ContextEngine::spawn(ContextConfig::default(), llm.clone()).unwrap();
-    let backends = Backends { vad: Arc::new(EnergyVad::default()), stt: vec![Arc::new(EchoStt)], llm: vec![llm], tts: vec![Arc::new(SineSynth::default())], turn_judge: None, embedder: None };
+    let backends = Backends { vad: Arc::new(EnergyVad::default()), stt: vec![Arc::new(EchoStt)], llm: vec![llm], tts: vec![Arc::new(SineSynth::default())], turn_judge: None, embedder: None, answer_check: None };
     NexusSession::awaken(Spec::default(), backends, context).unwrap()
 }
 

@@ -27,7 +27,7 @@ use crate::config::Spec;
 use crate::error::{is_transient, transient};
 use crate::events::{Events, SessionEvent};
 use crate::traits::{
-    ChatPrompt, SpeechDecoder, SpeechSynth, ThinkingEngine, TokenStream, TurnJudge, TurnVerdict,
+    AnswerCheck, ChatPrompt, SpeechDecoder, SpeechSynth, ThinkingEngine, TokenStream, TurnJudge, TurnVerdict,
     VoiceActivation,
 };
 
@@ -338,6 +338,30 @@ fn policy(spec: &Spec, timeout_ms: u64) -> CallPolicy {
         timeout: Spec::ms(timeout_ms),
         retries: spec.retry_attempts,
         backoff: Spec::ms(spec.retry_backoff_ms),
+    }
+}
+
+/// System 1's verdict on a cached answer, bounded by `judge_timeout_ms`.
+/// No checker, a failure or a timeout all mean "as context" (the safe way).
+pub struct Check {
+    inner: Option<Arc<dyn AnswerCheck>>,
+    timeout: Duration,
+}
+
+impl Check {
+    pub fn new(inner: Option<Arc<dyn AnswerCheck>>, spec: &Spec) -> Self {
+        Self { inner, timeout: Spec::ms(spec.judge_timeout_ms) }
+    }
+
+    pub async fn fits(&self, history: &ChatPrompt, user_said: &str, question: &str, answer: &str) -> bool {
+        let Some(check) = &self.inner else { return false };
+        match deadline(self.timeout, "answer check", check.fits(history, user_said, question, answer)).await {
+            Ok(fits) => fits,
+            Err(e) => {
+                tracing::warn!(target: "oracle", "answer check failed: {e:#}");
+                false
+            }
+        }
     }
 }
 

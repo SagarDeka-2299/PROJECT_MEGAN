@@ -52,7 +52,7 @@ struct Rig {
 }
 
 fn start(stt: Arc<dyn SpeechDecoder>, llm: Vec<Arc<dyn ThinkingEngine>>, tts: Arc<dyn SpeechSynth>, spec: Spec) -> Rig {
-    start_with(Backends { vad: Arc::new(EnergyVad::default()), stt: vec![stt], llm, tts: vec![tts], turn_judge: None, embedder: None }, spec)
+    start_with(Backends { vad: Arc::new(EnergyVad::default()), stt: vec![stt], llm, tts: vec![tts], turn_judge: None, embedder: None, answer_check: None }, spec)
 }
 
 fn start_with(backends: Backends, spec: Spec) -> Rig {
@@ -235,7 +235,7 @@ async fn false_start_restores_the_query_and_merges_the_continuation() {
 #[tokio::test]
 async fn invalid_config_is_rejected_before_anything_starts() {
     let memory = ContextEngine::spawn(ContextConfig::default(), Arc::new(EchoLlm)).unwrap();
-    let backends = Backends { vad: Arc::new(EnergyVad::default()), stt: vec![], llm: vec![Arc::new(EchoLlm)], tts: vec![Arc::new(SineSynth::default())], turn_judge: None, embedder: None };
+    let backends = Backends { vad: Arc::new(EnergyVad::default()), stt: vec![], llm: vec![Arc::new(EchoLlm)], tts: vec![Arc::new(SineSynth::default())], turn_judge: None, embedder: None, answer_check: None };
     assert!(NexusSession::awaken(Spec::default(), backends, memory).is_err());
     let s = Spec { text_queue_capacity: 0, ..Spec::default() };
     assert!(s.validate().is_err());
@@ -263,6 +263,7 @@ fn judged(words: &'static str, s: Spec) -> Rig {
             tts: vec![Arc::new(LongTone(0.1))],
             turn_judge: Some(Arc::new(Judge)),
             embedder: None,
+            answer_check: None,
         },
         s,
     )
@@ -401,31 +402,59 @@ async fn inserts_wait_while_the_user_speaks_and_the_user_goes_first() {
     rig.session.decommission().await;
 }
 
+/// An LLM that says whether a prepared answer reached it as context.
+struct Peek;
+#[async_trait]
+impl ThinkingEngine for Peek {
+    async fn generate(&self, prompt: &ChatPrompt) -> anyhow::Result<TokenStream> {
+        let seen = if prompt.system.contains("Prepared answer") { "LLM with context." } else { "LLM on its own." };
+        Ok(Box::pin(futures::stream::once(async move { Ok(seen.to_string()) })))
+    }
+}
+
+/// System 1 approving cached answers that mention Paris.
+struct Approve;
+#[async_trait]
+impl AnswerCheck for Approve {
+    async fn fits(&self, _: &ChatPrompt, _: &str, _: &str, answer: &str) -> anyhow::Result<bool> {
+        Ok(answer.contains("Paris"))
+    }
+}
+
+async fn ask(rig: &mut Rig) -> (Vec<String>, Vec<vesper::CacheRoute>) {
+    say(&rig.io, 300).await;
+    let (events, _) = run_for(rig, Duration::from_millis(1_500)).await;
+    let spoken = events.iter().filter_map(|e| match e { SessionEvent::AssistantSentence(s) => Some(s.clone()), _ => None }).collect();
+    let routes = events.iter().filter_map(|e| match e { SessionEvent::CacheLookup { route, .. } => Some(*route), _ => None }).collect();
+    (spoken, routes)
+}
+
 #[tokio::test]
-async fn a_cached_answer_skips_the_llm_and_a_miss_does_not() {
-    let llm = Arc::new(SlowLlm(AtomicU32::new(1))); // echoes the query: "You said: …"
+async fn system_one_routes_a_cached_answer_as_is_or_as_context() {
     let backends = Backends {
         vad: Arc::new(EnergyVad::default()),
         stt: vec![Arc::new(Words("what is the capital of france"))],
-        llm: vec![llm],
+        llm: vec![Arc::new(Peek)],
         tts: vec![Arc::new(LongTone(0.1))],
         turn_judge: None,
         embedder: Some(Arc::new(BagOfWords)),
+        answer_check: Some(Arc::new(Approve)),
     };
     let mut rig = start_with(backends, spec());
-    rig.io.director.cache_answer("the capital of france is what", "Paris is the capital of France.").await.unwrap();
-    say(&rig.io, 300).await;
-    let (events, bytes) = run_for(&mut rig, Duration::from_millis(1_500)).await;
-    let spoken: Vec<&String> = events.iter().filter_map(|e| match e { SessionEvent::AssistantSentence(s) => Some(s), _ => None }).collect();
-    assert_eq!(spoken, ["Paris is the capital of France."], "the cached answer, not the LLM's");
-    assert!(events.iter().any(|e| matches!(e, SessionEvent::CacheLookup { question: Some(_), .. })));
-    assert!(bytes > 0);
+    let director = rig.io.director.clone();
 
-    rig.io.director.clear_cache().unwrap();
-    rig.io.director.cache_answer("how tall is mount everest", "About 8,849 metres.").await.unwrap();
-    say(&rig.io, 300).await;
-    let (events, _) = run_for(&mut rig, Duration::from_millis(1_500)).await;
-    assert!(events.iter().any(|e| matches!(e, SessionEvent::CacheLookup { question: None, .. })), "an unrelated question misses");
-    assert!(events.iter().any(|e| matches!(e, SessionEvent::AssistantSentence(s) if s.starts_with("You said"))), "a miss goes to the LLM");
+    // Approved by system 1: spoken as it is, no LLM.
+    director.cache_answer("the capital of france is what", "Paris is the capital of France.").await.unwrap();
+    assert_eq!(ask(&mut rig).await, (vec!["Paris is the capital of France.".into()], vec![vesper::CacheRoute::AsIs]));
+
+    // Rejected by system 1: the LLM answers, with the prepared answer as context.
+    director.clear_cache().unwrap();
+    director.cache_answer("the capital of france is what", "It was Lutetia in Roman times.").await.unwrap();
+    assert_eq!(ask(&mut rig).await, (vec!["LLM with context.".into()], vec![vesper::CacheRoute::AsContext]));
+
+    // Nothing close enough: the LLM on its own.
+    director.clear_cache().unwrap();
+    director.cache_answer("how tall is mount everest", "About 8,849 metres.").await.unwrap();
+    assert_eq!(ask(&mut rig).await, (vec!["LLM on its own.".into()], vec![vesper::CacheRoute::Miss]));
     rig.session.decommission().await;
 }

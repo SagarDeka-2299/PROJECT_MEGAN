@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use openai_compat::{EmbedConfig, JudgeConfig, LlmConfig, OpenAiEmbedder, OpenAiJudge, OpenAiLlm, OpenAiStt, OpenAiTts, SttConfig, TtsConfig};
 use vesper::session::Backends;
-use vesper::traits::{Embedder, EnergyVad, SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
+use vesper::traits::{AnswerCheck, Embedder, EnergyVad, SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
 
 use crate::app_config::{AppConfig, Route};
 
@@ -33,9 +33,12 @@ pub fn build(cfg: &AppConfig) -> anyhow::Result<Built> {
         s if s.provider.is_empty() => llm[0].clone(),
         s => build_llm(cfg, &s.provider, &s.model).context("llm.summarizer")?,
     };
-    let turn_judge = if cfg.judge.enabled { Some(build_judge(cfg)?) } else { None };
+    // System 1 (the judge's small model) also checks cached answers.
+    let system_one = if cfg.judge.enabled { Some(build_judge(cfg)?) } else { None };
     let embedder = if cfg.cache.enabled { Some(build_embedder(cfg)?) } else { None };
-    Ok(Built { summarizer, backends: Backends { vad: build_vad(cfg)?, stt, llm, tts, turn_judge, embedder } })
+    let answer_check = system_one.clone().filter(|_| embedder.is_some()).map(|j| j as Arc<dyn AnswerCheck>);
+    let turn_judge = system_one.map(|j| j as Arc<dyn TurnJudge>);
+    Ok(Built { summarizer, backends: Backends { vad: build_vad(cfg)?, stt, llm, tts, turn_judge, embedder, answer_check } })
 }
 
 /// Primary then fallbacks as `(provider, model, voice override)`.
@@ -81,7 +84,7 @@ fn build_tts(cfg: &AppConfig, provider: &str, model: &str, voice: &str) -> anyho
     Ok(Arc::new(OpenAiTts::new(&c)?))
 }
 
-fn build_judge(cfg: &AppConfig) -> anyhow::Result<Arc<dyn TurnJudge>> {
+fn build_judge(cfg: &AppConfig) -> anyhow::Result<Arc<OpenAiJudge>> {
     let j = &cfg.judge;
     let p = cfg.provider(&j.provider)?;
     let c = JudgeConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: j.model.clone(), fillers: j.fillers.clone() };

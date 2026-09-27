@@ -18,7 +18,7 @@ use std::time::Instant;
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 
-use crate::events::{GatePath, Phase, SessionEvent, SessionEventRx};
+use crate::events::{CacheRoute, GatePath, Phase, SessionEvent, SessionEventRx};
 use crate::session::InsertKind;
 
 /// An event with its time since the call started.
@@ -82,7 +82,10 @@ pub struct Agent {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Cache {
     pub entries: usize,
-    pub hits: u64,
+    /// Cached answers delivered as they were.
+    pub as_is: u64,
+    /// Cached answers given to the LLM as context.
+    pub as_context: u64,
     pub misses: u64,
     /// The latest lookup.
     pub last: Option<Lookup>,
@@ -92,8 +95,9 @@ pub struct Cache {
 pub struct Lookup {
     pub t_ms: u64,
     pub score: f32,
-    /// The cached question that answered it (a hit).
+    /// The cached question it matched.
     pub question: Option<String>,
+    pub route: CacheRoute,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -260,13 +264,13 @@ impl Snapshot {
                 self.tts.busy = false;
             }
             SessionEvent::AgentInterrupt => self.agent.interrupts += 1,
-            SessionEvent::CacheLookup { score, question } => {
-                if question.is_some() {
-                    self.cache.hits += 1;
-                } else {
-                    self.cache.misses += 1;
+            SessionEvent::CacheLookup { score, question, route } => {
+                match route {
+                    CacheRoute::AsIs => self.cache.as_is += 1,
+                    CacheRoute::AsContext => self.cache.as_context += 1,
+                    CacheRoute::Miss => self.cache.misses += 1,
                 }
-                self.cache.last = Some(Lookup { t_ms, score: *score, question: question.clone() });
+                self.cache.last = Some(Lookup { t_ms, score: *score, question: question.clone(), route: *route });
             }
             SessionEvent::CacheUpdated { entries } => self.cache.entries = *entries,
             SessionEvent::InsertQueued { .. } => self.agent.queued += 1,

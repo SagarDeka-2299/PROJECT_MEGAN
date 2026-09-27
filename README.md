@@ -80,11 +80,12 @@ mic PCM ─► frame ─► pulse ──────► scribe ─────�
      conversation from the context engine: *complete* → the brain starts now;
      *not complete* → its filler phrase goes to the **text queue** like any
      other phrase. A ruling counts only if the user said nothing newer meanwhile.
-4. **oracle** starts the turn as its own task. The **semantic cache** is
-   asked first (in parallel with opening the LLM stream, so a miss costs
-   nothing): an answer an external brain prepared for a question that *means*
-   the same is spoken without an LLM call. Otherwise it composes the prompt,
-   streams the LLM (system 2) and splits sentences with `Clause`. It settles when the
+4. **oracle** starts the turn as its own task: context engine ▸ **semantic
+   cache** ▸ brain. An answer an external brain prepared for a question that
+   *means* about the same is a candidate; **system 1** (the judge's model,
+   `AnswerCheck`) decides whether it is **delivered as it is** (straight to the
+   text queue, no LLM) or given to the LLM **as context**. No candidate: the
+   LLM (system 2) answers on its own, streamed and split with `Clause`. It settles when the
    turn **completes**, is **interrupted** (aborted within a teardown
    deadline), or the session dies.
 5. **chorus** synthesises sentences in order, coalescing short ones, and
@@ -181,9 +182,11 @@ commands. With `control` on, a client drives the `Director`:
 ```
 
 The semantic cache needs `[cache] enabled = true` (embeddings over the
-OpenAI-compatible `/embeddings`). Its threshold is model-specific: with
-`text-embedding-3-small`, paraphrases score about 0.65–0.75 and
-related-but-different questions about 0.5, hence the default 0.62.
+OpenAI-compatible `/embeddings`); with the judge on, its model is the system 1
+that decides as-is vs as context (without it, cached answers only ever reach
+the LLM as context). `semantic_cache_threshold` (0.5) only admits candidates:
+with `text-embedding-3-small`, paraphrases score about 0.65–0.75 and
+related-but-different questions about 0.5, and system 1 sorts those out.
 
 Clients stay connected across calls. Transcripts are sensitive and control
 steers the conversation, so keep it on loopback.
@@ -279,6 +282,7 @@ let backends = Backends {
     tts: vec![Arc::new(SineSynth::default())],
     turn_judge: None,                              // Some(..) enables early end of turn + fillers
     embedder: None,                                // Some(..) enables the semantic answer cache
+    answer_check: None,                            // Some(..): system 1 may deliver cached answers as-is
 };
 let (session, mut io) = NexusSession::awaken(Spec::default(), backends, context)?;
 // io.input_tx  ← i16 LE mono mic PCM      io.output_rx → speaker PCM
