@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::info;
 
-use crate::audio::f32_to_i16_bytes;
+use crate::audio::{f32_to_i16_bytes, rms};
 use crate::events::{Phase, SessionEvent};
 use crate::stages::chorus::Segment;
 use crate::stages::{Ctx, Shared};
@@ -73,7 +73,7 @@ pub async fn echo_loop(ctx: Ctx, io: EchoIo) {
 
         for (i, piece) in seg.pcm.chunks(chunk).enumerate() {
             let due = start + Duration::from_secs_f64((i * chunk) as f64 / rate);
-            let bytes = f32_to_i16_bytes(piece);
+            let (bytes, level) = (f32_to_i16_bytes(piece), rms(piece));
             let n = bytes.len();
             tokio::select! {
                 biased;
@@ -85,7 +85,7 @@ pub async fn echo_loop(ctx: Ctx, io: EchoIo) {
                 } => if r.is_err() { return },
             }
             total += n as u64;
-            ctx.events.emit(SessionEvent::PlaybackQueued { bytes: n, total_so_far: total });
+            ctx.events.emit(SessionEvent::PlaybackQueued { bytes: n, total_so_far: total, level });
         }
     }
     info!(target: "echo", "🔇 Echo stopped");

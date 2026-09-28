@@ -41,6 +41,7 @@ use crate::session::{Insert, InsertKind};
 use crate::stages::ledger::Ledger;
 use crate::stages::scribe::QuerySlot;
 use crate::stages::{Ctx, Owned, Shared};
+use crate::traits::ChatPrompt;
 
 /// While an insert waits for the user to finish, re-check this often.
 const USER_POLL: Duration = Duration::from_millis(50);
@@ -380,7 +381,7 @@ struct Brain {
     check: Arc<Check>,
 }
 
-/// The brain's turn: context → semantic cache → system 1 → text queue.
+/// The brain's turn: context engine → semantic cache → system 1 → brain.
 ///
 /// - no cached answer close enough → the LLM answers on its own;
 /// - a candidate → system 1 decides: **as-is** (spoken verbatim, no LLM) or
@@ -389,6 +390,13 @@ struct Brain {
 ///   extra latency; "as-is" drops the stream unread.
 async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: mpsc::Sender<String>, ledger: Arc<Ledger>) -> anyhow::Result<()> {
     let Brain { ctx, llm, context, cache, check } = brain;
+    // 1. Context engine: this turn's prompt.
+    let mut prompt = context.compose(&query).await;
+    if let Some(note) = note {
+        prompt.system.push_str("\n\n");
+        prompt.system.push_str(&note);
+    }
+    // 2. Semantic cache: a prepared answer to a question that means the same?
     let found = match &cache {
         Some(cache) => cache.recall(&query).await.unwrap_or_else(|e| {
             warn!(target: "oracle", "semantic cache lookup failed: {e:#}");
@@ -396,25 +404,17 @@ async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: m
         }),
         None => None,
     };
-    let open = |prepared: Option<String>| {
-        let (llm, context, query, note) = (llm.clone(), context.clone(), query.clone(), note.clone());
-        async move {
-            let mut prompt = context.compose(&query).await;
-            for extra in [note, prepared].into_iter().flatten() {
-                prompt.system.push_str("\n\n");
-                prompt.system.push_str(&extra);
-            }
-            llm.generate(&prompt).await
-        }
-    };
+    // 3. System 1 routes a candidate; 4. otherwise the brain (system 2) answers.
     let stream = match found {
         Some((hit, true)) => {
-            let prepared = format!(
-                "Prepared answer to a similar question (\"{}\"): \"{}\". Use it if it answers the user; otherwise answer normally.",
+            let mut with_answer = prompt.clone();
+            with_answer.system.push_str(&format!(
+                "\n\nPrepared answer to a similar question (\"{}\"): \"{}\". Use it if it answers the user; otherwise answer normally.",
                 hit.question, hit.answer
-            );
-            let verdict = async { check.fits(&context.history().await, &query, &hit.question, &hit.answer).await };
-            let (as_is, stream) = tokio::join!(verdict, open(Some(prepared)));
+            ));
+            // The conversation before this query, for system 1.
+            let history = ChatPrompt { system: String::new(), messages: prompt.messages[..prompt.messages.len().saturating_sub(1)].to_vec() };
+            let (as_is, stream) = tokio::join!(check.fits(&history, &query, &hit.question, &hit.answer), llm.generate(&with_answer));
             let route = if as_is { CacheRoute::AsIs } else { CacheRoute::AsContext };
             ctx.events.emit(SessionEvent::CacheLookup { score: hit.score, question: Some(hit.question.clone()), route });
             if as_is {
@@ -433,7 +433,7 @@ async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: m
             if let Some((best, _)) = found {
                 ctx.events.emit(SessionEvent::CacheLookup { score: best.score, question: None, route: CacheRoute::Miss });
             }
-            open(None).await
+            llm.generate(&prompt).await
         }
     };
     let mut stream = stream?;

@@ -13,6 +13,8 @@
 //!                                             └─► snapshot() : latest Snapshot (watch)
 //! ```
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -21,9 +23,11 @@ use tokio::sync::{broadcast, watch};
 use crate::events::{CacheRoute, GatePath, Phase, SessionEvent, SessionEventRx};
 use crate::session::InsertKind;
 
-/// An event with its time since the call started.
+/// An event with its time since the call started and its position in the
+/// call's event sequence (to join [`Observer::recent`] with live events).
 #[derive(Debug, Clone, Serialize)]
 pub struct Stamped {
+    pub seq: u64,
     pub t_ms: u64,
     pub event: SessionEvent,
 }
@@ -179,6 +183,8 @@ pub struct Notice {
 #[derive(Debug, Clone, Default)]
 struct Marks {
     asr_started: Option<u64>,
+    /// The user's reply is still the one being generated (an insert ends it).
+    reply_llm: bool,
     user_stopped: Option<u64>,
     end_of_turn: Option<u64>,
 }
@@ -231,6 +237,7 @@ impl Snapshot {
                 self.end_of_turn = Some(EndOfTurn { t_ms, path: *path });
                 self.counters.turns += 1;
                 self.marks.end_of_turn = Some(t_ms);
+                self.marks.reply_llm = true;
                 self.latency = Latency { asr: self.latency.asr, turn_detect: since(self.marks.user_stopped, t_ms), ..Latency::default() };
                 self.user.said.clear();
                 self.reply.clear();
@@ -240,7 +247,7 @@ impl Snapshot {
             SessionEvent::LlmStreaming(on) => self.llm.streaming = *on,
             SessionEvent::LlmTokenCount(n) => self.llm.tokens = *n,
             SessionEvent::AssistantToken(tok) => {
-                if self.latency.llm_first_token.is_none() {
+                if self.latency.llm_first_token.is_none() && self.marks.reply_llm {
                     self.latency.llm_first_token = since(self.marks.end_of_turn, t_ms);
                 }
                 self.reply.push_str(tok);
@@ -275,6 +282,7 @@ impl Snapshot {
             SessionEvent::CacheUpdated { entries } => self.cache.entries = *entries,
             SessionEvent::InsertQueued { .. } => self.agent.queued += 1,
             SessionEvent::InsertStarted { kind, .. } => {
+                self.marks.reply_llm = false; // its tokens are not the user's reply
                 self.agent.queued = self.agent.queued.saturating_sub(1);
                 self.agent.active = Some(*kind);
                 if *kind == InsertKind::Event {
@@ -318,7 +326,11 @@ pub struct Observer {
     started: Instant,
     events: broadcast::Sender<Stamped>,
     snapshot: watch::Sender<Snapshot>,
+    recent: Arc<Mutex<VecDeque<Stamped>>>,
 }
+
+/// Lifecycle events kept for observers that join mid-call.
+const RECENT: usize = 2_000;
 
 /// Events a slow subscriber may fall behind by before it skips ahead.
 const BACKLOG: usize = 4096;
@@ -330,15 +342,33 @@ impl Observer {
         let started = Instant::now();
         let (events, _) = broadcast::channel(BACKLOG);
         let snapshot = watch::Sender::new(Snapshot::default());
-        let (tx, snap) = (events.clone(), snapshot.clone());
+        let recent: Arc<Mutex<VecDeque<Stamped>>> = Arc::default();
+        let (tx, snap, keep) = (events.clone(), snapshot.clone(), recent.clone());
         tokio::spawn(async move {
+            let mut seq = 0u64;
             while let Some(event) = rx.recv().await {
+                seq += 1;
                 let t_ms = started.elapsed().as_millis() as u64;
                 snap.send_modify(|s| s.apply(t_ms, &event));
-                let _ = tx.send(Stamped { t_ms, event });
+                let stamped = Stamped { seq, t_ms, event };
+                if !stamped.event.sheddable() {
+                    let mut keep = keep.lock().unwrap_or_else(|p| p.into_inner());
+                    if keep.len() == RECENT {
+                        keep.pop_front();
+                    }
+                    keep.push_back(stamped.clone());
+                }
+                let _ = tx.send(stamped);
             }
         });
-        Self { started, events, snapshot }
+        Self { started, events, snapshot, recent }
+    }
+
+    /// The call's lifecycle events so far (the last [`RECENT`]), for an
+    /// observer joining mid-call. Subscribe to [`Self::events`] *first*, then
+    /// skip live events whose `seq` is not above the last one here.
+    pub fn recent(&self) -> Vec<Stamped> {
+        self.recent.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect()
     }
 
     /// Every event from now on.
@@ -383,7 +413,7 @@ mod tests {
             (1_900, State(Phase::Thinking)),
             (2_300, AssistantToken("It's".into())),
             (2_600, State(Phase::Speaking)),
-            (2_650, PlaybackQueued { bytes: 640, total_so_far: 640 }),
+            (2_650, PlaybackQueued { bytes: 640, total_so_far: 640, level: 0.1 }),
         ]);
         let l = &s.latency;
         assert_eq!((l.asr, l.turn_detect, l.llm_first_token, l.first_audio, l.response), (Some(300), Some(900), Some(400), Some(750), Some(1_650)));
@@ -394,13 +424,25 @@ mod tests {
     }
 
     #[test]
+    fn an_inserted_events_tokens_are_not_the_turns_llm_latency() {
+        use SessionEvent::*;
+        use crate::session::InsertKind;
+        let s = fold(&[
+            (0, GateFired { path: GatePath::Slow }),
+            (300, InsertStarted { kind: InsertKind::Event, text: "taxi".into() }),
+            (900, AssistantToken("Your taxi".into())),
+        ]);
+        assert_eq!(s.latency.llm_first_token, None, "a cached answer made no LLM call for the turn");
+    }
+
+    #[test]
     fn filler_audio_is_not_reply_latency() {
         use SessionEvent::*;
         let s = fold(&[
             (0, VadFrame { is_speech: true, rms: 0.2 }),
             (500, VadFrame { is_speech: false, rms: 0.0 }),
             (900, TurnJudged { complete: false, filler: Some("Go on.".into()) }),
-            (950, PlaybackQueued { bytes: 640, total_so_far: 640 }),
+            (950, PlaybackQueued { bytes: 640, total_so_far: 640, level: 0.1 }),
         ]);
         assert_eq!(s.latency.first_audio, None);
         assert_eq!(s.counters.fillers, 1);

@@ -168,8 +168,13 @@ listen = "127.0.0.1:7878"      # ws://… — one JSON object per frame
 control = true                 # also accept Director commands
 ```
 
-Frames are tagged by `kind`: `idle`, `call_started`, `snapshot` (≤10 Hz),
-`event` (`{t_ms, event: {type, data}}`), `call_ended`, and `ack` / `error` for
+Open `http://127.0.0.1:7878/` for the **live dashboard**: the phase orb,
+both voices' waveforms, every pipeline stage, the conversation as it streams,
+per-turn latency, and (with `control`) buttons to interrupt, insert and cache.
+A page opened mid-call gets the conversation so far.
+
+Frames are tagged by `kind`: `hello` (`control`), `idle`, `call_started`, `snapshot` (≤10 Hz),
+`event` (`{seq, t_ms, event: {type, data}}`), `call_ended`, and `ack` / `error` for
 commands. With `control` on, a client drives the `Director`:
 
 ```json

@@ -1,0 +1,470 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VESPER · live</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Newsreader:opsz,wght@6..72,300;6..72,400&display=swap" rel="stylesheet">
+<style>
+/* ElevenLabs language: editorial off-white canvas, warm ink, light serif
+   display, pastel gradient orbs as the only colour, pill actions. */
+:root {
+  --canvas: #f5f5f5; --canvas-soft: #fafafa; --card: #ffffff; --strong: #f0efed;
+  --ink: #0c0a09; --ink-2: #292524; --body: #4e4e4e; --muted: #777169; --muted-soft: #a8a29e;
+  --hairline: #e7e5e4; --hairline-strong: #d6d3d1;
+  --mint: #a7e5d3; --peach: #f4c5a8; --lavender: #c8b8e0; --sky: #a8c8e8; --rose: #e8b8c4;
+  --error: #dc2626; --success: #16a34a;
+  --you: #6f9fcf; --vesper: #d9936b;
+  --display: 'Newsreader', 'Times New Roman', serif;
+  --sans: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, monospace;
+  --shadow: 0 1px 2px rgba(12,10,9,0.04), 0 8px 24px rgba(12,10,9,0.04);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #0c0a09; --canvas-soft: #110f0e; --card: #1c1917; --strong: #292524;
+    --ink: #fafaf9; --ink-2: #e7e5e4; --body: #c6c2bf; --muted: #a8a29e; --muted-soft: #78716c;
+    --hairline: #292524; --hairline-strong: #3a3431;
+    --shadow: 0 1px 2px rgba(0,0,0,0.3), 0 8px 24px rgba(0,0,0,0.25);
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--canvas); color: var(--ink); font: 400 15px/1.5 var(--sans); letter-spacing: 0.15px; -webkit-font-smoothing: antialiased; }
+button, input { font: inherit; color: inherit; }
+
+/* atmosphere: two slow pastel orbs behind everything */
+.atmos { position: fixed; inset: -20vmax; pointer-events: none; z-index: 0; filter: blur(80px); opacity: 0.55; }
+.atmos::before, .atmos::after { content: ''; position: absolute; border-radius: 50%; width: 55vmax; height: 55vmax; }
+.atmos::before { left: 5%; top: 0; background: radial-gradient(circle, var(--mint), transparent 65%); animation: drift 40s ease-in-out infinite alternate; }
+.atmos::after { right: 0; bottom: 5%; background: radial-gradient(circle, var(--lavender), transparent 65%); animation: drift 55s ease-in-out infinite alternate-reverse; }
+@media (prefers-color-scheme: dark) { .atmos { opacity: 0.12; } }
+@keyframes drift { to { transform: translate(8vmax, 6vmax) scale(1.1); } }
+
+.wrap { position: relative; z-index: 1; max-width: 1360px; margin: 0 auto; padding: 0 28px 48px; }
+header { display: flex; align-items: center; gap: 16px; height: 72px; }
+.brand { font: 300 30px/1 var(--display); letter-spacing: -0.3px; }
+.brand em { font-style: italic; color: var(--muted); font-size: 18px; margin-left: 10px; letter-spacing: 0; }
+.spacer { flex: 1; }
+.pill { display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; border-radius: 999px; background: var(--card); border: 1px solid var(--hairline); font: 500 13px/1 var(--sans); color: var(--body); box-shadow: var(--shadow); white-space: nowrap; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted-soft); }
+.dot.live { background: var(--success); box-shadow: 0 0 0 4px color-mix(in srgb, var(--success) 18%, transparent); animation: pulse 2s infinite; }
+.dot.err { background: var(--error); }
+@keyframes pulse { 50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--success) 6%, transparent); } }
+
+.grid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 20px; }
+.col { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.card { background: var(--card); border: 1px solid var(--hairline); border-radius: 16px; padding: 24px; box-shadow: var(--shadow); min-width: 0; }
+.eyebrow { font: 600 11.5px/1.4 var(--sans); letter-spacing: 0.96px; text-transform: uppercase; color: var(--muted); margin: 0 0 14px; display: flex; align-items: center; gap: 8px; }
+.eyebrow .aside { margin-left: auto; letter-spacing: 0.2px; text-transform: none; font-weight: 500; }
+
+/* hero: the orb */
+.hero { display: grid; grid-template-columns: 240px 1fr; gap: 28px; align-items: center; padding: 28px 32px; overflow: hidden; }
+.orb-wrap { width: 220px; height: 220px; display: grid; place-items: center; }
+.orb { --s: 1; width: 176px; height: 176px; border-radius: 50%; position: relative; transform: scale(var(--s)); transition: transform 90ms linear, filter 600ms ease;
+  background: conic-gradient(from var(--a, 0deg), var(--c1), var(--c2), var(--c3), var(--c4), var(--c1));
+  box-shadow: inset 0 0 40px rgba(255,255,255,0.55), 0 30px 60px -20px color-mix(in srgb, var(--c2) 70%, transparent); animation: spin 18s linear infinite; }
+.orb::after { content: ''; position: absolute; inset: 10%; border-radius: 50%; background: radial-gradient(circle at 35% 30%, rgba(255,255,255,0.85), rgba(255,255,255,0) 60%); filter: blur(6px); }
+@property --a { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+@keyframes spin { to { --a: 360deg; } }
+.orb[data-phase=listening] { --c1: var(--mint); --c2: var(--sky); --c3: var(--canvas-soft); --c4: var(--lavender); }
+.orb[data-phase=hearing_user] { --c1: var(--sky); --c2: var(--mint); --c3: var(--sky); --c4: var(--lavender); }
+.orb[data-phase=thinking] { --c1: var(--lavender); --c2: var(--rose); --c3: var(--sky); --c4: var(--lavender); animation-duration: 3s; }
+.orb[data-phase=speaking] { --c1: var(--peach); --c2: var(--rose); --c3: var(--mint); --c4: var(--peach); animation-duration: 8s; }
+.orb.offline { filter: grayscale(1) opacity(0.45); animation-play-state: paused; }
+.phase { font: 300 52px/1.05 var(--display); letter-spacing: -1.2px; margin: 0; }
+.sub { margin-top: 12px; color: var(--body); font-size: 16px; min-height: 24px; }
+.sub b { font-weight: 500; color: var(--ink-2); }
+.meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; background: var(--strong); color: var(--ink-2); font: 500 12.5px/1 var(--sans); white-space: nowrap; }
+.chip.soft { background: transparent; border: 1px solid var(--hairline); color: var(--muted); }
+.chip i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: 0.7; }
+
+/* waveforms */
+.waves { display: grid; grid-template-columns: 76px 1fr; row-gap: 10px; align-items: center; }
+.who { font: 500 13px/1.3 var(--sans); color: var(--ink-2); }
+.who small { display: block; font-weight: 400; color: var(--muted); font-size: 12px; }
+canvas.wave { width: 100%; height: 64px; display: block; }
+
+/* pipeline */
+.pipe { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+@media (min-width: 1360px) { .pipe { grid-template-columns: repeat(8, minmax(0, 1fr)); } }
+.stage { min-width: 0; padding: 12px 12px 10px; border-radius: 12px; border: 1px solid var(--hairline); background: var(--canvas-soft); transition: background 250ms, border-color 250ms, transform 250ms; }
+.stage .name { font: 500 12.5px/1.3 var(--sans); color: var(--ink-2); }
+.stage .state { font-size: 12px; color: var(--muted); margin-top: 4px; min-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stage.on { background: color-mix(in srgb, var(--hue, var(--sky)) 32%, var(--card)); border-color: color-mix(in srgb, var(--hue, var(--sky)) 70%, var(--hairline)); transform: translateY(-2px); }
+.stage.on .state { color: var(--ink-2); }
+
+/* conversation */
+.convo { display: flex; flex-direction: column; gap: 14px; height: 440px; overflow-y: auto; padding-right: 6px; scroll-behavior: smooth; }
+.msg { max-width: 92%; }
+.msg .who2 { font: 600 11px/1 var(--sans); letter-spacing: 0.9px; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; display: flex; gap: 8px; align-items: center; }
+.msg .body { padding: 12px 16px; border-radius: 16px; font-size: 15px; line-height: 1.55; color: var(--ink-2); white-space: pre-wrap; word-wrap: break-word; }
+.msg.you { align-self: flex-end; }
+.msg.you .who2 { justify-content: flex-end; }
+.msg.you .body { background: color-mix(in srgb, var(--sky) 38%, var(--card)); border-bottom-right-radius: 6px; }
+.msg.vesper .body { background: var(--strong); border-bottom-left-radius: 6px; }
+.msg.vesper.live .body::after { content: ''; display: inline-block; width: 7px; height: 15px; margin-left: 3px; vertical-align: -2px; background: var(--ink-2); animation: blink 1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+.msg .cut { color: var(--muted); font-size: 12.5px; margin-top: 6px; }
+.msg.agent { align-self: center; max-width: 100%; }
+.msg.agent .body { padding: 6px 12px; background: transparent; border: 1px dashed var(--hairline-strong); color: var(--muted); font-size: 13px; border-radius: 999px; }
+.tag { font: 500 11px/1 var(--sans); letter-spacing: 0.2px; text-transform: none; padding: 4px 8px; border-radius: 999px; background: color-mix(in srgb, var(--mint) 55%, var(--card)); color: var(--ink-2); }
+.empty { margin: auto; text-align: center; color: var(--muted); }
+.empty .big { font: 300 28px/1.2 var(--display); color: var(--ink-2); margin-bottom: 6px; }
+
+/* latency */
+.lat-top { display: flex; align-items: baseline; gap: 10px; }
+.lat-top .n { font: 300 56px/1 var(--display); letter-spacing: -1.5px; }
+.lat-top .u { color: var(--muted); }
+.lat-top .l { color: var(--muted); margin-left: auto; font-size: 13px; }
+.bars { margin-top: 18px; display: grid; gap: 10px; }
+.bar { display: grid; grid-template-columns: 96px 1fr 64px; align-items: center; gap: 10px; font-size: 13px; color: var(--body); }
+.bar .track { height: 8px; border-radius: 999px; background: var(--strong); overflow: hidden; }
+.bar .fill { height: 100%; width: 0; border-radius: 999px; transition: width 500ms cubic-bezier(.2,.7,.2,1); }
+.bar .v { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.hist { display: flex; align-items: flex-end; gap: 4px; height: 44px; margin-top: 18px; }
+.hist span { flex: 0 0 18px; border-radius: 4px 4px 2px 2px; background: linear-gradient(var(--lavender), var(--sky)); opacity: 0.9; }
+
+/* agent */
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.stat { padding: 12px; border-radius: 12px; background: var(--canvas-soft); border: 1px solid var(--hairline); }
+.stat .k { font-size: 12px; color: var(--muted); }
+.stat .n { font: 300 26px/1.1 var(--display); margin-top: 2px; font-variant-numeric: tabular-nums; }
+.controls { margin-top: 16px; display: grid; gap: 10px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; }
+.row input { flex: 1 1 180px; }
+.row input { min-width: 0; height: 40px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--hairline-strong); background: var(--card); outline: none; }
+.row input:focus { border-color: var(--ink-2); }
+.btn { height: 40px; padding: 0 18px; border-radius: 999px; border: 1px solid var(--ink-2); background: transparent; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background 150ms, color 150ms; }
+.btn:hover { background: var(--strong); }
+.btn.primary { background: var(--ink-2); color: var(--canvas); }
+.btn.primary:hover { background: var(--ink); }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.note { font-size: 12.5px; color: var(--muted); }
+
+/* event log */
+.log { font: 12px/1.6 var(--mono); color: var(--body); height: 180px; overflow-y: auto; }
+.log div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.log .t { color: var(--muted-soft); margin-right: 10px; }
+.log .ty { color: var(--ink-2); margin-right: 8px; }
+
+.toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 20px); opacity: 0; padding: 10px 16px; border-radius: 999px; background: var(--ink-2); color: var(--canvas); font-size: 13.5px; transition: all 250ms; z-index: 5; pointer-events: none; }
+.toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+@media (max-width: 1080px) { .grid { grid-template-columns: 1fr; } }
+@media (max-width: 640px) {
+  .wrap { padding: 0 16px 32px; }
+  .hero { grid-template-columns: 1fr; justify-items: center; text-align: center; padding: 24px 16px; }
+  .meta { justify-content: center; }
+  .phase { font-size: 40px; }
+  .pipe { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  header .pill.hide-sm { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="atmos" aria-hidden="true"></div>
+<div class="wrap">
+  <header>
+    <div class="brand">VESPER<em>live</em></div>
+    <div class="spacer"></div>
+    <span class="pill hide-sm" id="timer">00:00</span>
+    <span class="pill hide-sm" id="turns">0 turns</span>
+    <span class="pill"><span class="dot" id="dot"></span><span id="conn">connecting</span></span>
+  </header>
+
+  <div class="grid">
+    <div class="col">
+      <section class="card hero" aria-live="polite">
+        <div class="orb-wrap"><div class="orb offline" id="orb" data-phase="listening"></div></div>
+        <div>
+          <h1 class="phase" id="phase">Waiting for a call</h1>
+          <div class="sub" id="sub">Start a call in the VESPER app; this page follows it live.</div>
+          <div class="meta" id="meta"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <p class="eyebrow">Voices <span class="aside" id="levels"></span></p>
+        <div class="waves">
+          <div class="who">You<small id="youState">quiet</small></div><canvas class="wave" id="waveYou"></canvas>
+          <div class="who">VESPER<small id="vesState">quiet</small></div><canvas class="wave" id="waveVes"></canvas>
+        </div>
+      </section>
+
+      <section class="card">
+        <p class="eyebrow">Pipeline <span class="aside">context → cache → brain → speech</span></p>
+        <div class="pipe" id="pipe"></div>
+      </section>
+
+      <section class="card">
+        <p class="eyebrow">Latency <span class="aside">last turn · per turn below</span></p>
+        <div class="lat-top"><span class="n" id="latN">—</span><span class="u" id="latU"></span><span class="l">from you stopping to VESPER's first sound</span></div>
+        <div class="bars" id="bars"></div>
+        <div class="hist" id="hist" aria-label="response time per turn"></div>
+      </section>
+    </div>
+
+    <div class="col">
+      <section class="card">
+        <p class="eyebrow">Conversation <span class="aside" id="convoAside"></span></p>
+        <div class="convo" id="convo"><div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div></div>
+      </section>
+
+      <section class="card">
+        <p class="eyebrow">External agent <span class="aside" id="ctlState">observe only</span></p>
+        <div class="stats">
+          <div class="stat"><div class="k">queued</div><div class="n" id="sQueued">0</div></div>
+          <div class="stat"><div class="k">delivered</div><div class="n" id="sDelivered">0</div></div>
+          <div class="stat"><div class="k">interrupts</div><div class="n" id="sInterrupts">0</div></div>
+          <div class="stat"><div class="k">cached answers</div><div class="n" id="sCache">0</div></div>
+          <div class="stat"><div class="k">as-is · context</div><div class="n" id="sRoutes">0 · 0</div></div>
+          <div class="stat"><div class="k">fillers</div><div class="n" id="sFillers">0</div></div>
+        </div>
+        <div class="controls" id="controls">
+          <div class="row"><input id="txt" placeholder="An event, or words for VESPER to say" aria-label="Text for an event or speech"><button class="btn" data-op="insert_event">Insert event</button><button class="btn" data-op="insert_speech">Say it</button></div>
+          <div class="row"><input id="q" placeholder="Question the user may ask" aria-label="Question"><input id="a" placeholder="Prepared answer" aria-label="Prepared answer"><button class="btn" data-op="cache_answer">Cache</button></div>
+          <div class="row"><button class="btn primary" data-op="interrupt">Interrupt VESPER</button><button class="btn" data-op="insert_sound">Play a chime</button><span class="spacer"></span><button class="btn" data-op="clear_cache">Clear cache</button></div>
+          <div class="note" id="ctlNote"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <p class="eyebrow">Events <span class="aside" id="evCount">0</span></p>
+        <div class="log" id="log"></div>
+      </section>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+(() => {
+const $ = (id) => document.getElementById(id);
+const PHASES = { listening: 'Listening', hearing_user: 'Hearing you', thinking: 'Thinking', speaking: 'Speaking' };
+const STAGES = [
+  ['vad', 'VAD', 'var(--sky)'], ['asr', 'ASR', 'var(--sky)'], ['judge', 'Turn judge', 'var(--lavender)'],
+  ['context', 'Context', 'var(--mint)'], ['cache', 'Semantic cache', 'var(--mint)'], ['brain', 'Brain', 'var(--lavender)'],
+  ['tts', 'TTS', 'var(--peach)'], ['play', 'Playback', 'var(--peach)'],
+];
+const fmt = (ms) => ms == null ? '—' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`;
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// callStart: local clock at the call's t = 0 (from snapshots, so a late joiner shows the true call time).
+let snap = null, control = false, inCall = false, callStart = 0, lastEventAt = 0, events = 0;
+const now = () => performance.now();
+
+// ── pipeline chips ────────────────────────────────────────────────────────
+const pipe = $('pipe');
+pipe.innerHTML = STAGES.map(([id, name, hue]) =>
+  `<div class="stage" id="st-${id}" style="--hue:${hue}"><div class="name">${name}</div><div class="state" id="ss-${id}">idle</div></div>`).join('');
+const stage = (id, on, text) => { $('st-' + id).classList.toggle('on', !!on); $('ss-' + id).textContent = text; };
+let pulses = {}; // stage id → until (ms), for one-shot events
+const flash = (id, ms = 900) => { pulses[id] = now() + ms; };
+
+// ── waveforms: 1 sample / 40 ms, drawn every frame ───────────────────────
+const hist = { you: new Array(240).fill(0), ves: new Array(240).fill(0) };
+let lvlYou = 0, lvlVes = 0, vesAt = 0;
+setInterval(() => {
+  if (now() - vesAt > 120) lvlVes *= 0.5; // no playback events → falls to silence
+  hist.you.push(lvlYou); hist.you.shift();
+  hist.ves.push(lvlVes); hist.ves.shift();
+}, 40);
+function drawWave(canvas, data, color) {
+  const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== w * dpr) { canvas.width = w * dpr; canvas.height = h * dpr; }
+  const g = canvas.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  const n = Math.min(data.length, Math.floor(w / 4)), bw = w / n, mid = h / 2;
+  g.fillStyle = color;
+  for (let i = 0; i < n; i++) {
+    const v = Math.min(1, Math.sqrt((data[data.length - n + i] || 0) / 0.2));
+    const bh = Math.max(2, v * (h - 6));
+    const x = i * bw + bw * 0.2, r = Math.min(bw * 0.3, 2);
+    g.globalAlpha = 0.25 + 0.75 * (i / n);
+    g.beginPath(); g.roundRect(x, mid - bh / 2, bw * 0.6, bh, r); g.fill();
+  }
+}
+const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+function frame() {
+  drawWave($('waveYou'), hist.you, cssVar('--you'));
+  drawWave($('waveVes'), hist.ves, cssVar('--vesper'));
+  const orb = $('orb'), level = snap && snap.phase === 'speaking' ? lvlVes : lvlYou;
+  orb.style.setProperty('--s', (1 + Math.min(0.14, Math.sqrt(level / 0.2) * 0.14)).toFixed(3));
+  if (snap) renderStages();
+  if (inCall) { const s = Math.max(0, Math.floor((Date.now() - callStart) / 1000)); $('timer').textContent = `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ── conversation ─────────────────────────────────────────────────────────
+const convo = $('convo');
+let msgs = [], liveTokens = '', pendingTag = null;
+function last(kind) { const m = msgs[msgs.length - 1]; return m && m.kind === kind ? m : null; }
+function push(kind, text, extra = {}) { const m = { kind, text, ...extra }; msgs.push(m); return m; }
+function renderConvo() {
+  if (!msgs.length) return;
+  const nearBottom = convo.scrollHeight - convo.scrollTop - convo.clientHeight < 80;
+  convo.innerHTML = msgs.map((m, i) => {
+    if (m.kind === 'agent') return `<div class="msg agent"><div class="body">${esc(m.text)}</div></div>`;
+    const live = m.kind === 'vesper' && i === msgs.length - 1 && liveTokens;
+    const text = m.text + (live ? (m.text ? ' ' : '') + liveTokens : '');
+    const tag = m.tag ? `<span class="tag">${esc(m.tag)}</span>` : '';
+    return `<div class="msg ${m.kind}${live ? ' live' : ''}"><div class="who2">${m.kind === 'you' ? 'You' : 'VESPER'} ${tag}</div><div class="body">${esc(text)}</div>${m.cut ? '<div class="cut">interrupted — only the start was heard</div>' : ''}</div>`;
+  }).join('');
+  if (nearBottom) convo.scrollTop = convo.scrollHeight;
+  $('convoAside').textContent = `${msgs.filter((m) => m.kind === 'you').length} from you · ${msgs.filter((m) => m.kind === 'vesper').length} replies`;
+}
+
+// ── events ───────────────────────────────────────────────────────────────
+const log = $('log');
+const QUIET = new Set(['vad_frame', 'silence_countdown', 'playback_queued', 'assistant_token', 'llm_token_count']);
+function onEvent(t, ev) {
+  const { type, data } = ev; events++; lastEventAt = now();
+  switch (type) {
+    case 'vad_frame': lvlYou = data.is_speech ? data.rms : data.rms * 0.3; break;
+    case 'playback_queued': lvlVes = data.level; vesAt = now(); break;
+    case 'user_transcript': { const m = last('you'); if (m && !m.closed) m.text += ' ' + data; else push('you', data); flash('asr'); break; }
+    case 'gate_fired': { const m = last('you'); if (m) m.closed = true; flash('context', 1200); break; }
+    case 'cache_lookup': pendingTag = data.route === 'as_is' ? `cached answer · as-is ${data.score.toFixed(2)}` : data.route === 'as_context' ? `cache as context ${data.score.toFixed(2)}` : null; flash('cache', 1400); break;
+    case 'assistant_token': { if (!last('vesper') || last('vesper').done) push('vesper', '', takeTag()); liveTokens += data; break; }
+    case 'assistant_sentence': { let m = last('vesper'); if (!m || m.done) m = push('vesper', '', takeTag()); m.text = (m.text ? m.text + ' ' : '') + data.trim(); liveTokens = ''; break; }
+    case 'barge_in': { const m = last('vesper'); if (m) { m.cut = true; m.done = true; } liveTokens = ''; flash('vad', 1200); break; }
+    case 'insert_started': { const label = { event: `event · ${data.text}`, speech: 'inserted speech', sound: 'inserted sound' }[data.kind]; closeReply(); push('agent', `agent → ${label}`); break; }
+    case 'agent_interrupt': push('agent', 'agent → interrupt'); break;
+    case 'turn_judged': flash('judge', 1500); break;
+    case 'state': if (data === 'listening' || data === 'hearing_user') closeReply(); break;
+  }
+  if (!QUIET.has(type)) {
+    const row = document.createElement('div');
+    const d = data === null || data === undefined ? '' : typeof data === 'string' ? data : JSON.stringify(data);
+    row.innerHTML = `<span class="t">${(t / 1000).toFixed(1)}s</span><span class="ty">${type}</span>${esc(d)}`;
+    log.prepend(row); while (log.children.length > 80) log.lastChild.remove();
+  }
+  $('evCount').textContent = `${events} received`;
+  if (!QUIET.has(type) || type === 'assistant_token') renderConvo();
+}
+function takeTag() { const tag = pendingTag; pendingTag = null; return tag ? { tag } : {}; }
+function closeReply() { const m = last('vesper'); if (m) m.done = true; liveTokens = ''; }
+
+// ── snapshot → hero, stages, latency, agent ─────────────────────────────
+const latHist = [];
+function onSnapshot(s) {
+  const first = !snap; snap = s;
+  if (inCall) callStart = Date.now() - s.t_ms;
+  const phase = s.phase;
+  const orb = $('orb'); orb.dataset.phase = phase; orb.classList.toggle('offline', !inCall);
+  $('phase').textContent = inCall ? PHASES[phase] : 'Waiting for a call';
+  $('sub').innerHTML = inCall ? subline(s) : 'Start a call in the VESPER app; this page follows it live.';
+  $('turns').textContent = `${s.counters.turns} turn${s.counters.turns === 1 ? '' : 's'}`;
+  const meta = [];
+  if (s.end_of_turn) meta.push(`<span class="chip soft">last turn ended by ${s.end_of_turn.path === 'fast' ? 'the judge' : 'silence'}</span>`);
+  if (s.counters.barge_ins) meta.push(`<span class="chip soft">${s.counters.barge_ins} barge-in${s.counters.barge_ins === 1 ? '' : 's'}</span>`);
+  if (s.notice && s.t_ms - s.notice.t_ms < 8000) meta.push(`<span class="chip" style="color:${s.notice.error ? 'var(--error)' : 'var(--ink-2)'}"><i></i>${esc(s.notice.text)}</span>`);
+  $('meta').innerHTML = meta.join('');
+  // latency
+  const L = s.latency, parts = [['turn detect', L.turn_detect, 'var(--sky)'], ['ASR', L.asr, 'var(--mint)'], ['LLM first token', L.llm_first_token, 'var(--lavender)'], ['first audio', L.first_audio, 'var(--peach)']];
+  const max = Math.max(1, ...parts.map((p) => p[1] || 0));
+  $('bars').innerHTML = parts.map(([k, v, c]) => `<div class="bar"><span>${k}</span><div class="track"><div class="fill" style="width:${v ? Math.max(3, 100 * v / max) : 0}%;background:${c}"></div></div><span class="v">${fmt(v)}</span></div>`).join('');
+  if (L.response != null) {
+    const [n, u] = L.response < 1000 ? [L.response, 'ms'] : [(L.response / 1000).toFixed(2), 's'];
+    $('latN').textContent = n; $('latU').textContent = u;
+    if (latHist[latHist.length - 1] !== L.response) { latHist.push(L.response); if (latHist.length > 24) latHist.shift(); }
+  }
+  const hmax = Math.max(1, ...latHist);
+  $('hist').innerHTML = latHist.map((v) => `<span style="height:${Math.max(8, 100 * v / hmax)}%" title="${fmt(v)}"></span>`).join('');
+  // agent
+  $('sQueued').textContent = s.agent.queued; $('sDelivered').textContent = s.agent.delivered;
+  $('sInterrupts').textContent = s.agent.interrupts; $('sCache').textContent = s.cache.entries;
+  $('sRoutes').textContent = `${s.cache.as_is} · ${s.cache.as_context}`; $('sFillers').textContent = s.counters.fillers;
+  $('levels').textContent = s.user.speaking ? 'you are speaking' : '';
+  if (first) renderConvo();
+}
+function subline(s) {
+  const j = s.judge && s.t_ms - s.judge.t_ms < 4000 ? s.judge : null;
+  if (s.phase === 'hearing_user') {
+    if (j && j.outcome === 'not_done') return `Judge: <b>not done</b>${j.filler ? ` — said “${esc(j.filler)}”` : ''}. Go on.`;
+    if (!s.user.speaking && s.user.silence_left_ms != null) return `Pause — the turn ends in <b>${(s.user.silence_left_ms / 1000).toFixed(1)} s</b> unless the judge ends it first.`;
+    return s.user.said ? `“${esc(s.user.said.slice(-90))}”` : 'Listening to you…';
+  }
+  if (s.phase === 'thinking') {
+    const c = s.cache.last && s.t_ms - s.cache.last.t_ms < 3000 ? s.cache.last : null;
+    if (c && c.route === 'as_is') return `Answering from the <b>semantic cache</b> (${c.score.toFixed(2)}) — no LLM call.`;
+    return s.llm.streaming ? `Writing the reply — <b>${s.llm.tokens}</b> tokens so far.` : 'Composing the reply…';
+  }
+  if (s.phase === 'speaking') return s.agent.active ? `Delivering an inserted <b>${s.agent.active}</b>.` : `Speaking${s.tts.sentence ? ` — sentence <b>${s.tts.sentence}</b>` : ''}.`;
+  if (s.agent.queued) return `<b>${s.agent.queued}</b> insert${s.agent.queued === 1 ? '' : 's'} waiting for their turn.`;
+  return 'Say something — VESPER is listening.';
+}
+function renderStages() {
+  const s = snap, t = now(), pulse = (id) => (pulses[id] || 0) > t;
+  const ph = s.phase, cache = s.cache.last && s.t_ms - s.cache.last.t_ms < 3000 ? s.cache.last : null;
+  stage('vad', s.user.speaking || pulse('vad'), s.user.speaking ? 'speech' : 'silence');
+  stage('asr', s.asr.busy || pulse('asr'), s.asr.busy ? 'transcribing' : s.latency.asr != null ? `last ${fmt(s.latency.asr)}` : 'idle');
+  const j = s.judge && s.t_ms - s.judge.t_ms < 4000 ? s.judge : null;
+  stage('judge', !!j || pulse('judge'), j ? { complete: 'complete → reply', not_done: j.filler ? `not done · “${j.filler}”` : 'not done', failed: 'failed' }[j.outcome] : 'waiting');
+  stage('context', pulse('context'), pulse('context') ? 'composing' : 'idle');
+  stage('cache', pulse('cache'), cache ? { as_is: `as-is ${cache.score.toFixed(2)}`, as_context: `as context ${cache.score.toFixed(2)}`, miss: `miss ${cache.score.toFixed(2)}` }[cache.route] : `${s.cache.entries} prepared`);
+  stage('brain', s.llm.streaming, s.llm.streaming ? `${s.llm.tokens} tokens` : s.llm.tokens ? `done · ${s.llm.tokens}` : 'idle');
+  stage('tts', s.tts.busy, s.tts.busy ? `sentence ${s.tts.sentence}` : 'idle');
+  const playing = t - vesAt < 250 && lvlVes > 0.002;
+  stage('play', playing, playing ? 'playing' : 'idle');
+  $('vesState').textContent = playing ? 'speaking' : 'quiet';
+  $('youState').textContent = s.user.speaking ? 'speaking' : 'quiet';
+}
+
+// ── controls ─────────────────────────────────────────────────────────────
+let ws;
+function toast(text) { const el = $('toast'); el.textContent = text; el.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('show'), 2200); }
+function chime() {
+  const rate = 16000, n = rate * 0.45, buf = new Int16Array(n);
+  for (let i = 0; i < n; i++) { const env = Math.min(1, i / 400) * Math.exp(-i / (rate * 0.18)); buf[i] = Math.round(0.28 * 32767 * env * (Math.sin(2 * Math.PI * 880 * i / rate) + 0.5 * Math.sin(2 * Math.PI * 1320 * i / rate)) / 1.5); }
+  let bin = ''; const bytes = new Uint8Array(buf.buffer); for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+document.querySelectorAll('[data-op]').forEach((b) => b.addEventListener('click', () => {
+  const op = b.dataset.op, txt = $('txt').value.trim();
+  const cmd = { op };
+  if (op === 'insert_event' || op === 'insert_speech') { if (!txt) return toast('Type the event or the words first'); cmd.text = txt; }
+  if (op === 'cache_answer') { cmd.question = $('q').value.trim(); cmd.answer = $('a').value.trim(); if (!cmd.question || !cmd.answer) return toast('Give a question and its answer'); }
+  if (op === 'insert_sound') { cmd.pcm_base64 = chime(); cmd.sample_rate = 16000; }
+  if (!ws || ws.readyState !== 1) return toast('Not connected');
+  ws.send(JSON.stringify(cmd));
+}));
+function setControl(on) {
+  control = on;
+  document.querySelectorAll('[data-op]').forEach((b) => { b.disabled = !on || !inCall; });
+  $('ctlState').textContent = on ? (inCall ? 'control on' : 'control on · no call') : 'observe only';
+  $('ctlNote').textContent = on ? 'Inserts wait for the current answer and never talk over the user; interrupt first to take over now.' : 'Set [observe] control = true in the config to steer calls from here.';
+}
+
+// ── connection ───────────────────────────────────────────────────────────
+function status(text, cls) { $('conn').textContent = text; $('dot').className = 'dot ' + (cls || ''); }
+function connect(delay = 0) {
+  setTimeout(() => {
+    ws = new WebSocket(`ws://${location.host}/`);
+    ws.onopen = () => status('connected', 'live');
+    ws.onclose = () => { status('reconnecting', 'err'); inCall = false; setControl(control); connect(1200); };
+    ws.onmessage = (m) => {
+      const f = JSON.parse(m.data);
+      switch (f.kind) {
+        case 'hello': setControl(f.control); break;
+        case 'idle': inCall = false; status('no call yet', ''); setControl(control); if (snap) onSnapshot(snap); break;
+        case 'call_started': inCall = true; callStart = Date.now(); status('live call', 'live'); msgs = []; liveTokens = ''; latHist.length = 0; convo.innerHTML = ''; setControl(control); break;
+        case 'call_ended': inCall = false; status('call ended', ''); setControl(control); if (snap) onSnapshot(snap); break;
+        case 'snapshot': onSnapshot(f.snapshot); break;
+        case 'event': onEvent(f.t_ms, f.event); break;
+        case 'ack': toast({ interrupt: 'Interrupted', insert_event: 'Event queued', insert_speech: 'Speech queued', insert_sound: 'Chime queued', cache_answer: 'Answer cached', clear_cache: 'Cache cleared' }[f.op] || 'Done'); break;
+        case 'error': toast(f.message); break;
+      }
+    };
+  }, delay);
+}
+setControl(false);
+connect();
+})();
+</script>
+</body>
+</html>

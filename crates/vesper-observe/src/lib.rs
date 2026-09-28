@@ -1,18 +1,20 @@
-//! # `vesper-observe` — the session over WebSocket, for other platforms
+//! # `vesper-observe` — the agent bridge: the session over WebSocket
 //!
-//! **Observe** (always): watch live calls — a web dashboard, a notebook, a
-//! log shipper. **Control** (opt-in): an external agent steers the call
-//! through the session's [`Director`]. The host starts one [`Server`] and
-//! [`Server::attach`]es each call; clients stay connected across calls.
+//! **Observe** (always): watch live calls — the built-in web dashboard
+//! (`GET /` on the same port), a notebook, a log shipper. **Control**
+//! (opt-in): an external agent steers the call through the session's
+//! [`Director`]. The host starts one [`Server`] and [`Server::attach`]es each
+//! call; clients stay connected across calls.
 //!
 //! Server → client, one JSON object per text frame, tagged by `kind`:
 //!
 //! | `kind` | when | payload |
 //! |---|---|---|
+//! | `hello` | first, on connect | `control`: whether commands are accepted |
 //! | `idle` | on connect / after a call, while no call runs | — |
 //! | `call_started` | a call was attached | — |
 //! | `snapshot` | on attach, then at most every 100 ms while it changes | `snapshot`: [`vesper::Snapshot`] |
-//! | `event` | every session event | `t_ms`, `event`: `{type, data}` ([`vesper::SessionEvent`]) |
+//! | `event` | every session event (a late joiner first gets the call's lifecycle events so far) | `seq`, `t_ms`, `event`: `{type, data}` ([`vesper::SessionEvent`]) |
 //! | `call_ended` | the call was detached | — |
 //! | `ack` / `error` | the answer to a command | `op` / `message` |
 //!
@@ -37,6 +39,7 @@ use std::time::Duration;
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -47,9 +50,13 @@ use vesper::{Director, Observer, Snapshot, Stamped};
 /// Fastest snapshot rate per client.
 const SNAPSHOT_EVERY: Duration = Duration::from_millis(100);
 
+/// The live dashboard, served at `GET /`.
+const DASHBOARD: &str = include_str!("dashboard.html");
+
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Frame<'a> {
+    Hello { control: bool },
     Idle,
     CallStarted,
     Snapshot { snapshot: &'a Snapshot },
@@ -100,7 +107,7 @@ impl Server {
             while let Ok((stream, peer)) = listener.accept().await {
                 let calls = calls.subscribe();
                 tokio::spawn(async move {
-                    if let Err(e) = serve(stream, calls, control).await {
+                    if let Err(e) = route(stream, calls, control).await {
                         info!(target: "observe", %peer, "client left: {e:#}");
                     }
                 });
@@ -130,6 +137,27 @@ impl Drop for Server {
     }
 }
 
+/// A WebSocket upgrade goes to [`serve`]; any other request gets the
+/// dashboard page (`/`) or a 404.
+async fn route(mut stream: TcpStream, calls: watch::Receiver<Option<Call>>, control: bool) -> anyhow::Result<()> {
+    let mut head = [0u8; 4096];
+    let n = stream.peek(&mut head).await?;
+    let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+    if head.contains("upgrade: websocket") {
+        return serve(stream, calls, control).await;
+    }
+    let path = head.split_whitespace().nth(1).unwrap_or("/");
+    let (status, body) = if path == "/" || path.starts_with("/?") { ("200 OK", DASHBOARD) } else { ("404 Not Found", "not found") };
+    let mut discard = vec![0u8; n];
+    stream.read_exact(&mut discard).await?; // the request we peeked
+    let reply = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(reply.as_bytes()).await?;
+    Ok(stream.shutdown().await?)
+}
+
 fn text(frame: Frame) -> Message {
     Message::text(serde_json::to_string(&frame).unwrap_or_default())
 }
@@ -137,6 +165,7 @@ fn text(frame: Frame) -> Message {
 async fn serve(stream: TcpStream, mut calls: watch::Receiver<Option<Call>>, control: bool) -> anyhow::Result<()> {
     let ws = tokio_tungstenite::accept_async(stream).await?;
     let (mut tx, mut rx) = ws.split();
+    tx.send(text(Frame::Hello { control })).await?;
 
     loop {
         let Some(call) = calls.borrow_and_update().clone() else {
@@ -153,10 +182,16 @@ async fn serve(stream: TcpStream, mut calls: watch::Receiver<Option<Call>>, cont
             }
             continue;
         };
+        // Subscribe before reading the history, then skip what it already had.
         let (mut events, mut snapshot) = (call.observer.events(), call.observer.snapshot());
         tx.send(text(Frame::CallStarted)).await?;
         let first = snapshot.borrow_and_update().clone();
         tx.send(text(Frame::Snapshot { snapshot: &first })).await?;
+        let mut seen = 0;
+        for past in call.observer.recent() {
+            seen = past.seq;
+            tx.send(text(Frame::Event(&past))).await?;
+        }
         let mut tick = tokio::time::interval(SNAPSHOT_EVERY);
         loop {
             tokio::select! {
@@ -166,7 +201,8 @@ async fn serve(stream: TcpStream, mut calls: watch::Receiver<Option<Call>>, cont
                     break;
                 }
                 ev = events.recv() => match ev {
-                    Ok(stamped) => tx.send(text(Frame::Event(&stamped))).await?,
+                    Ok(stamped) if stamped.seq > seen => tx.send(text(Frame::Event(&stamped))).await?,
+                    Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => {} // unreachable: `call` holds a sender
                 },

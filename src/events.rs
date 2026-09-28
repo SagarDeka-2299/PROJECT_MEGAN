@@ -107,12 +107,13 @@ pub enum SessionEvent {
     TtsActive { sentence_idx: usize, chars: usize },
     /// `cached`: replayed from the phrase cache, no TTS call.
     TtsSynthesized { sentence_idx: usize, samples: usize, cached: bool },
-    PlaybackQueued { bytes: usize, total_so_far: u64 },
+    /// `level`: RMS of the chunk (for level meters and waveforms).
+    PlaybackQueued { bytes: usize, total_so_far: u64, level: f32 },
 }
 
 impl SessionEvent {
     /// High-rate telemetry that may be dropped under back-pressure.
-    fn sheddable(&self) -> bool {
+    pub(crate) fn sheddable(&self) -> bool {
         matches!(
             self,
             SessionEvent::VadFrame { .. }

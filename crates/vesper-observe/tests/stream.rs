@@ -41,6 +41,8 @@ async fn connect(server: &vesper_observe::Server) -> Ws {
 async fn a_client_sees_the_call_as_json_and_can_steer_it() {
     let server = vesper_observe::Server::bind("127.0.0.1:0", true).await.unwrap();
     let mut ws = connect(&server).await;
+    let hello = next(&mut ws).await;
+    assert_eq!((hello["kind"].as_str(), hello["control"].as_bool()), (Some("hello"), Some(true)));
     assert_eq!(next(&mut ws).await["kind"], "idle");
 
     let (session, io) = session();
@@ -74,5 +76,47 @@ async fn commands_are_refused_unless_control_is_on() {
     next_kind(&mut ws, "call_started").await;
     ws.send(Message::text(r#"{"op":"interrupt"}"#)).await.unwrap();
     assert!(next_kind(&mut ws, "error").await["message"].as_str().unwrap().contains("control is off"));
+    session.decommission().await;
+}
+
+#[tokio::test]
+async fn the_dashboard_page_is_served_on_the_same_port() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = vesper_observe::Server::bind("127.0.0.1:0", false).await.unwrap();
+    let get = |path: &'static str| {
+        let addr = server.local_addr();
+        async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+            let mut body = String::new();
+            s.read_to_string(&mut body).await.unwrap();
+            body
+        }
+    };
+    let page = get("/").await;
+    assert!(page.starts_with("HTTP/1.1 200 OK") && page.contains("<title>VESPER"), "{}", &page[..page.len().min(200)]);
+    assert!(get("/nope").await.starts_with("HTTP/1.1 404"));
+}
+
+#[tokio::test]
+async fn a_late_viewer_gets_the_conversation_so_far_exactly_once() {
+    let server = vesper_observe::Server::bind("127.0.0.1:0", false).await.unwrap();
+    let (events, rx) = vesper::events::Events::channel(64);
+    let (session, io) = session();
+    server.attach(Observer::spawn(rx), io.director);
+    events.emit(vesper::SessionEvent::UserTranscript("said before you came".into()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut ws = connect(&server).await;
+    next_kind(&mut ws, "call_started").await;
+    events.emit(vesper::SessionEvent::UserTranscript("said after".into()));
+    let mut said = vec![];
+    while said.len() < 2 {
+        let f = next_kind(&mut ws, "event").await;
+        if f["event"]["type"] == "user_transcript" {
+            said.push(f["event"]["data"].as_str().unwrap().to_string());
+        }
+    }
+    assert_eq!(said, ["said before you came", "said after"]);
     session.decommission().await;
 }
