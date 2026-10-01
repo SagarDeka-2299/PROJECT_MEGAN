@@ -1,31 +1,24 @@
 //! Terminal setup/teardown and the event loop.
 
 use std::io;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use tokio::sync::oneshot;
 
-use crate::session_runtime::SessionHandle;
+use crate::client;
 use crate::tui::app::{App, Screen};
 use crate::tui::{input, ui};
 
 /// Redraw at most this often; session telemetry arrives far faster.
 const FRAME: Duration = Duration::from_millis(33);
 
-pub async fn run(config_path: PathBuf) -> anyhow::Result<()> {
-    let mut app = App::new(config_path)?;
-    let listen = app.config.observe.listen.trim().to_string();
-    if !listen.is_empty() {
-        match vesper_observe::Server::bind(&listen, app.config.observe.control).await {
-            Ok(server) => app.observe = Some(server),
-            Err(e) => app.call_status_msg = format!("observe: cannot listen on {listen}: {e:#}"),
-        }
-    }
+pub async fn run() -> anyhow::Result<()> {
+    // Before the alternate screen, so "vesperd is not running" is readable.
+    let (daemon, hello, mut from_daemon) = client::connect().await?;
+    let mut app = App::new(daemon, hello)?;
 
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen)?;
@@ -40,7 +33,7 @@ pub async fn run(config_path: PathBuf) -> anyhow::Result<()> {
     let mut ticker = tokio::time::interval(FRAME);
     let mut last_draw = Instant::now() - FRAME;
 
-    // Every wake-up (key, event, tick) may change the screen; the frame
+    // Every wake-up (key, message, tick) may change the screen; the frame
     // budget alone throttles drawing.
     let result = loop {
         if last_draw.elapsed() >= FRAME {
@@ -58,13 +51,14 @@ pub async fn run(config_path: PathBuf) -> anyhow::Result<()> {
                 }
                 None => break Ok(()),
             },
-            Some(ev) = session_event(app.session_handle.as_mut()) => app.on_session_event(ev),
-            result = loading(app.loading_rx.as_mut()) => app.on_load_done(result),
+            msg = from_daemon.recv() => match msg {
+                Some(msg) => app.on_daemon(msg),
+                None => break Err(anyhow::anyhow!("lost the connection to vesperd")),
+            },
             _ = ticker.tick() => {
                 if app.screen == Screen::Loading {
                     app.loading_tick = app.loading_tick.wrapping_add(1);
                 }
-                app.tick_meters();
             }
         }
         if app.should_quit {
@@ -72,34 +66,15 @@ pub async fn run(config_path: PathBuf) -> anyhow::Result<()> {
         }
     };
 
-    if let Some(h) = app.session_handle.take() {
-        h.end().await;
-    }
+    app.save_config();
     restore_terminal();
     let _ = std::panic::take_hook(); // drop our hook along with the terminal
-    app.save_config();
+    // Let the writer flush a last config save before the runtime stops.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     result
 }
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
-}
-
-async fn session_event(handle: Option<&mut SessionHandle>) -> Option<vesper::SessionEvent> {
-    let Some(h) = handle else { return std::future::pending().await };
-    loop {
-        match h.events.recv().await {
-            Ok(stamped) => return Some(stamped.event),
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-        }
-    }
-}
-
-async fn loading(rx: Option<&mut oneshot::Receiver<anyhow::Result<SessionHandle>>>) -> anyhow::Result<SessionHandle> {
-    match rx {
-        Some(rx) => rx.await.unwrap_or_else(|_| Err(anyhow::anyhow!("session build task died"))),
-        None => std::future::pending().await,
-    }
 }

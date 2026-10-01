@@ -1,4 +1,4 @@
-//! Build-time setup for the `vesper` binary:
+//! Build-time setup for the `vesperd` binary:
 //!
 //! 1. **`cfg(vpio)`** — set when macOS VoiceProcessingIO is the echo canceller
 //!    (`aec-vpio` on macOS without `aec-webrtc`), so the source uses one short

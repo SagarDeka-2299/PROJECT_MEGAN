@@ -3,81 +3,29 @@ name        = "vesper-cli"
 version     = "0.1.0"
 edition     = "2021"
 rust-version.workspace = true
-description = "VESPER CLI binary — TUI for managing voice agent config + live calls"
+description = "VESPER's TUI: config + live calls, as a client of vesperd over a Unix socket"
 license     = "MIT"
-build       = "build.rs"
 
 [[bin]]
 name = "vesper"
 path = "src/main.rs"
 
-[build-dependencies]
-vesper-build = { path = "../vesper-build" }
-flate2 = "1"
-tar    = { workspace = true }
-zip    = { version = "0.6", default-features = false, features = ["deflate"] }
-
-[features]
-# Backends are fixed: Silero is the one embedded model (VAD); STT, the turn
-# judge, the LLM and TTS are OpenAI-compatible APIs chosen in config. Only the
-# echo canceller is a build-time choice:
-#
-#   aec-vpio   (default) — macOS VoiceProcessingIO audio unit: OS-native AEC +
-#              noise suppression, zero extra deps. No-op off macOS.
-#   aec-webrtc           — WebRTC AEC3 for the cpal backend (cross-platform;
-#              builds vendored C++ with meson + ninja). Wins over VPIO if both set.
-default    = ["aec-vpio"]
-aec-vpio   = []
-aec-webrtc = ["dep:webrtc-audio-processing"]
-
 [dependencies]
-vesper = { path = "../.." }
+vesper      = { path = "../.." }
+vesper-link = { path = "../vesper-link" }
 
-# Backends: the embedded VAD and every API task over the OpenAI-compatible standard.
-vad-silero    = { path = "../vad-silero" }
-openai-compat = { path = "../openai-compat" }
-
-# Streams each call's snapshot + events as JSON over WebSocket (`[observe] listen`).
-vesper-observe = { path = "../vesper-observe" }
-
-tokio              = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs"] }
-tokio-util         = { workspace = true, features = ["rt"] }
+tokio              = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 anyhow             = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-async-trait        = { workspace = true }
-futures            = { workspace = true }
-
-# Config / history (de)serialization
-serde      = { workspace = true }
-serde_json = { workspace = true }
-toml       = "0.8"
-
-# Microphone capture + speaker playback
-cpal = "0.15"
-
-# Lock-free SPSC rings between device callbacks and worker threads (real-time safe)
-rtrb = "0.4"
-
-# Acoustic echo cancellation — WebRTC AEC3 engine (opt-in via `aec-webrtc`).
-# `bundled` builds the vendored C++ (meson/ninja) so no system lib is needed.
-webrtc-audio-processing = { version = "2.1", features = ["bundled"], optional = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+toml               = "0.8"
+dirs               = { workspace = true }
 
 # TUI
 ratatui    = "0.29"
 crossterm  = "0.28"
 
-# History timestamps + IDs + file paths
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
-dirs   = { workspace = true }
-uuid   = { version = "1", features = ["v4", "serde"] }
-
-# Used to redirect stderr fd → log file at startup so chatty C libraries
-# (objc runtime, ONNX Runtime, sherpa) don't corrupt the alternate-screen TUI.
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
-
-# macOS full-duplex AEC via the VoiceProcessingIO audio unit (see the `aec`
-# feature). Already in the tree via cpal, so no extra build cost.
-[target.'cfg(target_os = "macos")'.dependencies]
-coreaudio-rs = "0.11"
+[dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

@@ -105,6 +105,7 @@ canvas.wave { width: 100%; height: 64px; display: block; }
 .msg.you .who2 { justify-content: flex-end; }
 .msg.you .body { background: color-mix(in srgb, var(--sky) 38%, var(--card)); border-bottom-right-radius: 6px; }
 .msg.vesper .body { background: var(--strong); border-bottom-left-radius: 6px; }
+.msg .hearing { color: var(--ink-2); font-style: italic; }
 .msg.vesper.live .body::after { content: ''; display: inline-block; width: 7px; height: 15px; margin-left: 3px; vertical-align: -2px; background: var(--ink-2); animation: blink 1s steps(1) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 .msg .cut { color: var(--muted); font-size: 12.5px; margin-top: 6px; }
@@ -132,6 +133,8 @@ canvas.wave { width: 100%; height: 64px; display: block; }
 .stat { padding: 12px; border-radius: 12px; background: var(--canvas-soft); border: 1px solid var(--hairline); }
 .stat .k { font-size: 12px; color: var(--muted); }
 .stat .n { font: 300 26px/1.1 var(--display); margin-top: 2px; font-variant-numeric: tabular-nums; }
+.seg { border: 1px solid var(--hairline); background: transparent; color: var(--muted); border-radius: 999px; padding: 2px 10px; font: 500 11.5px/1.6 var(--sans); cursor: pointer; }
+.seg.on { background: var(--ink-2); color: var(--canvas); border-color: var(--ink-2); }
 .controls { margin-top: 16px; display: grid; gap: 10px; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; }
 .row input { flex: 1 1 180px; }
@@ -142,6 +145,11 @@ canvas.wave { width: 100%; height: 64px; display: block; }
 .btn.primary { background: var(--ink-2); color: var(--canvas); }
 .btn.primary:hover { background: var(--ink); }
 .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+header .btn { height: 34px; }
+.addr { width: 210px; height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--hairline); background: var(--card); box-shadow: var(--shadow); font: 500 12.5px/1 var(--mono); color: var(--body); outline: none; }
+.addr:focus { border-color: var(--ink-2); color: var(--ink); }
+.btn.end { background: var(--error); border-color: var(--error); color: #fff; }
+.btn.end:hover { background: color-mix(in srgb, var(--error) 85%, #000); }
 .note { font-size: 12.5px; color: var(--muted); }
 
 /* event log */
@@ -154,13 +162,22 @@ canvas.wave { width: 100%; height: 64px; display: block; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
 @media (max-width: 1080px) { .grid { grid-template-columns: 1fr; } }
+@media (max-width: 960px) {
+  header .pill.hide-sm { display: none; }
+  .addr { width: 150px; }
+}
 @media (max-width: 640px) {
   .wrap { padding: 0 16px 32px; }
   .hero { grid-template-columns: 1fr; justify-items: center; text-align: center; padding: 24px 16px; }
   .meta { justify-content: center; }
   .phase { font-size: 40px; }
   .pipe { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  header .pill.hide-sm { display: none; }
+  header .pill.hide-sm, .brand em { display: none; }
+  header { gap: 10px; }
+  .brand { font-size: 24px; }
+  header .btn { padding: 0 14px; }
+  header { flex-wrap: wrap; height: auto; padding: 14px 0; }
+  .addr { order: 9; flex: 1 1 100%; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 </style>
@@ -173,7 +190,9 @@ canvas.wave { width: 100%; height: 64px; display: block; }
     <div class="spacer"></div>
     <span class="pill hide-sm" id="timer">00:00</span>
     <span class="pill hide-sm" id="turns">0 turns</span>
+    <input class="addr" id="backbone" aria-label="vesperd address" title="vesperd's remote door (Enter to connect)" spellcheck="false" autocomplete="off">
     <span class="pill"><span class="dot" id="dot"></span><span id="conn">connecting</span></span>
+    <button class="btn primary" id="callBtn" disabled>Start call</button>
   </header>
 
   <div class="grid">
@@ -182,7 +201,7 @@ canvas.wave { width: 100%; height: 64px; display: block; }
         <div class="orb-wrap"><div class="orb offline" id="orb" data-phase="listening"></div></div>
         <div>
           <h1 class="phase" id="phase">Waiting for a call</h1>
-          <div class="sub" id="sub">Start a call in the VESPER app; this page follows it live.</div>
+          <div class="sub" id="sub"></div>
           <div class="meta" id="meta"></div>
         </div>
       </section>
@@ -212,6 +231,18 @@ canvas.wave { width: 100%; height: 64px; display: block; }
       <section class="card">
         <p class="eyebrow">Conversation <span class="aside" id="convoAside"></span></p>
         <div class="convo" id="convo"><div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div></div>
+      </section>
+
+      <section class="card">
+        <p class="eyebrow">Usage <span class="aside"><button class="seg on" data-scope="call">this call</button><button class="seg" data-scope="total">all time</button></span></p>
+        <div class="stats" id="usage">
+          <div class="stat"><div class="k">LLM tokens in · out</div><div class="n" id="uLlm">—</div></div>
+          <div class="stat"><div class="k">STT audio</div><div class="n" id="uStt">—</div></div>
+          <div class="stat"><div class="k">TTS audio</div><div class="n" id="uTts">—</div></div>
+          <div class="stat"><div class="k">LLM cost</div><div class="n" id="uCost">—</div></div>
+          <div class="stat"><div class="k">system 1 calls</div><div class="n" id="uJudge">—</div></div>
+          <div class="stat"><div class="k">provider calls</div><div class="n" id="uCalls">—</div></div>
+        </div>
       </section>
 
       <section class="card">
@@ -301,18 +332,23 @@ requestAnimationFrame(frame);
 
 // ── conversation ─────────────────────────────────────────────────────────
 const convo = $('convo');
-let msgs = [], liveTokens = '', pendingTag = null;
+let msgs = [], liveTokens = '', liveYou = '', pendingTag = null;
 function last(kind) { const m = msgs[msgs.length - 1]; return m && m.kind === kind ? m : null; }
 function push(kind, text, extra = {}) { const m = { kind, text, ...extra }; msgs.push(m); return m; }
 function renderConvo() {
-  if (!msgs.length) return;
+  // Words heard while you speak go on your open message (or a new one), in italics.
+  const open = last('you') && !last('you').closed;
+  const shown = liveYou && !open ? [...msgs, { kind: 'you', text: '' }] : msgs;
+  if (!shown.length) return;
   const nearBottom = convo.scrollHeight - convo.scrollTop - convo.clientHeight < 80;
-  convo.innerHTML = msgs.map((m, i) => {
+  convo.innerHTML = shown.map((m, i) => {
     if (m.kind === 'agent') return `<div class="msg agent"><div class="body">${esc(m.text)}</div></div>`;
-    const live = m.kind === 'vesper' && i === msgs.length - 1 && liveTokens;
+    const tail = i === shown.length - 1;
+    const live = m.kind === 'vesper' && tail && liveTokens;
     const text = m.text + (live ? (m.text ? ' ' : '') + liveTokens : '');
+    const hearing = m.kind === 'you' && tail && liveYou ? `${m.text ? ' ' : ''}<span class="hearing">${esc(liveYou)}</span>` : '';
     const tag = m.tag ? `<span class="tag">${esc(m.tag)}</span>` : '';
-    return `<div class="msg ${m.kind}${live ? ' live' : ''}"><div class="who2">${m.kind === 'you' ? 'You' : 'VESPER'} ${tag}</div><div class="body">${esc(text)}</div>${m.cut ? '<div class="cut">interrupted — only the start was heard</div>' : ''}</div>`;
+    return `<div class="msg ${m.kind}${live ? ' live' : ''}"><div class="who2">${m.kind === 'you' ? 'You' : 'VESPER'} ${tag}</div><div class="body">${esc(text)}${hearing}</div>${m.cut ? '<div class="cut">interrupted — only the start was heard</div>' : ''}</div>`;
   }).join('');
   if (nearBottom) convo.scrollTop = convo.scrollHeight;
   $('convoAside').textContent = `${msgs.filter((m) => m.kind === 'you').length} from you · ${msgs.filter((m) => m.kind === 'vesper').length} replies`;
@@ -320,18 +356,20 @@ function renderConvo() {
 
 // ── events ───────────────────────────────────────────────────────────────
 const log = $('log');
-const QUIET = new Set(['vad_frame', 'silence_countdown', 'playback_queued', 'assistant_token', 'llm_token_count']);
+const QUIET = new Set(['vad_frame', 'silence_countdown', 'playback_queued', 'assistant_token', 'llm_token_count', 'user_hearing']);
 function onEvent(t, ev) {
   const { type, data } = ev; events++; lastEventAt = now();
   switch (type) {
     case 'vad_frame': lvlYou = data.is_speech ? data.rms : data.rms * 0.3; break;
     case 'playback_queued': lvlVes = data.level; vesAt = now(); break;
-    case 'user_transcript': { const m = last('you'); if (m && !m.closed) m.text += ' ' + data; else push('you', data); flash('asr'); break; }
+    case 'user_hearing': liveYou = data || ''; break;
+    case 'user_transcript': { liveYou = ''; const m = last('you'); if (m && !m.closed) m.text += ' ' + data; else push('you', data); flash('asr'); break; }
     case 'gate_fired': { const m = last('you'); if (m) m.closed = true; flash('context', 1200); break; }
     case 'cache_lookup': pendingTag = data.route === 'as_is' ? `cached answer · as-is ${data.score.toFixed(2)}` : data.route === 'as_context' ? `cache as context ${data.score.toFixed(2)}` : null; flash('cache', 1400); break;
     case 'assistant_token': { if (!last('vesper') || last('vesper').done) push('vesper', '', takeTag()); liveTokens += data; break; }
     case 'assistant_sentence': { let m = last('vesper'); if (!m || m.done) m = push('vesper', '', takeTag()); m.text = (m.text ? m.text + ' ' : '') + data.trim(); liveTokens = ''; break; }
-    case 'barge_in': { const m = last('vesper'); if (m) { m.cut = true; m.done = true; } liveTokens = ''; flash('vad', 1200); break; }
+    case 'playback_held': flushPlayback(); break; // a resume resends from the cut
+    case 'barge_in': { flushPlayback(); const m = last('vesper'); if (m) { m.cut = true; m.done = true; } liveTokens = ''; flash('vad', 1200); break; }
     case 'insert_started': { const label = { event: `event · ${data.text}`, speech: 'inserted speech', sound: 'inserted sound' }[data.kind]; closeReply(); push('agent', `agent → ${label}`); break; }
     case 'agent_interrupt': push('agent', 'agent → interrupt'); break;
     case 'turn_judged': flash('judge', 1500); break;
@@ -344,7 +382,7 @@ function onEvent(t, ev) {
     log.prepend(row); while (log.children.length > 80) log.lastChild.remove();
   }
   $('evCount').textContent = `${events} received`;
-  if (!QUIET.has(type) || type === 'assistant_token') renderConvo();
+  if (!QUIET.has(type) || type === 'assistant_token' || type === 'user_hearing') renderConvo();
 }
 function takeTag() { const tag = pendingTag; pendingTag = null; return tag ? { tag } : {}; }
 function closeReply() { const m = last('vesper'); if (m) m.done = true; liveTokens = ''; }
@@ -357,7 +395,7 @@ function onSnapshot(s) {
   const phase = s.phase;
   const orb = $('orb'); orb.dataset.phase = phase; orb.classList.toggle('offline', !inCall);
   $('phase').textContent = inCall ? PHASES[phase] : 'Waiting for a call';
-  $('sub').innerHTML = inCall ? subline(s) : 'Start a call in the VESPER app; this page follows it live.';
+  $('sub').innerHTML = inCall ? subline(s) : idleLine();
   $('turns').textContent = `${s.counters.turns} turn${s.counters.turns === 1 ? '' : 's'}`;
   const meta = [];
   if (s.end_of_turn) meta.push(`<span class="chip soft">last turn ended by ${s.end_of_turn.path === 'fast' ? 'the judge' : 'silence'}</span>`);
@@ -386,6 +424,7 @@ function subline(s) {
   const j = s.judge && s.t_ms - s.judge.t_ms < 4000 ? s.judge : null;
   if (s.phase === 'hearing_user') {
     if (j && j.outcome === 'not_done') return `Judge: <b>not done</b>${j.filler ? ` — said “${esc(j.filler)}”` : ''}. Go on.`;
+    if (j && j.outcome === 'garbled') return 'Judge: <b>unclear</b> — asked you to repeat.';
     if (!s.user.speaking && s.user.silence_left_ms != null) return `Pause — the turn ends in <b>${(s.user.silence_left_ms / 1000).toFixed(1)} s</b> unless the judge ends it first.`;
     return s.user.said ? `“${esc(s.user.said.slice(-90))}”` : 'Listening to you…';
   }
@@ -404,7 +443,7 @@ function renderStages() {
   stage('vad', s.user.speaking || pulse('vad'), s.user.speaking ? 'speech' : 'silence');
   stage('asr', s.asr.busy || pulse('asr'), s.asr.busy ? 'transcribing' : s.latency.asr != null ? `last ${fmt(s.latency.asr)}` : 'idle');
   const j = s.judge && s.t_ms - s.judge.t_ms < 4000 ? s.judge : null;
-  stage('judge', !!j || pulse('judge'), j ? { complete: 'complete → reply', not_done: j.filler ? `not done · “${j.filler}”` : 'not done', failed: 'failed' }[j.outcome] : 'waiting');
+  stage('judge', !!j || pulse('judge'), j ? { complete: 'complete → reply', not_done: j.filler ? `not done · “${j.filler}”` : 'not done', garbled: 'unclear · asked to repeat', failed: 'failed' }[j.outcome] : 'waiting');
   stage('context', pulse('context'), pulse('context') ? 'composing' : 'idle');
   stage('cache', pulse('cache'), cache ? { as_is: `as-is ${cache.score.toFixed(2)}`, as_context: `as context ${cache.score.toFixed(2)}`, miss: `miss ${cache.score.toFixed(2)}` }[cache.route] : `${s.cache.entries} prepared`);
   stage('brain', s.llm.streaming, s.llm.streaming ? `${s.llm.tokens} tokens` : s.llm.tokens ? `done · ${s.llm.tokens}` : 'idle');
@@ -433,31 +472,192 @@ document.querySelectorAll('[data-op]').forEach((b) => b.addEventListener('click'
   if (!ws || ws.readyState !== 1) return toast('Not connected');
   ws.send(JSON.stringify(cmd));
 }));
-function setControl(on) {
-  control = on;
-  document.querySelectorAll('[data-op]').forEach((b) => { b.disabled = !on || !inCall; });
-  $('ctlState').textContent = on ? (inCall ? 'control on' : 'control on · no call') : 'observe only';
-  $('ctlNote').textContent = on ? 'Inserts wait for the current answer and never talk over the user; interrupt first to take over now.' : 'Set [observe] control = true in the config to steer calls from here.';
+// ── browser audio: a call started here runs on this browser's mic + speaker ──
+// vesperd paces the reply in real time; we keep a small jitter buffer and drop
+// it on barge-in. The browser cancels its own echo (headphones help anyway).
+let audio = null; // { ctx, stream, node, out, up, sources, next }
+async function openMic() {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('the browser allows it only on a secure page: open this file locally, from localhost, or over HTTPS');
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+  const ctx = new AudioContext();
+  await ctx.resume();
+  // ponytail: ScriptProcessorNode is deprecated but needs no module file, so
+  // the page works opened as a file; an AudioWorklet needs it served over HTTP.
+  const node = ctx.createScriptProcessor(2048, 1, 1);
+  ctx.createMediaStreamSource(stream).connect(node);
+  node.connect(ctx.destination); // keeps the tap pulled; it outputs silence
+  return { ctx, stream, node, out: 0, up: null, sources: new Set(), next: 0 };
+}
+function closeAudio() {
+  if (!audio) return;
+  audio.stream.getTracks().forEach((t) => t.stop());
+  audio.ctx.close();
+  audio = null;
+}
+// Band-limited (windowed-sinc) resampler, continuous across chunks: smooth on
+// the way up (no "fizz" of mirrored highs, as linear interpolation leaves) and
+// alias-free on the way down. Delay: `taps` samples of the slower side (~1 ms).
+function resampler(from, to, taps = 16) {
+  const step = from / to, fc = Math.min(1, to / from), half = Math.ceil(taps / fc);
+  const RES = 256, table = new Float32Array(half * RES + 2); // kernel(d) for d in [0, half]
+  for (let i = 0; i < table.length; i++) {
+    const d = i / RES, x = Math.PI * fc * d;
+    table[i] = d >= half ? 0 : (d === 0 ? fc : fc * Math.sin(x) / x) * (0.5 + 0.5 * Math.cos(Math.PI * d / half));
+  }
+  const kernel = (d) => { const p = Math.abs(d) * RES, i = p | 0; return table[i] + (table[i + 1] - table[i]) * (p - i); };
+  let buf = new Float32Array(half), t = half; // `half` samples of silence as history
+  return (x) => {
+    const b = new Float32Array(buf.length + x.length);
+    b.set(buf); b.set(x, buf.length);
+    const out = [];
+    for (; t + half < b.length; t += step) {
+      const c = Math.floor(t);
+      let acc = 0;
+      for (let k = c - half + 1; k <= c + half; k++) acc += b[k] * kernel(t - k);
+      out.push(acc);
+    }
+    const keep = Math.floor(t) - half; // drop what no future output needs
+    buf = b.slice(keep); t -= keep;
+    return out;
+  };
+}
+function stream(rates) {
+  const down = resampler(audio.ctx.sampleRate, rates.input_rate), frame = Math.round(rates.input_rate * 0.04);
+  let buf = [];
+  audio.out = rates.output_rate;
+  audio.up = resampler(rates.output_rate, audio.ctx.sampleRate);
+  audio.node.onaudioprocess = (e) => {
+    if (!ws || ws.readyState !== 1) return;
+    buf.push(...down(e.inputBuffer.getChannelData(0)));
+    while (buf.length >= frame) {
+      const pcm = new Int16Array(frame);
+      for (let i = 0; i < frame; i++) { const v = Math.max(-1, Math.min(1, buf[i])); pcm[i] = v < 0 ? v * 32768 : v * 32767; }
+      buf = buf.slice(frame);
+      ws.send(pcm.buffer);
+    }
+  };
+}
+// The reply arrives in 20 ms chunks. Resample it to the device rate here, as
+// one continuous stream, and butt the chunks together on exact sample
+// positions: letting the browser resample each tiny buffer on its own leaves a
+// glitch at every edge, heard as a 50 Hz buzz.
+function play(data) {
+  if (!audio || !audio.up) return;
+  const i16 = new Int16Array(data), f = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f[i] = i16[i] / 32768;
+  const y = Float32Array.from(audio.up(f)), sr = audio.ctx.sampleRate;
+  if (!y.length) return;
+  const b = audio.ctx.createBuffer(1, y.length, sr);
+  b.copyToChannel(y, 0);
+  const src = audio.ctx.createBufferSource();
+  src.buffer = b;
+  src.connect(audio.ctx.destination);
+  const now = Math.ceil(audio.ctx.currentTime * sr);
+  if (audio.next < now + sr * 0.02) audio.next = now + Math.round(sr * 0.12); // (re)fill the jitter buffer
+  src.start(audio.next / sr);
+  audio.next += y.length;
+  audio.sources.add(src);
+  src.onended = () => audio && audio.sources.delete(src);
+}
+function flushPlayback() {
+  if (!audio) return;
+  for (const s of audio.sources) { try { s.stop(); } catch {} }
+  audio.sources.clear();
+  audio.next = 0;
+  if (audio.out) audio.up = resampler(audio.out, audio.ctx.sampleRate);
 }
 
-// ── connection ───────────────────────────────────────────────────────────
+// ── start / end ──────────────────────────────────────────────────────────
+let starting = false;
+const idleLine = () => control ? 'Press Start call and allow the microphone: you talk from this browser.' : 'Watching only. Set [remote] control = true in vesperd\'s config to call from here.';
+function callBtn() {
+  const b = $('callBtn');
+  b.textContent = inCall ? 'End call' : starting ? 'Starting…' : 'Start call';
+  b.classList.toggle('primary', !inCall);
+  b.classList.toggle('end', inCall);
+  b.disabled = !control || !ws || ws.readyState !== 1 || (starting && !inCall);
+  if (!inCall) $('sub').textContent = idleLine();
+}
+$('callBtn').addEventListener('click', async () => {
+  if (!ws || ws.readyState !== 1) return toast('Not connected');
+  if (inCall) return ws.send(JSON.stringify({ op: 'end_call' }));
+  starting = true;
+  callBtn();
+  try {
+    audio = audio || await openMic(); // ask for the mic before the call starts
+  } catch (e) {
+    starting = false;
+    callBtn();
+    return toast(`Microphone: ${e.message}`);
+  }
+  ws.send(JSON.stringify({ op: 'start_call' }));
+});
+function setControl(on) {
+  control = on;
+  callBtn();
+  document.querySelectorAll('[data-op]').forEach((b) => { b.disabled = !on || !inCall; });
+  $('ctlState').textContent = on ? (inCall ? 'control on' : 'control on · no call') : 'observe only';
+  $('ctlNote').textContent = on ? 'Inserts wait for the current answer and never talk over the user; interrupt first to take over now.' : 'Set [remote] control = true in vesperd\'s config to steer calls from here.';
+}
+
+// ── usage (from vesperd's trace store) ───────────────────────────────────
+let usage = null, usageScope = 'call';
+const tokens = (n) => (n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n));
+// Audio time: seconds → minutes → hours, whichever reads best.
+const clock = (ms) => { const s = ms / 1000; return s < 60 ? `${s.toFixed(1)} s` : s < 3600 ? `${(s / 60).toFixed(1)} min` : `${(s / 3600).toFixed(2)} h`; };
+const dollars = (v) => (v >= 1 ? `$${v.toFixed(2)}` : v >= 0.01 ? `$${v.toFixed(3)}` : `$${v.toFixed(5)}`);
+function renderUsage() {
+  const u = (usage && usage[usageScope]) || {}, z = { requests: 0, input_tokens: 0, output_tokens: 0, cost_usd: 0, audio_ms: 0 };
+  const [llm, stt, tts, judge, embed] = ['llm', 'stt', 'tts', 'judge', 'embed'].map((t) => ({ ...z, ...(u[t] || {}) }));
+  $('uLlm').textContent = `${tokens(llm.input_tokens)} · ${tokens(llm.output_tokens)}`;
+  $('uStt').textContent = clock(stt.audio_ms);
+  $('uTts').textContent = clock(tts.audio_ms);
+  $('uCost').textContent = dollars(llm.cost_usd + judge.cost_usd + embed.cost_usd);
+  $('uJudge').textContent = String(judge.requests);
+  $('uCalls').textContent = String(llm.requests + stt.requests + tts.requests + judge.requests + embed.requests);
+}
+document.querySelectorAll('.seg').forEach((b) => b.addEventListener('click', () => {
+  usageScope = b.dataset.scope;
+  document.querySelectorAll('.seg').forEach((x) => x.classList.toggle('on', x === b));
+  renderUsage();
+}));
+
+// ── connection: this page is standalone; it dials vesperd's remote door ────
+// ?backbone=host:port, else the last address used, else this page's host.
 function status(text, cls) { $('conn').textContent = text; $('dot').className = 'dot ' + (cls || ''); }
+const store = { get: () => { try { return localStorage.getItem('vesper.backbone'); } catch { return null; } }, set: (v) => { try { localStorage.setItem('vesper.backbone', v); } catch {} } };
+let backbone = new URLSearchParams(location.search).get('backbone') || store.get() || `${location.hostname || '127.0.0.1'}:7878`;
+const wsUrl = (a) => (/^wss?:\/\//.test(a) ? a : `ws://${a}`);
+$('backbone').value = backbone;
+$('backbone').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  backbone = $('backbone').value.trim() || backbone;
+  store.set(backbone);
+  if (ws) { ws.onclose = null; ws.close(); }
+  connect();
+});
 function connect(delay = 0) {
   setTimeout(() => {
-    ws = new WebSocket(`ws://${location.host}/`);
-    ws.onopen = () => status('connected', 'live');
-    ws.onclose = () => { status('reconnecting', 'err'); inCall = false; setControl(control); connect(1200); };
-    ws.onmessage = (m) => {
+    const sock = ws = new WebSocket(wsUrl(backbone));
+    sock.binaryType = 'arraybuffer';
+    sock.onopen = () => status('connected', 'live');
+    sock.onclose = () => {
+      if (sock !== ws) return; // replaced by a new address
+      status('reconnecting', 'err'); inCall = false; starting = false; closeAudio(); setControl(control); connect(1200);
+    };
+    sock.onmessage = (m) => {
+      if (typeof m.data !== 'string') return play(m.data);
       const f = JSON.parse(m.data);
       switch (f.kind) {
         case 'hello': setControl(f.control); break;
         case 'idle': inCall = false; status('no call yet', ''); setControl(control); if (snap) onSnapshot(snap); break;
-        case 'call_started': inCall = true; callStart = Date.now(); status('live call', 'live'); msgs = []; liveTokens = ''; latHist.length = 0; convo.innerHTML = ''; setControl(control); break;
-        case 'call_ended': inCall = false; status('call ended', ''); setControl(control); if (snap) onSnapshot(snap); break;
+        case 'call_started': if (f.audio && audio) stream(f.audio); else closeAudio(); inCall = true; starting = false; callStart = Date.now(); status('live call', 'live'); msgs = []; liveTokens = ''; latHist.length = 0; convo.innerHTML = ''; setControl(control); break;
+        case 'call_ended': closeAudio(); inCall = false; status('call ended', ''); setControl(control); if (snap) onSnapshot(snap); break;
         case 'snapshot': onSnapshot(f.snapshot); break;
+        case 'usage': usage = f.usage; renderUsage(); break;
         case 'event': onEvent(f.t_ms, f.event); break;
-        case 'ack': toast({ interrupt: 'Interrupted', insert_event: 'Event queued', insert_speech: 'Speech queued', insert_sound: 'Chime queued', cache_answer: 'Answer cached', clear_cache: 'Cache cleared' }[f.op] || 'Done'); break;
-        case 'error': toast(f.message); break;
+        case 'ack': toast({ start_call: 'Starting the call…', end_call: 'Ending the call', interrupt: 'Interrupted', insert_event: 'Event queued', insert_speech: 'Speech queued', insert_sound: 'Chime queued', cache_answer: 'Answer cached', clear_cache: 'Cache cleared' }[f.op] || 'Done'); break;
+        case 'error': if (starting && !inCall) { starting = false; closeAudio(); } callBtn(); toast(f.message); break;
       }
     };
   }, delay);

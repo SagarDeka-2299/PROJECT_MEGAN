@@ -18,6 +18,12 @@ pub struct TurnVerdict {
     /// A short backchannel to play while the user continues (e.g. "Go on.").
     /// Used only when `complete` is false.
     pub filler: Option<String>,
+    /// The words make no sense (mumbling or noise the STT turned into
+    /// words): the judge's pick of phrase asking the user to say it again.
+    pub repair: Option<String>,
+    /// The judge's pick of phrase inviting the user on, should they go
+    /// quiet now (used only when `complete` is false).
+    pub nudge: Option<String>,
 }
 
 /// Decides end of turn from the conversation and what the user just said.

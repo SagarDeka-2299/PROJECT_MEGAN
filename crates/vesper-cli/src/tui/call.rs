@@ -1,189 +1,128 @@
-//! Call lifecycle: build (off the UI thread) → live events → end.
+//! Calls, as the daemon reports them: starting → live (events, snapshots,
+//! levels) → ended. The TUI only asks; `vesperd` runs the call.
 
-use tokio::sync::oneshot;
-use tracing::warn;
-use vesper::{InsertKind, Phase, SessionEvent};
+use std::time::Instant;
 
-use crate::history::{CallRecord, Speaker};
-use crate::session_runtime::{self, SessionHandle};
+use vesper::{Phase, SessionEvent, Snapshot};
+use vesper_link::local::{FromDaemon, Origin, ToDaemon};
+use vesper_link::route;
+
 use crate::tui::app::{App, Screen, WAVE_HISTORY};
 
+/// The live call (whoever started it).
+pub struct LiveCall {
+    pub origin: Origin,
+    pub judge_armed: bool,
+    pub snapshot: Snapshot,
+    /// Call time (`t_ms`) when we joined, and when that was here.
+    joined_at_ms: u64,
+    joined: Instant,
+}
+
+impl LiveCall {
+    /// Milliseconds since the call started.
+    pub fn now_ms(&self) -> u64 {
+        self.joined_at_ms + self.joined.elapsed().as_millis() as u64
+    }
+}
+
 impl App {
+    /// Enter: start a call on this machine's mic + speaker.
     pub fn start_call(&mut self) {
-        if self.session_handle.is_some() {
+        if self.call.is_some() || self.screen == Screen::Loading {
             return;
         }
-        if self.loading_rx.is_some() {
-            self.call_status_msg = "The previous start is still shutting down — try again in a moment.".into();
-            return;
-        }
-        if let Err(e) = self.config.validate() {
-            self.call_status_msg = format!("Cannot start call: {e:#}");
-            return;
-        }
-        self.save_config();
+        self.save_config(); // the daemon starts from what it has saved
+        self.daemon.send(ToDaemon::StartCall);
+        self.show_loading(Origin::Local);
+    }
 
-        let cfg = self.config.clone();
-        let (tx, rx) = oneshot::channel();
-        // Model loading is heavy and synchronous: run it on a blocking thread
-        // that drives the async build on the shared runtime.
-        let rt = tokio::runtime::Handle::current();
-        // Opening the audio device and loading Silero block: keep them off the UI loop.
-        tokio::task::spawn_blocking(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                rt.block_on(session_runtime::build_session(&cfg))
-            }));
-            let result = outcome.unwrap_or_else(|p| {
-                let msg = p
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| p.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "non-string panic".into());
-                tracing::error!(target: "vesper_cli", %msg, "session build panicked");
-                Err(anyhow::anyhow!("panic during backend init: {msg}"))
-            });
-            let _ = tx.send(result);
-        });
-
+    fn show_loading(&mut self, origin: Origin) {
         let c = &self.config;
-        self.loading_label = "Starting call".into();
+        self.loading_label = match origin {
+            Origin::Local => "Starting call".into(),
+            Origin::Remote => "Starting a call from the web app".into(),
+        };
         self.loading_stack = format!("{}  ·  {}  ·  {}", route(&c.stt.provider, &c.stt.model), route(&c.llm.provider, &c.llm.model), route(&c.tts.provider, &c.tts.model));
         self.loading_tick = 0;
-        self.loading_cancelled = false;
-        self.loading_rx = Some(rx);
         self.call_status_msg.clear();
         self.screen = Screen::Loading;
     }
 
-    /// Esc while loading: return to Home now; the build finishes in the
-    /// background and is torn down as soon as it arrives.
-    pub fn cancel_loading(&mut self) {
-        self.loading_cancelled = true;
-        self.loading_label.clear();
+    /// Esc while loading, or in a call: the daemon ends it (or cancels the
+    /// start) and reports back with `call_ended`.
+    pub fn end_call(&mut self) {
+        self.daemon.send(ToDaemon::EndCall);
+        self.call = None;
         self.screen = Screen::Home;
     }
 
-    pub fn on_load_done(&mut self, result: anyhow::Result<SessionHandle>) {
-        self.loading_rx = None;
-        self.loading_label.clear();
-        if std::mem::take(&mut self.loading_cancelled) {
-            if let Ok(handle) = result {
-                tokio::spawn(handle.end());
-            }
-            return;
-        }
-        match result {
-            Ok(handle) => {
-                if let Some(server) = &self.observe {
-                    server.attach(handle.observer.clone(), handle.director.clone());
+    pub fn on_daemon(&mut self, msg: FromDaemon) {
+        match msg {
+            FromDaemon::Hello { .. } | FromDaemon::ConfigSaved => {}
+            FromDaemon::Error { message } => {
+                self.call_status_msg = message;
+                if self.screen == Screen::Loading {
+                    self.screen = Screen::Home;
                 }
+            }
+            FromDaemon::CallStarting { origin } => {
+                if self.screen != Screen::Loading {
+                    self.show_loading(origin);
+                }
+            }
+            FromDaemon::CallStarted { origin, judge_armed, t_ms, record } => {
                 self.mic_wave.iter_mut().chain(self.spk_wave.iter_mut()).for_each(|v| *v = 0.0);
-                self.session_handle = Some(handle);
-                let c = &self.config;
-                self.call_record = Some(CallRecord::new(
-                    route(&c.stt.provider, &c.stt.model),
-                    route(&c.tts.provider, &c.tts.model),
-                    route(&c.llm.provider, &c.llm.model),
-                    c.vad.backend.clone(),
-                ));
+                self.call = Some(LiveCall { origin, judge_armed, snapshot: Snapshot::default(), joined_at_ms: t_ms, joined: Instant::now() });
+                self.call_record = Some(*record);
                 self.call_assistant_buf.clear();
                 self.call_status_msg.clear();
                 self.session_state = Phase::Listening;
-                self.screen = Screen::Call;
+                if self.edit_buffer.is_none() {
+                    self.screen = Screen::Call;
+                }
             }
-            Err(e) => {
-                self.call_status_msg = format!("Cannot start call: {e:#}");
-                self.screen = Screen::Home;
+            FromDaemon::Event(stamped) => self.on_session_event(stamped.event),
+            FromDaemon::Snapshot { snapshot } => {
+                if let Some(call) = &mut self.call {
+                    call.snapshot = *snapshot;
+                }
+            }
+            FromDaemon::Levels { mic, speaker } => {
+                for (wave, level) in [(&mut self.mic_wave, mic), (&mut self.spk_wave, speaker)] {
+                    if wave.len() >= WAVE_HISTORY {
+                        wave.pop_front();
+                    }
+                    wave.push_back(level);
+                }
+            }
+            FromDaemon::CallEnded { reason, record } => {
+                self.call = None;
+                self.call_record = None;
+                if let Some(rec) = record {
+                    self.history_cache.insert(0, *rec);
+                }
+                self.call_status_msg = reason.unwrap_or_default();
+                if matches!(self.screen, Screen::Call | Screen::Loading) {
+                    self.screen = Screen::Home;
+                }
             }
         }
     }
 
-    pub fn on_session_event(&mut self, ev: SessionEvent) {
-        if let Some(h) = &self.session_handle {
-            h.observe(&ev); // barge-in → flush the speaker at once
+    fn on_session_event(&mut self, ev: SessionEvent) {
+        if let Some(rec) = self.call_record.as_mut() {
+            rec.apply(&ev);
         }
         match ev {
             SessionEvent::State(s) => {
                 self.session_state = s;
                 self.call_status_msg.clear();
             }
-            SessionEvent::UserTranscript(t) => {
-                if let Some(rec) = self.call_record.as_mut() {
-                    rec.push_user_segment(&t);
-                }
-                self.call_assistant_buf.clear();
-            }
             SessionEvent::AssistantToken(t) => self.call_assistant_buf.push_str(&t),
-            SessionEvent::AssistantSentence(s) => {
-                if let Some(rec) = self.call_record.as_mut() {
-                    rec.push_assistant_sentence(&s);
-                }
-                // Committed to the transcript: keep only the in-progress sentence live.
-                self.call_assistant_buf.clear();
-            }
-            SessionEvent::BargeIn => {
-                self.call_assistant_buf.clear();
-                if let Some(rec) = self.call_record.as_mut() {
-                    rec.mark_interrupted();
-                }
-            }
-            // The external agent's moves read as lines of their own.
-            SessionEvent::InsertStarted { kind, text } => {
-                if let Some(rec) = self.call_record.as_mut() {
-                    rec.push(Speaker::Agent, match kind {
-                        InsertKind::Event => format!("event · {text}"),
-                        InsertKind::Speech => "inserted speech".into(),
-                        InsertKind::Sound => "inserted sound".into(),
-                    });
-                }
-            }
-            SessionEvent::AgentInterrupt => {
-                if let Some(rec) = self.call_record.as_mut() {
-                    rec.push(Speaker::Agent, "interrupt".into());
-                }
-            }
-            SessionEvent::Fatal(e) => self.end_call(Some(format!("Call ended: {e}"))),
+            // Committed to the transcript (or cut off): keep only what is in progress.
+            SessionEvent::UserTranscript(_) | SessionEvent::AssistantSentence(_) | SessionEvent::BargeIn => self.call_assistant_buf.clear(),
             _ => {}
         }
     }
-
-    /// Sample the device levels (called on every UI tick during a call).
-    pub fn tick_meters(&mut self) {
-        let Some(h) = &self.session_handle else { return };
-        let levels = h.levels();
-        for (wave, level) in [(&mut self.mic_wave, levels.mic), (&mut self.spk_wave, levels.speaker)] {
-            if wave.len() >= WAVE_HISTORY {
-                wave.pop_front();
-            }
-            wave.push_back(level);
-        }
-    }
-
-    pub fn end_call(&mut self, reason: Option<String>) {
-        if let Some(server) = &self.observe {
-            server.detach();
-        }
-        if let Some(handle) = self.session_handle.take() {
-            tokio::spawn(handle.end()); // graceful teardown off the UI loop
-        }
-        if let Some(mut rec) = self.call_record.take() {
-            rec.ended_at = Some(chrono::Utc::now());
-            if !rec.transcript.is_empty() {
-                self.history_cache.insert(0, rec.clone());
-                let store = self.history.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = store.save(&rec) {
-                        warn!(target: "vesper_cli", "could not save history: {e:#}");
-                    }
-                });
-            }
-        }
-        self.call_status_msg = reason.unwrap_or_default();
-        self.screen = Screen::Home;
-    }
-}
-
-/// `provider:model`, as shown in the UI and saved in history.
-pub fn route(provider: &str, model: &str) -> String {
-    format!("{provider}:{model}")
 }

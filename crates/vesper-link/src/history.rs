@@ -9,6 +9,7 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use vesper::{InsertKind, SessionEvent};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -43,8 +44,13 @@ pub struct CallRecord {
 
 impl CallRecord {
     pub fn new(stt: String, tts: String, llm: String, vad: String) -> Self {
+        Self::with_id(Uuid::new_v4(), stt, tts, llm, vad)
+    }
+
+    /// A record for call `id` (the same id its provider traces carry).
+    pub fn with_id(id: Uuid, stt: String, tts: String, llm: String, vad: String) -> Self {
         Self {
-            id: Uuid::new_v4(),
+            id,
             started_at: Utc::now(),
             ended_at: None,
             stt_backend: stt,
@@ -96,6 +102,24 @@ impl CallRecord {
                 last.text.push_str(sentence);
             }
             _ => self.push(Speaker::Assistant, sentence.to_string()),
+        }
+    }
+
+    /// Fold one session event into the transcript (the daemon to save it,
+    /// the TUI to show it).
+    pub fn apply(&mut self, ev: &SessionEvent) {
+        match ev {
+            SessionEvent::UserTranscript(t) => self.push_user_segment(t),
+            SessionEvent::AssistantSentence(s) => self.push_assistant_sentence(s),
+            SessionEvent::BargeIn => self.mark_interrupted(),
+            // The external agent's moves read as lines of their own.
+            SessionEvent::InsertStarted { kind, text } => self.push(Speaker::Agent, match kind {
+                InsertKind::Event => format!("event · {text}"),
+                InsertKind::Speech => "inserted speech".into(),
+                InsertKind::Sound => "inserted sound".into(),
+            }),
+            SessionEvent::AgentInterrupt => self.push(Speaker::Agent, "interrupt".into()),
+            _ => {}
         }
     }
 

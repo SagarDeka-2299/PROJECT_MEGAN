@@ -6,9 +6,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
-use crate::app_config::Slot;
+use vesper_link::config::Slot;
+use vesper_link::route;
 use crate::tui::app::{App, Screen};
-use crate::tui::call::route;
 use crate::tui::call_view;
 use crate::tui::screens;
 use crate::tui::theme::{self, bold, fg, fit, selected, ACCENT, DANGER, ELEVATED, HAIRLINE, MUTE, SUCCESS, TEXT};
@@ -70,8 +70,8 @@ fn draw_home(f: &mut Frame, app: &mut App) {
     if c.cache.enabled {
         stack.push(kv("cache", 10, format!("{} · semantic", route(&c.cache.provider, &c.cache.model))));
     }
-    if let Some(server) = &app.observe {
-        stack.push(kv("observe", 10, format!("ws://{}", server.local_addr())));
+    if let Some(addr) = &app.remote {
+        stack.push(kv("remote", 10, format!("ws://{addr} · web app")));
     }
     let [stack_area, _, menu_area] = Layout::vertical([Constraint::Length(stack.len() as u16), Constraint::Length(1), Constraint::Min(0)]).areas(body);
     f.render_widget(Paragraph::new(stack), stack_area);

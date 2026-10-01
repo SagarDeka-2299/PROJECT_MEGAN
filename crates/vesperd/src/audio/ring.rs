@@ -207,7 +207,7 @@ impl Capturer {
 /// Start the capture worker: ring (f32 mono @ `device_rate`) → session PCM
 /// (i16 @ `to_rate`). Returns the callback-side [`Capturer`] and the worker.
 pub fn capture(
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
     device_rate: u32,
     channels: usize,
     to_rate: u32,
@@ -225,7 +225,7 @@ pub fn capture(
 fn drain(
     mut cons: Consumer<f32>,
     mut resampler: Resampler,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
     shared: Arc<Shared>,
     aec: Option<Arc<Aec>>,
 ) {
@@ -250,17 +250,9 @@ fn drain(
             continue;
         }
         store_level(&shared.mic_level, &samples);
-        let mut bytes = f32_to_i16_bytes(&samples);
-        // Wait for the session to take it, but never past a stop request.
-        loop {
-            match tx.try_send(bytes) {
-                Ok(()) => break,
-                Err(mpsc::error::TrySendError::Full(b)) if !shared.stopped() => {
-                    bytes = b;
-                    thread::sleep(TICK);
-                }
-                Err(_) => return, // session gone, or stopping
-            }
+        // Unbounded: the capture thread never waits on the session.
+        if tx.send(f32_to_i16_bytes(&samples)).is_err() {
+            return; // session gone
         }
     }
 }
@@ -289,7 +281,7 @@ mod tests {
     #[test]
     fn capture_downmixes_and_converts() {
         let shared = Arc::new(Shared::default());
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let (mut c, worker) = capture(tx, 16_000, 2, 16_000, shared.clone(), None).unwrap();
         c.push(&[0.5f32, 0.5, 0.5, 0.5], |x| x);
         let bytes = rx.blocking_recv().unwrap();

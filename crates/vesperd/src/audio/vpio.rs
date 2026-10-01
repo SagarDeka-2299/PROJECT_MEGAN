@@ -23,7 +23,7 @@ pub struct Device(#[allow(dead_code)] AudioUnit);
 pub fn start(
     rate: u32,
     output_rate: u32,
-    mic_tx: mpsc::Sender<Vec<u8>>,
+    mic_tx: mpsc::UnboundedSender<Vec<u8>>,
     spk_rx: mpsc::Receiver<Vec<u8>>,
     shared: Arc<Shared>,
 ) -> anyhow::Result<(Device, Vec<JoinHandle<()>>)> {

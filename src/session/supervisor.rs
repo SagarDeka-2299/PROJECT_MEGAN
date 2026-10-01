@@ -70,7 +70,7 @@ async fn run(ctx: Ctx, slots: Arc<Vec<Slot>>, i: usize, stage: StageFn) {
         }
         restarts.push_back(Instant::now());
         warn!(target: "nexus_session", stage = slot.name, "♻️ stage {why} — restarting");
-        ctx.events.emit(SessionEvent::StageRestarted { stage: slot.name });
+        ctx.events.emit(SessionEvent::StageRestarted { stage: slot.name.into() });
     }
 }
 
@@ -154,7 +154,7 @@ mod tests {
         let mut set = JoinSet::new();
         supervise(&mut set, &ctx, vec![("wedged", stage)]);
         let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
-        assert!(matches!(ev, SessionEvent::StageRestarted { stage: "wedged" }));
+        assert!(matches!(ev, SessionEvent::StageRestarted { stage } if stage == "wedged"));
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         ctx.halt.decommission();

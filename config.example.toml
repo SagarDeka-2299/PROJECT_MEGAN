@@ -6,10 +6,14 @@
 #     vesper --check-config
 #
 # Silero (voice activity) is the only embedded model. Every other task speaks the
-# OpenAI-compatible API: pick a provider + model per task. Providers are defined
-# once below; paste a key and point any task at it.
+# OpenAI-compatible API (STT and TTS may also use ElevenLabs): pick a provider +
+# model per task. Providers are defined once below; paste a key and point any
+# task at it.
 
-# ── Providers (OpenAI-compatible endpoints) ──────────────────────────────────
+# ── Providers ────────────────────────────────────────────────────────────────
+# api = "openai" (default, OpenAI-compatible) | "elevenlabs" (stt + tts) |
+# "deepgram" (stt) | "fish" (Fish Audio tts).
+# extra = { … } is merged into every LLM / judge request body.
 [providers.openai]
 base_url = "https://api.openai.com/v1"
 api_key = ""
@@ -21,9 +25,25 @@ api_key = ""
 [providers.openrouter]
 base_url = "https://openrouter.ai/api/v1"
 api_key = ""
+extra = { reasoning = { enabled = false } }   # thinking models answer at once
+
+[providers.elevenlabs]              # stt: scribe_v2 (tags (laughter)…) · tts: eleven_v4_turbo
+api = "elevenlabs"                  # (voices [laughs]-style tags; `voice` = a voice_id)
+base_url = "https://api.elevenlabs.io/v1"
+api_key = ""
 
 [providers.gemini]
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key = ""
+
+[providers.deepgram]                # stt: nova-3
+api = "deepgram"
+base_url = "https://api.deepgram.com/v1"
+api_key = ""
+
+[providers.fish]                    # tts: s2.1-pro (voices [emotion] tags; `voice` = a voice model id)
+api = "fish"
+base_url = "https://api.fish.audio/v1"
 api_key = ""
 
 [providers.together]
@@ -51,9 +71,23 @@ fallbacks = []                      # e.g. [{ provider = "groq", model = "whispe
 enabled = true                      # false = only the silence timer ends a turn
 provider = "openai"
 model = "gpt-4o-mini"               # small + fast: runs on every pause
+endpoint = "chat"                   # chat | decisions (OpenRouter decision models, e.g.
+                                    # provider = "openrouter", model = "~typesafe/jev-latest")
+                                    # | systemone (Jev's protocol; a local Laya server: provider with
+                                    # base_url = "http://127.0.0.1:8000/v1", model = "english")
 # Not done yet → the judge may pick one of these; each is voiced once at call
 # start and played straight away. [] = never backchannel.
 fillers = ["Mm-hmm.", "Go on.", "I'm listening."]
+# The judge picks the one that fits (never at random) if the user goes quiet
+# mid-turn (after [blueprint] nudge_after_ms). [] = never nudge.
+nudges = ["Are you there?", "Is there more?", "Still with me?", "Hello? Are you still there?",
+          "Anything else you wanted to add?", "Did you want to finish that thought?",
+          "I'm still here. What were you saying?", "Take your time. Go on.", "And then?", "Go ahead, I'm listening."]
+# The judge picks one only when the transcript is unpronounceable nonsense that
+# fits nothing in the conversation; asked once in a row, then the words go to
+# the LLM anyway. [] = never ask.
+repairs = ["Sorry?", "Sorry, can you repeat that?", "I didn't quite catch that.", "Could you say that again?",
+           "Pardon?", "Sorry, I missed that. One more time?", "Come again?", "Hmm, I didn't get that. Can you repeat?"]
 
 [llm]                               # system 2: the reply (streaming /chat/completions)
 provider = "openai"
@@ -104,6 +138,7 @@ output_lead_ms = 200
 silence_timeout_ms = 800            # silence that ends a turn (the judge may end it sooner)
 pause_flush_ms = 250                # a pause this long sends speech to ASR + the judge
 judge_min_chars = 4
+nudge_after_ms = 4000              # quiet this long after the judge rules a turn unfinished → the nudge it picked
 
 str_accumulator_min_len = 20
 str_accumulator_max_len = 150
@@ -126,6 +161,9 @@ retry_attempts = 1
 retry_backoff_ms = 150
 provider_cooldown_ms = 30000
 
+resume_after_noise = true           # sound over the agent pauses it; no words in it → resume where it stopped
+barge_in_hold_ms = 2500             # longest pause awaiting that verdict before it counts as a barge-in
+resume_rewind_ms = 1000            # a resumed reply restarts this far before the cut (0: exactly at the cut)
 bargein_teardown_timeout_ms = 2000
 stage_stall_timeout_ms = 60000
 watchdog_interval_ms = 1000
@@ -133,7 +171,7 @@ max_stage_restarts = 3
 stage_restart_window_ms = 60000
 max_consecutive_failures = 3
 
-# ── Observability (vesper-observe) ───────────────────────────────────────────
-[observe]
-listen = ""                         # e.g. "127.0.0.1:7878": live snapshot + events as JSON over WebSocket
-control = false                     # true: clients may interrupt and insert events / speech / sound
+# ── Remote door: vesperd ↔ web app over WebSocket (no auth) ─────────────────
+[remote]
+listen = ""                         # "127.0.0.1:7878" (this machine) or "0.0.0.0:7878" (trusted LAN only)
+control = false                     # true: clients may start calls (browser audio), interrupt, insert, cache

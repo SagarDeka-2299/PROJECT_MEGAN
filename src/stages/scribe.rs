@@ -9,7 +9,10 @@
 //! (no AND gate):
 //!
 //! - **silence timeout** (slow path) — Pulse marks the last segment
-//!   `end_of_turn`; being FIFO, every earlier segment is transcribed by then;
+//!   `end_of_turn`; being FIFO, every earlier segment is transcribed by then.
+//!   With a judge armed the timeout does not end the turn by itself: it waits
+//!   for the ruling, and a turn ruled *not complete* waits for more words (its
+//!   filler plays) — however long that takes;
 //! - **turn judge** (fast path) — after each transcript the judge (system 1)
 //!   rules on the whole query so far, reading the conversation from the
 //!   context engine. *Complete* → the brain starts now. *Not complete* → its
@@ -18,6 +21,14 @@
 //!
 //! A ruling counts only if nothing newer was said meanwhile — a stale verdict
 //! must never end a turn the user is still adding to.
+//!
+//! **Held playback** (a sound over the agent, see Pulse): with the next
+//! transcription, **system 1** weighs the paused answer (heard / unspoken)
+//! against what the user said — continue it (release the hold; a backchannel
+//! like "uh-huh" is not a new query) or drop it for a new answer (confirm the
+//! barge-in). Without system 1, or if it fails: no words → continue, words →
+//! new answer. An STT failure, or no verdict within `barge_in_hold_ms`,
+//! counts as a barge-in.
 
 use std::sync::{Arc, Mutex};
 
@@ -27,7 +38,8 @@ use tracing::{info, warn};
 
 use crate::context::ContextEngine;
 use crate::events::{GatePath, SessionEvent};
-use crate::resilience::{Judge, Stt};
+use crate::resilience::{Check, Judge, Stt};
+use crate::control::PipeTx;
 use crate::stages::ledger::Ledger;
 use crate::stages::oracle::{Body, Turn};
 use crate::stages::pulse::Speech;
@@ -37,15 +49,22 @@ use crate::traits::TurnVerdict;
 /// The shared single-slot user query.
 pub type QuerySlot = Arc<Mutex<Option<String>>>;
 
+/// The ledger of the answer being delivered (set by the Oracle), so a paused
+/// answer can be weighed: what was heard, what is left.
+pub type OnAir = Arc<Mutex<Option<Arc<Ledger>>>>;
+
 pub struct ScribeIo {
-    pub seg_rx: Shared<mpsc::Receiver<Speech>>,
+    pub seg_rx: Shared<mpsc::UnboundedReceiver<Speech>>,
     pub slot: QuerySlot,
     /// Pulse: the user said more than ASR has been sent.
     pub unsent: watch::Receiver<bool>,
     /// Wakes the Oracle: the turn is over.
     pub brain: Arc<Notify>,
     /// The text queue to TTS (fillers go in as one-phrase turns).
-    pub text: mpsc::Sender<Turn>,
+    pub text: PipeTx<Turn>,
+    /// The answer being delivered, and system 1 to weigh it when paused.
+    pub on_air: OnAir,
+    pub check: Arc<Check>,
 }
 
 pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<Stt>, judge: Judge, context: ContextEngine) {
@@ -63,60 +82,195 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
         }
     };
 
+    let hold_max = std::time::Duration::from_millis(spec.barge_in_hold_ms);
+    let confirm = |why: &str| {
+        if ctx.halt.confirm() {
+            info!(target: "scribe", "⚡ barge-in ({why})");
+            ctx.events.emit(SessionEvent::BargeIn);
+        }
+    };
+
+    // With the judge armed, the silence timeout only *asks* for its ruling:
+    // complete → answer; not complete → a filler, then wait for more words
+    // (quiet for `nudge_after_ms` → the nudge it picked); words that make no
+    // sense → the repair it picked ("Sorry?"), once in a row, and
+    // the words are dropped.
+    let mut ruled: Option<(String, TurnVerdict)> = None; // the last ruling, on this query
+    let mut ended = false; // the silence timeout passed for the pending query
+    let mut filled: Option<String> = None; // the query that already got its filler
+    let mut nudge_at: Option<tokio::time::Instant> = None;
+    // A repair was just asked: the next unclear words go to the LLM anyway
+    // (the STT may simply keep mishearing them).
+    let mut asked_again = false;
+    let pending = || io.slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let judge_now = |judging: &mut JoinSet<_>, query: String| {
+        let (judge, context) = (judge.clone(), context.clone());
+        judging.spawn(async move {
+            let history = context.history().await;
+            let verdict = judge.judge(&history, &query).await;
+            (query, verdict)
+        });
+    };
+
+    // A streaming STT's words as the user speaks, for display.
+    let mut hearing = stt.hearing();
+
     info!(target: "scribe", judge = judge.armed(), "✍️ Scribe online");
     loop {
         tokio::select! {
             biased;
             _ = ctx.halt.killed() => break,
 
+            changed = async { hearing.as_mut().expect("guarded").changed().await }, if hearing.is_some() => match changed {
+                Ok(()) => {
+                    let words = hearing.as_mut().map(|h| h.borrow_and_update().clone()).unwrap_or_default();
+                    ctx.events.emit(SessionEvent::UserHearing(words));
+                }
+                Err(_) => hearing = None, // the provider is gone
+            },
+
+            _ = tokio::time::sleep_until(ctx.halt.held_at().unwrap_or_else(tokio::time::Instant::now) + hold_max), if ctx.halt.is_held() => {
+                confirm("no verdict in time");
+            }
+
+            _ = tokio::time::sleep_until(nudge_at.unwrap_or_else(tokio::time::Instant::now)), if nudge_at.is_some() => {
+                nudge_at = None;
+                if *io.unsent.borrow() || !seg_rx.is_empty() || pending().is_none() {
+                    continue; // they went on, or the turn is over
+                }
+                let nudge = ruled.as_ref().filter(|(q, _)| slot_is(q)).and_then(|(_, v)| v.nudge.clone());
+                if let Some(p) = nudge {
+                    info!(target: "scribe", phrase = %p, "👋 unfinished turn went quiet — nudging");
+                    filler(&ctx, &io.text, p);
+                }
+            }
+
             Some(done) = judging.join_next() => match done {
                 Ok((query, Ok(verdict))) => {
-                    if !slot_is(&query) || *io.unsent.borrow() || !seg_rx.is_empty() {
+                    if !slot_is(&query) {
                         continue; // the user said more since: stale
                     }
-                    ctx.events.emit(SessionEvent::TurnJudged { complete: verdict.complete, filler: verdict.filler.clone() });
-                    if verdict.complete {
-                        fire(GatePath::Fast);
-                    } else if let Some(f) = verdict.filler.filter(|f| !f.trim().is_empty()) {
-                        filler(&ctx, &io.text, f);
+                    ctx.events.emit(SessionEvent::TurnJudged { complete: verdict.complete, filler: verdict.filler.clone(), garbled: verdict.repair.is_some() });
+                    let verdict = once(verdict, asked_again);
+                    ruled = Some((query.clone(), verdict.clone()));
+                    // Words still on their way to ASR: whatever arrives next acts on the ruling.
+                    let quiet = !*io.unsent.borrow() && seg_rx.is_empty();
+                    if let Some(phrase) = verdict.repair {
+                        if quiet {
+                            ask_again(&ctx, &io, &query, phrase);
+                            (ruled, filled, ended, nudge_at, asked_again) = (None, None, false, None, true);
+                        }
+                    } else if verdict.complete {
+                        asked_again = false;
+                        if quiet {
+                            (ended, nudge_at) = (false, None);
+                            fire(GatePath::Fast);
+                        }
+                    } else {
+                        asked_again = false;
+                        info!(target: "scribe", %query, "⏳ system 1: not finished — waiting for more");
+                        if let Some(f) = verdict.filler.filter(|f| quiet && !f.trim().is_empty() && filled.as_deref() != Some(&query)) {
+                            filler(&ctx, &io.text, f);
+                            filled = Some(query);
+                        }
+                        nudge_at = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(spec.nudge_after_ms));
                     }
                 }
-                Ok((_, Err(e))) => ctx.events.emit(SessionEvent::TurnJudgeFailed(format!("{e:#}"))),
+                Ok((query, Err(e))) => {
+                    ctx.events.emit(SessionEvent::TurnJudgeFailed(format!("{e:#}")));
+                    if ended && slot_is(&query) {
+                        ended = false;
+                        fire(GatePath::Slow); // no ruling: the silence decides
+                    }
+                }
                 Err(e) if e.is_cancelled() => {}
                 Err(e) => warn!(target: "scribe", "turn judge task failed: {e}"),
             },
 
             seg = seg_rx.recv() => {
                 let Some(Speech { pcm, end_of_turn }) = seg else { break };
-                // New speech: earlier rulings are moot.
-                judging.abort_all();
                 if !pcm.is_empty() {
                     let _busy = hb.busy();
                     ctx.events.emit(SessionEvent::AsrBusy(true));
                     let result = stt.transcribe(&pcm).await;
                     ctx.events.emit(SessionEvent::AsrBusy(false));
 
+                    // Paused mid-answer: system 1 says whether to go on with it.
+                    if let (true, Ok(said)) = (ctx.halt.is_held(), &result) {
+                        let said = said.as_deref().unwrap_or("").trim().to_string();
+                        if go_on(&ctx, &io, &context, &said).await {
+                            if ctx.halt.release() {
+                                info!(target: "scribe", %said, "▶️ system 1: continue the paused answer");
+                            }
+                            if end_of_turn {
+                                fire(GatePath::Slow);
+                            }
+                            continue; // not a new query
+                        }
+                        confirm("system 1: new answer");
+                    }
+
                     match result {
                         Ok(Some(text)) if !text.trim().is_empty() => {
+                            confirm("words");
+                            // New words: earlier rulings are moot.
+                            judging.abort_all();
+                            (ended, nudge_at) = (false, None);
                             let text = text.trim().to_string();
                             info!(target: "scribe", %text, "🗣️→🔤");
                             ctx.events.emit(SessionEvent::UserTranscript(text.clone()));
-                            let (query, _) = merge(&io.slot, text);
-                            if !end_of_turn && judge.armed() && query.chars().count() >= spec.judge_min_chars {
-                                let (judge, context) = (judge.clone(), context.clone());
-                                judging.spawn(async move {
-                                    let history = context.history().await;
-                                    let verdict = judge.judge(&history, &query).await;
-                                    (query, verdict)
-                                });
+                            let (query, new_turn) = merge(&io.slot, text);
+                            if new_turn {
+                                (ruled, filled) = (None, None);
+                            }
+                            if judge.armed() && query.chars().count() >= spec.judge_min_chars {
+                                judge_now(&mut judging, query);
                             }
                         }
-                        Ok(_) => ctx.events.emit(SessionEvent::Warn(format!("STT heard nothing in {} samples", pcm.len()))),
-                        Err(e) => ctx.turn_failed(&format!("STT: {e:#}")),
+                        Ok(_) => {
+                            let ms = pcm.len() as u64 * 1000 / spec.input_sample_rate_hz.max(1) as u64;
+                            info!(target: "scribe", ms, "🤷 STT heard nothing in this segment");
+                            if ctx.halt.release() {
+                                info!(target: "scribe", "no words in the sound over the agent — it goes on");
+                            } else if !end_of_turn {
+                                ctx.events.emit(SessionEvent::Warn(format!("STT heard nothing in {ms} ms of speech")));
+                            }
+                        }
+                        Err(e) => {
+                            confirm("STT failed");
+                            ctx.turn_failed(&format!("STT: {e:#}"));
+                        }
                     }
                 }
                 if end_of_turn {
-                    fire(GatePath::Slow);
+                    match pending() {
+                        // Too short to judge, or no judge: the silence decides.
+                        Some(query) if judge.armed() && query.chars().count() >= spec.judge_min_chars => {
+                            ended = true;
+                            match &ruled {
+                                Some((q, v)) if *q == query && v.repair.is_some() => {
+                                    ask_again(&ctx, &io, &query, v.repair.clone().unwrap_or_default());
+                                    (ruled, filled, ended, nudge_at, asked_again) = (None, None, false, None, true);
+                                }
+                                Some((q, v)) if *q == query && v.complete => {
+                                    ended = false;
+                                    fire(GatePath::Slow);
+                                }
+                                Some((q, _)) if *q == query => {
+                                    if filled.as_deref() != Some(&query) {
+                                        if let Some(f) = judge.fillers().first() {
+                                            filler(&ctx, &io.text, f.clone());
+                                            filled = Some(query);
+                                        }
+                                    }
+                                }
+                                // The ruling is on its way (or was cut short by words that turned out empty).
+                                _ if judging.is_empty() => judge_now(&mut judging, query),
+                                _ => {}
+                            }
+                        }
+                        _ => fire(GatePath::Slow),
+                    }
                 }
             }
         }
@@ -124,13 +278,46 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
     info!(target: "scribe", "🔇 Scribe stopped");
 }
 
+/// Should the paused answer go on, given what the user said during the pause?
+/// System 1 decides from the conversation and the answer's heard / unspoken
+/// parts; without a verdict, only a sound without words lets it go on.
+async fn go_on(ctx: &Ctx, io: &ScribeIo, context: &ContextEngine, said: &str) -> bool {
+    let ledger = io.on_air.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let (Some(ledger), Some(cut)) = (ledger, ctx.halt.held_at()) else { return said.is_empty() };
+    let (heard, unspoken) = ledger.split_at(cut);
+    let history = context.history().await;
+    match io.check.resume(&history, &heard, &unspoken, said).await {
+        Some(verdict) => {
+            info!(target: "scribe", %said, go_on = verdict, "🧭 system 1 on the paused answer");
+            verdict
+        }
+        None => said.is_empty(),
+    }
+}
+
+/// The words made no sense: drop them (they are not a query) and ask the
+/// user to say it again.
+fn ask_again(ctx: &Ctx, io: &ScribeIo, query: &str, phrase: String) {
+    io.slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+    info!(target: "scribe", %query, %phrase, "🤔 system 1: that made no sense — asking again");
+    filler(ctx, &io.text, phrase);
+}
+
+/// A repair is asked once in a row: unclear words right after one go to the
+/// LLM as they are (a complete turn), since the STT may keep mishearing them.
+fn once(mut verdict: TurnVerdict, asked_again: bool) -> TurnVerdict {
+    if asked_again && verdict.repair.take().is_some() {
+        info!(target: "scribe", "🤔 unclear again — passing it to the LLM anyway");
+        verdict.complete = true;
+    }
+    verdict
+}
+
 /// Queue a filler phrase for speech. It is not part of any reply: a
 /// throwaway ledger keeps it out of the conversation. Dropped if the text
 /// queue is full (a filler is never worth waiting for).
-fn filler(ctx: &Ctx, text: &mpsc::Sender<Turn>, phrase: String) {
-    let (tx, rx) = mpsc::channel(1);
-    let _ = tx.try_send(phrase);
-    let turn = Turn { epoch: ctx.halt.epoch(), body: Body::Sentences(rx), ledger: Arc::new(Ledger::default()) };
+fn filler(_ctx: &Ctx, text: &PipeTx<Turn>, phrase: String) {
+    let turn = Turn { body: Body::Phrase(phrase), ledger: Arc::new(Ledger::default()) };
     let _ = text.try_send(turn);
 }
 
@@ -166,13 +353,38 @@ mod tests {
         }
     }
 
+    /// Words for the first segment, nothing after (the trailing silence).
+    struct Once(std::sync::Mutex<Option<&'static str>>);
+    #[async_trait]
+    impl SpeechDecoder for Once {
+        async fn transcribe(&self, _: &[f32]) -> anyhow::Result<Option<String>> {
+            Ok(self.0.lock().unwrap().take().map(str::to_string))
+        }
+    }
+
+    /// [`Done`], but slow: the silence timeout arrives before the ruling.
+    struct SlowDone;
+    #[async_trait]
+    impl TurnJudge for SlowDone {
+        async fn judge(&self, h: &ChatPrompt, said: &str) -> anyhow::Result<TurnVerdict> {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            Done.judge(h, said).await
+        }
+    }
+
     /// Complete once the query mentions "done"; otherwise backchannels.
+    /// "blah" is mumbling.
     struct Done;
     #[async_trait]
     impl TurnJudge for Done {
         async fn judge(&self, _: &ChatPrompt, said: &str) -> anyhow::Result<TurnVerdict> {
-            let complete = said.contains("done");
-            Ok(TurnVerdict { complete, filler: (!complete).then(|| "Mm-hmm.".into()) })
+            let (complete, garbled) = (said.contains("done"), said.contains("blah"));
+            Ok(TurnVerdict {
+                complete,
+                filler: (!complete && !garbled).then(|| "Mm-hmm.".into()),
+                repair: garbled.then(|| "Sorry?".into()),
+                nudge: (!complete).then(|| "Are you there?".into()),
+            })
         }
     }
 
@@ -180,15 +392,22 @@ mod tests {
         slot: QuerySlot,
         fired: bool,
         filler: Option<String>,
+        /// Every phrase queued for speech (fillers, nudges, repairs).
+        said: Vec<String>,
     }
 
     /// Feed `segments` (`true` = end of turn) and report what happened.
-    async fn run(asr: Fixed, segments: &[bool], judge: Option<Arc<dyn TurnJudge>>) -> Run {
-        let spec = Arc::new(Spec::default());
+    async fn run(asr: impl SpeechDecoder, segments: &[bool], judge: Option<Arc<dyn TurnJudge>>) -> Run {
+        run_with(Spec::default(), asr, segments, judge, Duration::from_millis(200)).await
+    }
+
+    /// [`run`] with `spec`, watching `watch` for the brain to wake.
+    async fn run_with(spec: Spec, asr: impl SpeechDecoder, segments: &[bool], judge: Option<Arc<dyn TurnJudge>>, watch: Duration) -> Run {
+        let spec = Arc::new(spec);
         let (events, _rx) = Events::channel(256);
         let ctx = Ctx::new(spec.clone(), Arc::new(Halt::new()), events.clone());
-        let (seg_tx, seg_rx) = mpsc::channel(8);
-        let (text_tx, mut text_rx) = mpsc::channel::<Turn>(8);
+        let (seg_tx, seg_rx) = mpsc::unbounded_channel();
+        let (text_tx, mut text_rx) = ctx.halt.control().pipe::<Turn>(8);
         let brain = Arc::new(Notify::new());
         let io = ScribeIo {
             seg_rx: shared(seg_rx),
@@ -196,25 +415,26 @@ mod tests {
             unsent: watch::channel(false).1,
             brain: brain.clone(),
             text: text_tx,
+            on_air: Arc::default(),
+            check: Arc::new(crate::resilience::Check::new(None, &spec)),
         };
         let slot = io.slot.clone();
         let stt = Arc::new(Stt::new(vec![Arc::new(asr)], &spec, events));
         let context = ContextEngine::spawn(ContextConfig::default(), Arc::new(EchoLlm)).unwrap();
         let h = tokio::spawn(scribe_loop(ctx.clone(), Arc::default(), io, stt, Judge::new(judge, &spec), context));
         for &end_of_turn in segments {
-            seg_tx.send(Speech { pcm: vec![0.1; 160], end_of_turn }).await.unwrap();
+            seg_tx.send(Speech { pcm: vec![0.1; 160], end_of_turn }).unwrap();
         }
-        let fired = tokio::time::timeout(Duration::from_millis(200), brain.notified()).await.is_ok();
-        let filler = match tokio::time::timeout(Duration::from_millis(50), text_rx.recv()).await.ok().flatten() {
-            Some(mut turn) => match &mut turn.body {
-                Body::Sentences(rx) => rx.recv().await,
-                Body::Sound { .. } => None,
-            },
-            None => None,
-        };
+        let fired = tokio::time::timeout(watch, brain.notified()).await.is_ok();
+        let mut said = Vec::new();
+        while let Ok(Some(mut turn)) = tokio::time::timeout(Duration::from_millis(50), text_rx.recv()).await {
+            if let Body::Phrase(p) = &turn.body {
+                said.push(p.clone());
+            }
+        }
         ctx.halt.decommission();
         h.await.unwrap();
-        Run { slot, fired, filler }
+        Run { slot, fired, filler: said.first().cloned(), said }
     }
 
     #[tokio::test]
@@ -249,5 +469,54 @@ mod tests {
         let r = run(Fixed(Some("I want to")), &[false], Some(Arc::new(Done))).await;
         assert!(!r.fired);
         assert_eq!(r.filler.as_deref(), Some("Mm-hmm."));
+    }
+
+    #[tokio::test]
+    async fn the_silence_does_not_end_a_turn_the_judge_calls_unfinished() {
+        // "I want to", then silence: the ruling (late) says not complete.
+        let r = run(Once(Some("I want to").into()), &[false, true], Some(Arc::new(SlowDone))).await;
+        assert!(!r.fired, "a half sentence must wait for more words");
+        assert_eq!(r.filler.as_deref(), Some("Mm-hmm."));
+    }
+
+    #[tokio::test]
+    async fn the_silence_waits_for_a_complete_ruling_then_answers() {
+        // The ruling arrives after the end-of-turn marker: it must not be dropped.
+        let r = run(Once(Some("I am done").into()), &[false, true], Some(Arc::new(SlowDone))).await;
+        assert!(r.fired);
+        assert_eq!(r.filler, None);
+    }
+
+    #[tokio::test]
+    async fn words_arriving_with_the_silence_are_judged_too() {
+        // The only segment is already the end of the turn.
+        let r = run(Once(Some("I was thinking").into()), &[true], Some(Arc::new(Done))).await;
+        assert!(!r.fired, "judged, and not complete");
+        assert_eq!(r.filler.as_deref(), Some("Mm-hmm."));
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_turn_that_goes_quiet_gets_a_nudge_and_stays_open() {
+        let spec = Spec { nudge_after_ms: 100, ..Spec::default() };
+        let r = run_with(spec, Once(Some("I want to").into()), &[false, true], Some(Arc::new(Done)), Duration::from_millis(400)).await;
+        assert!(!r.fired, "a nudge does not answer the turn");
+        assert_eq!(r.said, ["Mm-hmm.", "Are you there?"]);
+        assert_eq!(r.slot.lock().unwrap().as_deref(), Some("I want to"), "the half sentence waits for the rest");
+    }
+
+    #[tokio::test]
+    async fn mumbling_is_dropped_and_the_user_asked_to_repeat() {
+        let r = run(Once(Some("blah gah").into()), &[true], Some(Arc::new(Done))).await;
+        assert!(!r.fired, "mumbling is never answered");
+        assert_eq!(r.said, ["Sorry?"]);
+        assert!(r.slot.lock().unwrap().is_none(), "the mumbled words are dropped");
+    }
+
+    #[test]
+    fn a_repair_is_asked_once_in_a_row() {
+        let unclear = TurnVerdict { complete: false, repair: Some("Sorry?".into()), ..TurnVerdict::default() };
+        assert_eq!(once(unclear.clone(), false), unclear, "first time: ask again");
+        let passed = once(unclear, true);
+        assert!(passed.complete && passed.repair.is_none(), "right after a repair: on to the LLM");
     }
 }

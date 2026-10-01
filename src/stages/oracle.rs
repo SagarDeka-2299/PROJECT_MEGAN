@@ -38,8 +38,9 @@ use crate::context::{ContextEngine, SemanticCache, TurnRecord};
 use crate::events::{CacheRoute, Phase, SessionEvent};
 use crate::resilience::{Check, Llm};
 use crate::session::{Insert, InsertKind};
+use crate::control::PipeTx;
 use crate::stages::ledger::Ledger;
-use crate::stages::scribe::QuerySlot;
+use crate::stages::scribe::{QuerySlot, OnAir};
 use crate::stages::{Ctx, Owned, Shared};
 use crate::traits::ChatPrompt;
 
@@ -48,8 +49,6 @@ const USER_POLL: Duration = Duration::from_millis(50);
 
 /// One delivery handed to the Chorus.
 pub struct Turn {
-    /// Barge-in epoch the turn belongs to; stale once the epoch moves on.
-    pub epoch: u64,
     pub body: Body,
     pub ledger: Arc<Ledger>,
 }
@@ -59,6 +58,9 @@ pub enum Body {
     Sentences(mpsc::Receiver<String>),
     /// Audio to play as-is (mono, `sample_rate` Hz).
     Sound { pcm: Vec<f32>, sample_rate: u32 },
+    /// A short stand-alone phrase (a filler, nudge or repair): synthesised
+    /// whole and brought up to speech loudness.
+    Phrase(String),
 }
 
 impl Drop for Turn {
@@ -72,13 +74,15 @@ impl Drop for Turn {
 pub struct OracleIo {
     pub brain: Arc<Notify>,
     pub slot: QuerySlot,
-    pub turn_tx: mpsc::Sender<Turn>,
+    pub turn_tx: PipeTx<Turn>,
     /// The external agent's inserts, in order.
     pub inserts: Shared<mpsc::Receiver<Insert>>,
     /// Answers prepared by an external brain, looked up by meaning.
     pub cache: Option<Arc<SemanticCache>>,
     /// System 1's verdict on a cached answer: as-is or as context.
     pub check: Arc<Check>,
+    /// Where the answer being delivered is published (for a paused answer's verdict).
+    pub on_air: OnAir,
 }
 
 /// What a live turn is delivering.
@@ -158,6 +162,8 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
             }
         }
 
+        *io.on_air.lock().unwrap_or_else(|p| p.into_inner()) = live.front().map(|l| l.ledger.clone());
+
         // ── Wait for something to happen ─────────────────────────────────
         let epoch = live.front().map(|l| l.epoch);
         let front_produced = live.len() > 1 || producing.is_none();
@@ -170,7 +176,9 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
                 Ok(r) => r.err(),
                 Err(e) => Some(anyhow::anyhow!("turn task failed: {e}")),
             }),
-            _ = sleep_until(played_out), if played_out.is_some() => Step::PlayedOut,
+            // Held playback is not over: it may resume (the ledger then moves on).
+            _ = sleep_until(played_out), if played_out.is_some() && !ctx.halt.is_held() => Step::PlayedOut,
+            _ = ctx.halt.unheld(), if ctx.halt.is_held() => Step::Recheck,
             _ = async { live.front().expect("guarded").ledger.changed.notified().await }, if !live.is_empty() => Step::Recheck,
             _ = io.brain.notified() => Step::UserTurn,
             i = inserts.recv(), if inserts_open => i.map_or(Step::InsertsClosed, Step::Inserted),
@@ -183,9 +191,10 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
                 if let Some(mut task) = producing.take() {
                     teardown(&ctx, &mut task).await;
                 }
-                let now = Instant::now();
+                // What was heard ends where playback was cut (held), not now.
+                let cut = ctx.halt.cut().unwrap_or_else(Instant::now);
                 for turn in live.drain(..) {
-                    let (heard, unspoken) = turn.ledger.split_at(now);
+                    let (heard, unspoken) = turn.ledger.split_at(cut);
                     interrupted(&ctx, &io.slot, &context, turn, heard, unspoken).await;
                 }
                 if matches!(ctx.events.current_phase(), Phase::Thinking | Phase::Speaking) {
@@ -277,7 +286,7 @@ async fn start(
         }
     };
     drop(sentence_tx); // the producing task holds the only sender
-    io.turn_tx.send(Turn { epoch, body, ledger: ledger.clone() }).await.ok()?;
+    io.turn_tx.send_in(epoch, Turn { body, ledger: ledger.clone() }).await.ok()?;
     Some((Live { what, epoch, ledger, gen_err: None }, task))
 }
 
@@ -333,6 +342,9 @@ async fn completed(ctx: &Ctx, context: &ContextEngine, turn: Live, heard: String
         What::Speech => String::new(),
         What::Sound => return,
     };
+    if !unspoken.is_empty() {
+        warn!(target: "oracle", %heard, %unspoken, "turn settled with words never played");
+    }
     info!(target: "oracle", "✅ turn complete");
     context.commit(TurnRecord { user, assistant: heard, unspoken, interrupted: false }).await;
 }
@@ -388,6 +400,9 @@ struct Brain {
 ///   **as context** (the LLM answers, knowing it). The LLM stream is opened
 ///   with the candidate while system 1 decides, so "as context" costs no
 ///   extra latency; "as-is" drops the stream unread.
+///
+/// The cache lookup (an embedding call) runs *while* the plain LLM stream
+/// opens, so a miss — the usual case — adds no wait; a hit discards it.
 async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: mpsc::Sender<String>, ledger: Arc<Ledger>) -> anyhow::Result<()> {
     let Brain { ctx, llm, context, cache, check } = brain;
     // 1. Context engine: this turn's prompt.
@@ -397,13 +412,17 @@ async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: m
         prompt.system.push_str(&note);
     }
     // 2. Semantic cache: a prepared answer to a question that means the same?
-    let found = match &cache {
-        Some(cache) => cache.recall(&query).await.unwrap_or_else(|e| {
-            warn!(target: "oracle", "semantic cache lookup failed: {e:#}");
-            None
-        }),
-        None => None,
+    //    Looked up while the plain answer's stream opens.
+    let lookup = async {
+        match &cache {
+            Some(cache) => cache.recall(&query).await.unwrap_or_else(|e| {
+                warn!(target: "oracle", "semantic cache lookup failed: {e:#}");
+                None
+            }),
+            None => None,
+        }
     };
+    let (found, plain) = tokio::join!(lookup, llm.generate(&prompt));
     // 3. System 1 routes a candidate; 4. otherwise the brain (system 2) answers.
     let stream = match found {
         Some((hit, true)) => {
@@ -433,7 +452,7 @@ async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: m
             if let Some((best, _)) = found {
                 ctx.events.emit(SessionEvent::CacheLookup { score: best.score, question: None, route: CacheRoute::Miss });
             }
-            llm.generate(&prompt).await
+            plain
         }
     };
     let mut stream = stream?;

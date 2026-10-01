@@ -16,15 +16,44 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use vesper::audio::{f32_to_i16_bytes, i16_bytes_to_f32, rms, Resampler};
 
-use super::Levels;
+use super::{Levels, Meter};
 
 const CHUNK_MS: u64 = 20;
 
+/// Levels + the flush signal, shared with the speaker task (also used by
+/// [`super::BrowserAudio`]).
 #[derive(Default)]
-struct Shared {
+pub(super) struct Shared {
     mic: AtomicU32,
     speaker: AtomicU32,
     flush_gen: AtomicU64,
+}
+
+impl Shared {
+    pub(super) fn set_mic(&self, pcm: &[f32]) {
+        self.mic.store(rms(pcm).to_bits(), Ordering::Relaxed);
+    }
+
+    pub(super) fn flush(&self) {
+        self.flush_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn flush_gen(&self) -> u64 {
+        self.flush_gen.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_speaker(&self, pcm: &[f32]) {
+        let level = if pcm.is_empty() { 0.0 } else { rms(pcm) };
+        self.speaker.store(level.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(super) fn meter(self: &Arc<Self>) -> Meter {
+        let s = self.clone();
+        Arc::new(move || {
+            let get = |a: &AtomicU32| f32::from_bits(a.load(Ordering::Relaxed));
+            Levels { mic: get(&s.mic), speaker: get(&s.speaker) }
+        })
+    }
 }
 
 /// A running file "microphone" + muted "speaker". Drop to stop.
@@ -35,7 +64,7 @@ pub struct FileAudio {
 
 impl FileAudio {
     /// `files`: comma-separated WAV paths.
-    pub fn start(files: &str, input_rate: u32, output_rate: u32, mic_tx: mpsc::Sender<Vec<u8>>, spk_rx: mpsc::Receiver<Vec<u8>>) -> anyhow::Result<Self> {
+    pub fn start(files: &str, input_rate: u32, output_rate: u32, mic_tx: mpsc::UnboundedSender<Vec<u8>>, spk_rx: mpsc::Receiver<Vec<u8>>) -> anyhow::Result<Self> {
         let gap = std::env::var("VESPER_MIC_GAP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(7_000u64);
         let clips = files.split(',').map(|f| read_wav(Path::new(f.trim()), input_rate)).collect::<anyhow::Result<Vec<_>>>()?;
         let shared = Arc::new(Shared::default());
@@ -52,8 +81,8 @@ impl FileAudio {
                 loop {
                     tick.tick().await;
                     let piece = pieces.next().unwrap_or(&silence);
-                    shared.mic.store(rms(piece).to_bits(), Ordering::Relaxed);
-                    if mic_tx.send(f32_to_i16_bytes(piece)).await.is_err() {
+                    shared.set_mic(piece);
+                    if mic_tx.send(f32_to_i16_bytes(piece)).is_err() {
                         return;
                     }
                 }
@@ -61,18 +90,17 @@ impl FileAudio {
         };
         let speaker = {
             let shared = shared.clone();
-            tokio::spawn(speaker(spk_rx, output_rate, shared))
+            tokio::spawn(pace(spk_rx, output_rate, shared))
         };
         Ok(Self { shared, tasks: vec![mic, speaker] })
     }
 
     pub fn flush(&self) {
-        self.shared.flush_gen.fetch_add(1, Ordering::Relaxed);
+        self.shared.flush();
     }
 
-    pub fn levels(&self) -> Levels {
-        let get = |a: &AtomicU32| f32::from_bits(a.load(Ordering::Relaxed));
-        Levels { mic: get(&self.shared.mic), speaker: get(&self.shared.speaker) }
+    pub fn meter(&self) -> Meter {
+        self.shared.meter()
     }
 }
 
@@ -84,9 +112,16 @@ impl Drop for FileAudio {
     }
 }
 
-/// Consume speaker PCM at playback speed, metering it; a flush drops what is queued.
-async fn speaker(mut rx: mpsc::Receiver<Vec<u8>>, rate: u32, shared: Arc<Shared>) {
+/// Longest piece of speaker PCM paced at once, so a flush takes effect within this.
+const PIECE_MS: u64 = 100;
+
+/// Consume speaker PCM at playback speed (like a device would), metering it;
+/// a flush drops what is queued. Paced against a running deadline, not chained
+/// sleeps, which each overshoot a little and drift slower than real time.
+async fn pace(mut rx: mpsc::Receiver<Vec<u8>>, rate: u32, shared: Arc<Shared>) {
+    let piece_len = (rate as u64 * PIECE_MS / 1000).max(1) as usize;
     let mut seen = shared.flush_gen.load(Ordering::Relaxed);
+    let mut due = tokio::time::Instant::now();
     loop {
         let pcm = match tokio::time::timeout(Duration::from_millis(CHUNK_MS), rx.recv()).await {
             Ok(Some(pcm)) => pcm,
@@ -96,15 +131,18 @@ async fn speaker(mut rx: mpsc::Receiver<Vec<u8>>, rate: u32, shared: Arc<Shared>
                 continue;
             }
         };
-        let gen = shared.flush_gen.load(Ordering::Relaxed);
-        if gen != seen {
-            seen = gen;
-            while rx.try_recv().is_ok() {}
-            continue;
+        for piece in i16_bytes_to_f32(&pcm).chunks(piece_len) {
+            let gen = shared.flush_gen.load(Ordering::Relaxed);
+            if gen != seen {
+                seen = gen;
+                while rx.try_recv().is_ok() {}
+                break;
+            }
+            shared.speaker.store(rms(piece).to_bits(), Ordering::Relaxed);
+            due = due.max(tokio::time::Instant::now()); // after a pause, start from now
+            due += Duration::from_secs_f64(piece.len() as f64 / rate as f64);
+            tokio::time::sleep_until(due).await;
         }
-        let samples = i16_bytes_to_f32(&pcm);
-        shared.speaker.store(rms(&samples).to_bits(), Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_secs_f64(samples.len() as f64 / rate as f64)).await;
     }
 }
 

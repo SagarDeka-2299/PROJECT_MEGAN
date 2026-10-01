@@ -31,7 +31,8 @@ use ratatui::Frame;
 use vesper::observe::Judgement;
 use vesper::{CacheRoute, GatePath, InsertKind, Phase, Snapshot};
 
-use crate::history::{Speaker, TranscriptEntry};
+use vesper_link::history::{Speaker, TranscriptEntry};
+use vesper_link::local::Origin;
 use crate::tui::app::App;
 use crate::tui::theme::{self, bold, fg, fit, ACCENT, DANGER, HAIRLINE, MUTE, SUCCESS, TEXT, WARNING};
 
@@ -48,9 +49,9 @@ fn audible(levels: &VecDeque<f32>) -> bool {
 }
 
 pub fn draw(f: &mut Frame, app: &App) {
-    let Some(h) = &app.session_handle else { return };
-    let snap = h.snapshot.borrow().clone();
-    let now = h.observer.now_ms();
+    let Some(call) = &app.call else { return };
+    let snap = call.snapshot.clone();
+    let now = call.now_ms();
     let elapsed = app.call_record.as_ref().map_or(0, |r| r.duration_secs().max(0));
 
     let (label, phase_color) = phase_style(snap.phase);
@@ -61,8 +62,11 @@ pub fn draw(f: &mut Frame, app: &App) {
     ]);
     let notice = snap.notice.as_ref().filter(|n| now.saturating_sub(n.t_ms) < 8_000).map(|n| (n.text.as_str(), if n.error { DANGER } else { WARNING }));
     let mut hints = theme::keys(&[("esc", "end call")]);
-    if let Some(server) = &app.observe {
-        hints.spans.push(Span::styled(format!("   observe ws://{}", server.local_addr()), fg(MUTE)));
+    if call.origin == Origin::Remote {
+        hints.spans.push(Span::styled("   on the web app's audio", fg(MUTE)));
+    }
+    if let Some(addr) = &app.remote {
+        hints.spans.push(Span::styled(format!("   remote ws://{addr}"), fg(MUTE)));
     }
     let body = theme::chrome(f, "call", right, notice, hints);
 
@@ -153,7 +157,7 @@ fn bar_wave(levels: &VecDeque<f32>, width: usize, rows: usize) -> Vec<String> {
 fn draw_pipeline(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot, now: u64) {
     let fresh = |t: u64| now.saturating_sub(t) < FRESH_MS;
     let (idle, busy) = (fg(MUTE), fg(ACCENT));
-    let judge_armed = app.session_handle.as_ref().is_some_and(|h| h.judge_armed);
+    let judge_armed = app.call.as_ref().is_some_and(|c| c.judge_armed);
     let timeout = app.config.blueprint.silence_timeout_ms.max(1);
 
     let vad = if snap.user.speaking { ("speech".to_string(), busy) } else { ("silence".to_string(), idle) };
@@ -174,6 +178,7 @@ fn draw_pipeline(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot, now: u64
         Some(Judgement::Complete) => ("complete → reply".to_string(), fg(SUCCESS)),
         Some(Judgement::NotDone { filler: Some(filler) }) => (format!("not done → \"{filler}\""), fg(WARNING)),
         Some(Judgement::NotDone { filler: None }) => ("not done".to_string(), fg(TEXT)),
+        Some(Judgement::Garbled) => ("unclear → asked to repeat".to_string(), fg(WARNING)),
         Some(Judgement::Failed { reason }) => (format!("failed · {reason}"), fg(DANGER)),
         None => ("waiting for a pause".to_string(), idle),
     };

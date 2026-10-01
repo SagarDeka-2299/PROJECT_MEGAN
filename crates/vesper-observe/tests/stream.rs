@@ -46,7 +46,7 @@ async fn a_client_sees_the_call_as_json_and_can_steer_it() {
     assert_eq!(next(&mut ws).await["kind"], "idle");
 
     let (session, io) = session();
-    server.attach(Observer::spawn(io.events_rx), io.director);
+    server.attach(Observer::spawn(io.events_rx), io.director, None);
     assert_eq!(next(&mut ws).await["kind"], "call_started");
     assert_eq!(next(&mut ws).await["kind"], "snapshot");
 
@@ -72,7 +72,7 @@ async fn commands_are_refused_unless_control_is_on() {
     let server = vesper_observe::Server::bind("127.0.0.1:0", false).await.unwrap();
     let mut ws = connect(&server).await;
     let (session, io) = session();
-    server.attach(Observer::spawn(io.events_rx), io.director);
+    server.attach(Observer::spawn(io.events_rx), io.director, None);
     next_kind(&mut ws, "call_started").await;
     ws.send(Message::text(r#"{"op":"interrupt"}"#)).await.unwrap();
     assert!(next_kind(&mut ws, "error").await["message"].as_str().unwrap().contains("control is off"));
@@ -80,22 +80,14 @@ async fn commands_are_refused_unless_control_is_on() {
 }
 
 #[tokio::test]
-async fn the_dashboard_page_is_served_on_the_same_port() {
+async fn plain_http_is_pointed_at_the_web_app() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let server = vesper_observe::Server::bind("127.0.0.1:0", false).await.unwrap();
-    let get = |path: &'static str| {
-        let addr = server.local_addr();
-        async move {
-            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
-            let mut body = String::new();
-            s.read_to_string(&mut body).await.unwrap();
-            body
-        }
-    };
-    let page = get("/").await;
-    assert!(page.starts_with("HTTP/1.1 200 OK") && page.contains("<title>VESPER"), "{}", &page[..page.len().min(200)]);
-    assert!(get("/nope").await.starts_with("HTTP/1.1 404"));
+    let mut s = tokio::net::TcpStream::connect(server.local_addr()).await.unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+    let mut body = String::new();
+    s.read_to_string(&mut body).await.unwrap();
+    assert!(body.starts_with("HTTP/1.1 426") && body.contains("web app"), "{body}");
 }
 
 #[tokio::test]
@@ -103,7 +95,7 @@ async fn a_late_viewer_gets_the_conversation_so_far_exactly_once() {
     let server = vesper_observe::Server::bind("127.0.0.1:0", false).await.unwrap();
     let (events, rx) = vesper::events::Events::channel(64);
     let (session, io) = session();
-    server.attach(Observer::spawn(rx), io.director);
+    server.attach(Observer::spawn(rx), io.director, None);
     events.emit(vesper::SessionEvent::UserTranscript("said before you came".into()));
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -119,4 +111,44 @@ async fn a_late_viewer_gets_the_conversation_so_far_exactly_once() {
     }
     assert_eq!(said, ["said before you came", "said after"]);
     session.decommission().await;
+}
+
+#[tokio::test]
+async fn a_browser_call_streams_audio_both_ways_and_only_to_its_owner() {
+    let mut server = vesper_observe::Server::bind("127.0.0.1:0", true).await.unwrap();
+    let mut requests = server.requests().unwrap();
+    let (mut owner, mut viewer) = (connect(&server).await, connect(&server).await);
+    next_kind(&mut owner, "idle").await;
+    next_kind(&mut viewer, "idle").await;
+
+    owner.send(Message::text(r#"{"op":"start_call"}"#)).await.unwrap();
+    assert_eq!(next_kind(&mut owner, "ack").await["op"], "start_call");
+    let Some(vesper_observe::Request::StartCall { mut audio }) = requests.recv().await else { panic!("no start") };
+
+    server.notice("heads up");
+    assert_eq!(next_kind(&mut viewer, "error").await["message"], "heads up");
+
+    let (_session, io) = session();
+    let rates = vesper_observe::Rates { input_rate: 16000, output_rate: 24000 };
+    server.attach(Observer::spawn(io.events_rx), io.director, Some(rates));
+    assert_eq!(next_kind(&mut owner, "call_started").await["audio"]["output_rate"], 24000);
+    assert!(next_kind(&mut viewer, "call_started").await["audio"].is_null());
+
+    owner.send(Message::binary(vec![1u8, 2, 3, 4])).await.unwrap();
+    assert_eq!(audio.mic.recv().await.unwrap(), [1, 2, 3, 4]);
+    audio.speaker.send(vec![9, 9]).await.unwrap();
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(2), owner.next()).await.unwrap().unwrap().unwrap();
+        if let Message::Binary(pcm) = msg {
+            assert_eq!(&pcm[..], [9, 9]);
+            break;
+        }
+    }
+
+    viewer.send(Message::text(r#"{"op":"end_call"}"#)).await.unwrap();
+    assert_eq!(next_kind(&mut viewer, "ack").await["op"], "end_call");
+    assert!(matches!(requests.recv().await, Some(vesper_observe::Request::EndCall)));
+
+    drop(owner); // the browser leaves: its mic closes
+    assert!(tokio::time::timeout(Duration::from_secs(2), audio.mic.recv()).await.unwrap().is_none());
 }

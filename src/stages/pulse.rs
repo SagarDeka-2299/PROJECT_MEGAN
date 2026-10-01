@@ -14,6 +14,10 @@
 //!   turn is transcribed — no counter needed;
 //! - **forced flush** — an utterance longer than `asr_chunk_duration_ms`.
 //!
+//! Every sample that goes into a segment is also **fed** to STT the moment it
+//! is captured, so a streaming backend transcribes while the user talks and a
+//! segment only finalizes it; audio dropped from a segment is discarded.
+//!
 //! `unsent` is `true` while the user has said something ASR hasn't been sent
 //! yet — a turn-judge ruling made before that is already stale.
 
@@ -26,7 +30,7 @@ use tracing::{debug, info};
 
 use crate::audio::rms;
 use crate::events::{Phase, SessionEvent};
-use crate::resilience::Vad;
+use crate::resilience::{Stt, Vad};
 use crate::stages::{Ctx, Heartbeat, Shared};
 
 /// Consecutive VAD failures (~3 s at 30 ms frames) before the session gives up
@@ -42,12 +46,12 @@ pub struct Speech {
 }
 
 pub struct PulseIo {
-    pub vad_rx: Shared<mpsc::Receiver<Vec<f32>>>,
-    pub seg_tx: mpsc::Sender<Speech>,
+    pub vad_rx: Shared<mpsc::UnboundedReceiver<Vec<f32>>>,
+    pub seg_tx: mpsc::UnboundedSender<Speech>,
     pub unsent: Arc<watch::Sender<bool>>,
 }
 
-pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>) {
+pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>, stt: Arc<Stt>) {
     let spec = ctx.spec.clone();
     let mut vad_rx = io.vad_rx.lock().await;
     let silence = Duration::from_millis(spec.silence_timeout_ms);
@@ -77,8 +81,9 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                 if ctx.events.current_phase() == Phase::HearingUser {
                     ctx.events.phase(Phase::Listening);
                 }
-                if !*io.unsent.borrow() {
+                if !*io.unsent.borrow() && !speech.is_empty() {
                     speech.clear(); // only trailing silence since the last flush
+                    stt.discard();
                 }
                 if !send(&io, &mut speech, true).await {
                     break;
@@ -116,7 +121,15 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                     if !talking {
                         ctx.events.phase(Phase::HearingUser);
                     }
-                    if ctx.halt.barge_in() {
+                    // Sound over the agent: with `resume_after_noise`, hold
+                    // playback until Scribe hears whether it was words.
+                    if spec.resume_after_noise {
+                        if ctx.halt.hold() {
+                            info!(target: "pulse", "⏸ sound over the agent — holding playback");
+                            ctx.events.emit(SessionEvent::PlaybackHeld);
+                            ctx.events.phase(Phase::HearingUser);
+                        }
+                    } else if ctx.halt.barge_in() {
                         info!(target: "pulse", "⚡ barge-in");
                         ctx.events.emit(SessionEvent::BargeIn);
                         ctx.events.phase(Phase::HearingUser);
@@ -126,7 +139,9 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                     pause_since = None;
                     deadline = Some(Instant::now() + silence);
                     let room = max_samples - speech.len();
-                    speech.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                    let take = &chunk[..chunk.len().min(room)];
+                    speech.extend_from_slice(take);
+                    stt.feed(take);
                     if speech.len() >= max_samples {
                         // Forced flush of an over-long utterance: the turn goes on.
                         debug!(target: "pulse", "max segment length reached — forced flush");
@@ -135,12 +150,17 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         }
                     }
                 } else if !talking {
-                    speech.clear();
+                    if !speech.is_empty() {
+                        speech.clear();
+                        stt.discard();
+                    }
                 } else {
                     // Pauses inside an utterance stay in the segment (ASR needs
                     // them to separate words), as in the reference assistant.
                     let room = max_samples - speech.len();
-                    speech.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                    let take = &chunk[..chunk.len().min(room)];
+                    speech.extend_from_slice(take);
+                    stt.feed(take);
                     let since = *pause_since.get_or_insert_with(Instant::now);
                     if *io.unsent.borrow() && since.elapsed() >= pause {
                         debug!(target: "pulse", "pause flush to ASR");
@@ -174,9 +194,12 @@ async fn send(io: &PulseIo, speech: &mut Vec<f32>, end_of_turn: bool) -> bool {
         return true;
     }
     let pcm = std::mem::replace(speech, Vec::with_capacity(speech.capacity()));
+    if !pcm.is_empty() {
+        debug!(target: "pulse", samples = pcm.len(), end_of_turn, "🎤 segment → STT");
+    }
     // Cleared before the send, so a ruling made on this segment is never stale.
     io.unsent.send_if_modified(|u| std::mem::replace(u, false));
-    io.seg_tx.send(Speech { pcm, end_of_turn }).await.is_ok()
+    io.seg_tx.send(Speech { pcm, end_of_turn }).is_ok()
 }
 
 #[cfg(test)]
@@ -188,30 +211,66 @@ mod tests {
     use crate::stages::shared;
     use crate::traits::EnergyVad;
 
-    type Rig = (Ctx, mpsc::Sender<Vec<f32>>, mpsc::Receiver<Speech>, PulseIo, Arc<Vad>);
+    type Rig = (Ctx, mpsc::UnboundedSender<Vec<f32>>, mpsc::UnboundedReceiver<Speech>, PulseIo, Arc<Vad>);
 
     fn rig(spec: Spec) -> Rig {
         let spec = Arc::new(spec);
         let (events, _rx) = Events::channel(1024);
         let ctx = Ctx::new(spec.clone(), Arc::new(Halt::new()), events);
-        let (vad_tx, vad_rx) = mpsc::channel(64);
-        let (seg_tx, seg_rx) = mpsc::channel(8);
+        let (vad_tx, vad_rx) = mpsc::unbounded_channel();
+        let (seg_tx, seg_rx) = mpsc::unbounded_channel();
         let io = PulseIo { vad_rx: shared(vad_rx), seg_tx, unsent: Arc::new(watch::channel(false).0) };
         let vad = Arc::new(Vad::new(Arc::new(EnergyVad::default()), &spec));
         (ctx, vad_tx, seg_rx, io, vad)
     }
 
-    async fn next(seg_rx: &mut mpsc::Receiver<Speech>) -> Speech {
+    /// Records what it is fed, like a streaming STT backend would hear it.
+    #[derive(Default)]
+    struct Heard(std::sync::Mutex<Vec<f32>>);
+
+    #[async_trait::async_trait]
+    impl crate::traits::SpeechDecoder for Heard {
+        async fn transcribe(&self, _: &[f32]) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        fn feed(&self, pcm: &[f32]) {
+            self.0.lock().unwrap().extend_from_slice(pcm);
+        }
+    }
+
+    fn stt(ctx: &Ctx, heard: Arc<Heard>) -> Arc<Stt> {
+        Arc::new(Stt::new(vec![heard], &ctx.spec, ctx.events.clone()))
+    }
+
+    async fn next(seg_rx: &mut mpsc::UnboundedReceiver<Speech>) -> Speech {
         tokio::time::timeout(Duration::from_millis(500), seg_rx.recv()).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn stt_is_fed_each_frame_as_captured_exactly_what_the_segment_holds() {
+        let spec = Spec { asr_chunk_duration_ms: 100, ..Spec::default() };
+        let (ctx, vad_tx, mut seg_rx, io, vad) = rig(spec);
+        let heard = Arc::new(Heard::default());
+        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, heard.clone())));
+        vad_tx.send(vec![0.3; 480]).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(heard.0.lock().unwrap().len(), 480, "fed on capture, before any segment is cut");
+        for _ in 0..5 {
+            vad_tx.send(vec![0.3; 480]).unwrap();
+        }
+        let seg = next(&mut seg_rx).await;
+        assert_eq!(heard.0.lock().unwrap()[..seg.pcm.len()], seg.pcm[..]);
+        ctx.halt.decommission();
+        h.await.unwrap();
     }
 
     #[tokio::test]
     async fn forced_flush_does_not_end_the_turn() {
         let spec = Spec { asr_chunk_duration_ms: 100, ..Spec::default() };
         let (ctx, vad_tx, mut seg_rx, io, vad) = rig(spec);
-        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad));
+        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, Arc::default())));
         for _ in 0..6 {
-            vad_tx.send(vec![0.3; 480]).await.unwrap();
+            vad_tx.send(vec![0.3; 480]).unwrap();
         }
         let seg = next(&mut seg_rx).await;
         assert_eq!(seg.pcm.len(), 1_600);
@@ -224,9 +283,9 @@ mod tests {
     async fn silence_timeout_sends_the_rest_as_end_of_turn() {
         let spec = Spec { silence_timeout_ms: 50, pause_flush_ms: 40, ..Spec::default() };
         let (ctx, vad_tx, mut seg_rx, io, vad) = rig(spec);
-        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad));
-        vad_tx.send(vec![0.3; 480]).await.unwrap();
-        vad_tx.send(vec![0.0; 480]).await.unwrap();
+        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, Arc::default())));
+        vad_tx.send(vec![0.3; 480]).unwrap();
+        vad_tx.send(vec![0.0; 480]).unwrap();
         let seg = next(&mut seg_rx).await;
         assert_eq!(seg.pcm.len(), 960);
         assert!(seg.end_of_turn);
@@ -238,8 +297,8 @@ mod tests {
     async fn a_late_silence_timeout_leaves_the_reply_phase_alone() {
         let spec = Spec { silence_timeout_ms: 50, ..Spec::default() };
         let (ctx, vad_tx, mut seg_rx, io, vad) = rig(spec);
-        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad));
-        vad_tx.send(vec![0.3; 480]).await.unwrap();
+        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, Arc::default())));
+        vad_tx.send(vec![0.3; 480]).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         ctx.events.phase(Phase::Thinking); // the judge ended the turn first
         assert!(next(&mut seg_rx).await.end_of_turn);
@@ -250,11 +309,11 @@ mod tests {
 
     #[tokio::test]
     async fn speech_during_active_turn_fires_barge_in_once() {
-        let (ctx, vad_tx, _seg_rx, io, vad) = rig(Spec::default());
+        let (ctx, vad_tx, _seg_rx, io, vad) = rig(Spec { resume_after_noise: false, ..Spec::default() });
         ctx.halt.begin_turn();
-        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad));
+        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, Arc::default())));
         for _ in 0..3 {
-            vad_tx.send(vec![0.3; 480]).await.unwrap();
+            vad_tx.send(vec![0.3; 480]).unwrap();
         }
         tokio::time::timeout(Duration::from_millis(500), ctx.halt.interrupted(0)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -264,14 +323,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sound_during_active_turn_only_holds_playback_by_default() {
+        let (ctx, vad_tx, _seg_rx, io, vad) = rig(Spec::default());
+        ctx.halt.begin_turn();
+        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, Arc::default())));
+        for _ in 0..3 {
+            vad_tx.send(vec![0.3; 480]).unwrap();
+        }
+        tokio::time::timeout(Duration::from_millis(500), ctx.halt.held()).await.unwrap();
+        assert_eq!(ctx.halt.epoch(), 0, "held, not cancelled: the verdict is Scribe's");
+        assert!(ctx.halt.is_turn_active());
+        ctx.halt.decommission();
+        h.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_short_pause_sends_speech_to_asr_without_ending_the_turn() {
         let spec = Spec { pause_flush_ms: 40, silence_timeout_ms: 2_000, ..Spec::default() };
         let (ctx, vad_tx, mut seg_rx, io, vad) = rig(spec);
         let unsent = io.unsent.subscribe();
-        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad));
-        vad_tx.send(vec![0.3; 480]).await.unwrap();
+        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, Arc::default())));
+        vad_tx.send(vec![0.3; 480]).unwrap();
         for _ in 0..4 {
-            vad_tx.send(vec![0.0; 480]).await.unwrap();
+            vad_tx.send(vec![0.0; 480]).unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let seg = next(&mut seg_rx).await;

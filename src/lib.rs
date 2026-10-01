@@ -39,7 +39,7 @@
 //!         answer_check: None,
 //!     };
 //!     let (session, mut io) = NexusSession::awaken(Spec::default(), backends, context)?;
-//!     io.input_tx.send(vec![0u8; 640]).await?;          // mic PCM in
+//!     io.input_tx.send(vec![0u8; 640])?;                // mic PCM in (never waits)
 //!     while let Some(pcm) = io.output_rx.recv().await {  // speaker PCM out
 //!         let _ = pcm;
 //!         break;
@@ -51,6 +51,7 @@
 
 pub mod audio;
 pub mod config;
+pub mod control;
 pub mod error;
 pub mod events;
 pub mod interrupt;
@@ -60,6 +61,7 @@ pub mod observe;
 mod resilience;
 pub mod session;
 mod stages;
+pub mod trace;
 pub mod traits;
 
 pub use config::Spec;

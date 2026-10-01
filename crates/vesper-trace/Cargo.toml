@@ -1,0 +1,16 @@
+[package]
+name        = "vesper-trace"
+version     = "0.1.0"
+edition     = "2021"
+rust-version.workspace = true
+description = "Exact I/O traces of every provider call: SQLite (snowflake schema) + WAV files, written off the pipeline"
+license     = "MIT"
+
+[dependencies]
+vesper   = { path = "../.." }
+anyhow   = { workspace = true }
+tokio    = { workspace = true, features = ["sync"] }
+tracing  = { workspace = true }
+sha2     = { workspace = true }
+serde    = { workspace = true }
+rusqlite = { version = "0.32", features = ["bundled"] }

@@ -22,13 +22,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use tokio::sync::mpsc;
 
 use crate::config::Spec;
 use crate::error::{is_transient, transient};
 use crate::events::{Events, SessionEvent};
 use crate::traits::{
     AnswerCheck, ChatPrompt, SpeechDecoder, SpeechSynth, ThinkingEngine, TokenStream, TurnJudge, TurnVerdict,
-    VoiceActivation,
+    VoiceActivation, Voiced, Word,
 };
 
 /// Deadline + retry budget for one kind of call.
@@ -107,7 +108,7 @@ impl<T: ?Sized> Chain<T> {
         let prev = self.last_used.swap(i, Ordering::Relaxed);
         if prev != i {
             self.events.emit(SessionEvent::ProviderFailover {
-                slot: self.slot,
+                slot: self.slot.into(),
                 from: prev,
                 to: i,
                 reason: reason.to_string(),
@@ -161,6 +162,21 @@ impl Stt {
             .call(|_, p| async move { attempt(self.policy, "stt", || p.transcribe(pcm)).await })
             .await
     }
+
+    /// Captured audio for streaming providers (every one, so a failover
+    /// target has heard it too).
+    pub fn feed(&self, pcm: &[f32]) {
+        self.chain.providers.iter().for_each(|p| p.feed(pcm));
+    }
+
+    pub fn discard(&self) {
+        self.chain.providers.iter().for_each(|p| p.discard());
+    }
+
+    /// The live words of the first provider that streams them.
+    pub fn hearing(&self) -> Option<tokio::sync::watch::Receiver<String>> {
+        self.chain.providers.iter().find_map(|p| p.hearing())
+    }
 }
 
 /// Text-to-speech with deadlines, retries and failover. Returns the audio and
@@ -176,7 +192,12 @@ pub struct Speech {
     pub pcm: Vec<f32>,
     pub rate: u32,
     pub cached: bool,
+    /// The sentence's word timings so far (see [`Voiced::words`]).
+    pub words: Vec<Word>,
 }
+
+/// A phrase's audio, its rate and its word timings.
+type Phrase = (Arc<[f32]>, u32, Arc<[Word]>);
 
 /// Audio kept for repeated phrases (fillers, acknowledgements).
 const PHRASE_CACHE_SECONDS: f32 = 120.0;
@@ -185,28 +206,28 @@ const PHRASE_CACHE_SECONDS: f32 = 120.0;
 /// audio passes [`PHRASE_CACHE_SECONDS`].
 #[derive(Default)]
 struct PhraseCache {
-    audio: std::collections::HashMap<String, (Arc<[f32]>, u32)>,
+    audio: std::collections::HashMap<String, Phrase>,
     order: std::collections::VecDeque<String>,
     seconds: f32,
 }
 
 impl PhraseCache {
-    fn get(&self, text: &str) -> Option<(Arc<[f32]>, u32)> {
+    fn get(&self, text: &str) -> Option<Phrase> {
         self.audio.get(text).cloned()
     }
 
-    fn put(&mut self, text: &str, pcm: &[f32], rate: u32) {
+    fn put(&mut self, text: &str, pcm: &[f32], rate: u32, words: &[Word]) {
         let secs = pcm.len() as f32 / rate.max(1) as f32;
         if secs > PHRASE_CACHE_SECONDS || self.audio.contains_key(text) {
             return;
         }
         while self.seconds + secs > PHRASE_CACHE_SECONDS {
             let Some(old) = self.order.pop_front() else { break };
-            if let Some((pcm, rate)) = self.audio.remove(&old) {
+            if let Some((pcm, rate, _)) = self.audio.remove(&old) {
                 self.seconds -= pcm.len() as f32 / rate.max(1) as f32;
             }
         }
-        self.audio.insert(text.to_string(), (pcm.into(), rate));
+        self.audio.insert(text.to_string(), (pcm.into(), rate, words.into()));
         self.order.push_back(text.to_string());
         self.seconds += secs;
     }
@@ -221,12 +242,91 @@ impl Tts {
         }
     }
 
+    /// Stream the speech for `text` to `out`, piece by piece (each piece
+    /// carries its rate). A cached phrase goes as one piece. A provider may be
+    /// retried or failed over only until its first piece went out — after
+    /// that, a break ends the sentence early rather than repeat what played.
+    pub async fn synthesize_stream(&self, text: &str, out: &mpsc::Sender<Speech>) -> anyhow::Result<()> {
+        let key = text.trim();
+        let hit = self.phrases.lock().unwrap_or_else(|p| p.into_inner()).get(key);
+        if let Some((pcm, rate, words)) = hit {
+            let _ = out.send(Speech { pcm: pcm.to_vec(), rate, cached: true, words: words.to_vec() }).await;
+            return Ok(());
+        }
+        let sent = std::sync::atomic::AtomicBool::new(false);
+        let whole = self
+            .chain
+            .call(|_, p| {
+                let sent = &sent;
+                async move {
+                    let mut tries = 0;
+                    loop {
+                        match self.stream_once(&p, text, out, sent).await {
+                            Ok((whole, words)) => return Ok((whole, p.sample_rate_hz(), words)),
+                            Err(e) if sent.load(Ordering::Relaxed) => {
+                                tracing::warn!(target: "resilience", "tts stream broke mid-sentence: {e:#}");
+                                return Ok((Vec::new(), p.sample_rate_hz(), Vec::new())); // partial: never cached
+                            }
+                            Err(e) if is_transient(&e) && tries < self.policy.retries => {
+                                tries += 1;
+                                tokio::time::sleep(self.policy.backoff).await;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            })
+            .await?;
+        if !whole.0.is_empty() {
+            self.phrases.lock().unwrap_or_else(|p| p.into_inner()).put(key, &whole.0, whole.1, &whole.2);
+        }
+        Ok(())
+    }
+
+    /// One provider's stream of `text` to `out`; every piece must arrive
+    /// within the call deadline (a stall guard). Returns the whole audio and
+    /// its last word timings.
+    async fn stream_once(&self, p: &Arc<dyn SpeechSynth>, text: &str, out: &mpsc::Sender<Speech>, sent: &std::sync::atomic::AtomicBool) -> anyhow::Result<(Vec<f32>, Vec<Word>)> {
+        let rate = p.sample_rate_hz();
+        let (tx, mut rx) = mpsc::channel::<Voiced>(64);
+        let synth = p.synthesize_stream(text, &tx);
+        tokio::pin!(synth);
+        let (mut whole, mut timings) = (Vec::new(), Vec::new());
+        loop {
+            let Voiced { pcm, words } = tokio::select! {
+                r = &mut synth => {
+                    while let Ok(Voiced { pcm, words }) = rx.try_recv() {
+                        whole.extend_from_slice(&pcm);
+                        if !words.is_empty() {
+                            timings.clone_from(&words);
+                        }
+                        let _ = out.send(Speech { pcm, rate, cached: false, words }).await;
+                    }
+                    return r.map(|()| (whole, timings));
+                }
+                piece = tokio::time::timeout(self.policy.timeout, rx.recv()) => match piece {
+                    Ok(Some(piece)) => piece,
+                    Ok(None) => unreachable!("the sender lives in this frame"),
+                    Err(_) => return Err(transient(anyhow::anyhow!("tts: no audio for {:?}", self.policy.timeout))),
+                },
+            };
+            sent.store(true, Ordering::Relaxed);
+            whole.extend_from_slice(&pcm);
+            if !words.is_empty() {
+                timings.clone_from(&words);
+            }
+            if out.send(Speech { pcm, rate, cached: false, words }).await.is_err() {
+                return Ok((whole, timings)); // the listener is gone (barge-in)
+            }
+        }
+    }
+
     /// Speech for `text`: from the phrase cache when this exact text was
     /// synthesised before, otherwise from the provider chain (then cached).
     pub async fn synthesize(&self, text: &str) -> anyhow::Result<Speech> {
         let key = text.trim();
-        if let Some((pcm, rate)) = self.phrases.lock().unwrap_or_else(|p| p.into_inner()).get(key) {
-            return Ok(Speech { pcm: pcm.to_vec(), rate, cached: true });
+        if let Some((pcm, rate, words)) = self.phrases.lock().unwrap_or_else(|p| p.into_inner()).get(key) {
+            return Ok(Speech { pcm: pcm.to_vec(), rate, cached: true, words: words.to_vec() });
         }
         let (pcm, rate) = self
             .chain
@@ -236,9 +336,9 @@ impl Tts {
             })
             .await?;
         if !pcm.is_empty() {
-            self.phrases.lock().unwrap_or_else(|p| p.into_inner()).put(key, &pcm, rate);
+            self.phrases.lock().unwrap_or_else(|p| p.into_inner()).put(key, &pcm, rate, &[]);
         }
-        Ok(Speech { pcm, rate, cached: false })
+        Ok(Speech { pcm, rate, cached: false, words: Vec::new() })
     }
 }
 
@@ -351,6 +451,19 @@ pub struct Check {
 impl Check {
     pub fn new(inner: Option<Arc<dyn AnswerCheck>>, spec: &Spec) -> Self {
         Self { inner, timeout: Spec::ms(spec.judge_timeout_ms) }
+    }
+
+    /// System 1 on a paused answer: `Some(continue?)`, or `None` without a
+    /// system 1 or when it failed / was too slow (the caller decides then).
+    pub async fn resume(&self, history: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str) -> Option<bool> {
+        let check = self.inner.as_ref()?;
+        match deadline(self.timeout, "resume check", check.resume(history, heard, unspoken, user_said)).await {
+            Ok(go_on) => Some(go_on),
+            Err(e) => {
+                tracing::warn!(target: "scribe", "resume check failed: {e:#}");
+                None
+            }
+        }
     }
 
     pub async fn fits(&self, history: &ChatPrompt, user_said: &str, question: &str, answer: &str) -> bool {
@@ -483,9 +596,9 @@ mod tests {
     fn the_phrase_cache_evicts_oldest_past_its_audio_budget() {
         let mut c = PhraseCache::default();
         let minute = vec![0.0; 60 * 1_000];
-        c.put("a", &minute, 1_000);
-        c.put("b", &minute, 1_000);
-        c.put("c", &minute, 1_000); // 180 s > 120 s budget: "a" goes
+        c.put("a", &minute, 1_000, &[]);
+        c.put("b", &minute, 1_000, &[]);
+        c.put("c", &minute, 1_000, &[]); // 180 s > 120 s budget: "a" goes
         assert!(c.get("a").is_none() && c.get("b").is_some() && c.get("c").is_some());
     }
 }

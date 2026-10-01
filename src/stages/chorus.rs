@@ -15,25 +15,36 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::audio::Resampler;
+use crate::audio::{level, Resampler};
+use crate::control::{PipeRx, PipeTx};
 use crate::events::SessionEvent;
-use crate::resilience::Tts;
+use crate::resilience::{Speech, Tts};
 use crate::stages::ledger::Ledger;
 use crate::stages::oracle::{Body, Turn};
 use crate::stages::{Ctx, Heartbeat, Shared};
+use crate::traits::Word;
 
-/// One synthesized sentence on its way to the speaker.
+/// One synthesized sentence — or one streamed piece of it — on its way to the speaker.
 pub struct Segment {
-    pub epoch: u64,
     pub text: String,
+    /// A later piece of the sentence before it (its `text` is empty).
+    pub cont: bool,
     /// Mono f32 at `Spec::output_sample_rate_hz`.
     pub pcm: Vec<f32>,
+    /// The sentence's word timings so far (empty: none reported).
+    pub words: Vec<Word>,
     pub ledger: Arc<Ledger>,
 }
 
+/// Loudness a short phrase is brought up to (RMS), and the most it is
+/// boosted: a TTS may render a hum like "Mm-hmm" far below its speech.
+// ponytail: fixed target near this voice's speech level; measure the reply's level if voices vary.
+const PHRASE_DBFS: f32 = -22.0;
+const PHRASE_MAX_GAIN_DB: f32 = 30.0;
+
 pub struct ChorusIo {
-    pub turn_rx: Shared<mpsc::Receiver<Turn>>,
-    pub seg_tx: mpsc::Sender<Segment>,
+    pub turn_rx: Shared<PipeRx<Turn>>,
+    pub seg_tx: PipeTx<Segment>,
 }
 
 pub async fn chorus_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ChorusIo, tts: Arc<Tts>) {
@@ -41,20 +52,19 @@ pub async fn chorus_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ChorusIo, tts: Arc<Tt
     let mut resamplers: HashMap<u32, Resampler> = HashMap::new();
     info!(target: "chorus", "🎤 Chorus online");
     loop {
-        let mut turn = tokio::select! {
+        // The pipe never hands out a turn a restart dropped.
+        let turn = tokio::select! {
             biased;
             _ = ctx.halt.killed() => break,
             t = turn_rx.recv() => match t { Some(t) => t, None => break },
         };
-        if turn.epoch != ctx.halt.epoch() {
-            continue; // stale turn: dropping it marks synthesis finished
-        }
-        let epoch = turn.epoch;
+        let run = turn.run;
+        let mut turn = turn.into_inner();
         tokio::select! {
             biased;
             _ = ctx.halt.killed() => break,
-            _ = ctx.halt.interrupted(epoch) => info!(target: "chorus", "⚡ turn abandoned"),
-            _ = synth_turn(&ctx, &hb, &tts, &mut turn, &io.seg_tx, &mut resamplers) => {}
+            _ = ctx.halt.interrupted(run) => info!(target: "chorus", "⚡ turn abandoned"),
+            _ = synth_turn(&ctx, &hb, &tts, run, &mut turn, &io.seg_tx, &mut resamplers) => {}
         }
     }
     info!(target: "chorus", "🔇 Chorus stopped");
@@ -64,8 +74,9 @@ async fn synth_turn(
     ctx: &Ctx,
     hb: &Heartbeat,
     tts: &Tts,
+    run: u64,
     turn: &mut Turn,
-    seg_tx: &mpsc::Sender<Segment>,
+    seg_tx: &PipeTx<Segment>,
     resamplers: &mut HashMap<u32, Resampler>,
 ) {
     let max_chars = ctx.spec.tts_max_segment_chars;
@@ -76,14 +87,32 @@ async fn synth_turn(
             // Inserted audio: straight to playback, at the output rate.
             match resample(resamplers, pcm, *sample_rate, out_rate) {
                 Ok(pcm) if !pcm.is_empty() => {
-                    let _ = seg_tx.send(Segment { epoch: turn.epoch, text: String::new(), pcm, ledger: turn.ledger.clone() }).await;
+                    turn.ledger.queued();
+                    let _ = seg_tx.send_in(run, Segment { text: String::new(), cont: false, pcm, words: Vec::new(), ledger: turn.ledger.clone() }).await;
                 }
                 Ok(_) => {}
                 Err(e) => ctx.events.emit(SessionEvent::Error(format!("inserted sound: {e:#}"))),
             }
             return;
         }
+        Body::Phrase(text) => {
+            let _busy = hb.busy();
+            match tts.synthesize(text).await {
+                Ok(speech) => match resample(resamplers, &speech.pcm, speech.rate, out_rate) {
+                    Ok(mut pcm) if !pcm.is_empty() => {
+                        level(&mut pcm, PHRASE_DBFS, PHRASE_MAX_GAIN_DB);
+                        turn.ledger.queued();
+                        let _ = seg_tx.send_in(run, Segment { text: text.clone(), cont: false, pcm, words: speech.words, ledger: turn.ledger.clone() }).await;
+                    }
+                    Ok(_) => {}
+                    Err(e) => ctx.events.emit(SessionEvent::Error(format!("phrase resample: {e:#}"))),
+                },
+                Err(e) => warn!(target: "chorus", phrase = %text, "phrase not voiced: {e:#}"),
+            }
+            return;
+        }
     };
+    let ledger = turn.ledger.clone();
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut idx = 0usize;
     loop {
@@ -100,31 +129,75 @@ async fn synth_turn(
         idx += 1;
         ctx.events.emit(SessionEvent::TtsActive { sentence_idx: idx, chars: text.chars().count() });
 
-        let pcm = {
-            let _busy = hb.busy();
-            match tts.synthesize(&text).await {
-                Ok(speech) => {
-                    ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: idx, samples: speech.pcm.len(), cached: speech.cached });
-                    resample(resamplers, &speech.pcm, speech.rate, out_rate)
-                }
-                Err(e) => Err(e),
+        // Stream: each piece plays as soon as it arrives. A piece at another
+        // rate than the output is buffered and resampled with the whole
+        // sentence (resampling tiny pieces separately would click at every
+        // edge) — so set the TTS rate to the output rate.
+        let _busy = hb.busy();
+        let (tx, mut rx) = mpsc::channel::<Speech>(64);
+        let synth = {
+            let text = text.clone();
+            async move {
+                let r = tts.synthesize_stream(&text, &tx).await;
+                drop(tx);
+                r
             }
         };
-        match pcm {
-            Ok(pcm) if !pcm.is_empty() => {
-                let seg = Segment { epoch: turn.epoch, text, pcm, ledger: turn.ledger.clone() };
-                if seg_tx.send(seg).await.is_err() {
-                    return;
+        let play = async {
+            let (mut samples, mut cached, mut pieces) = (0usize, false, 0usize);
+            let mut other_rate: Option<(Vec<f32>, u32)> = None;
+            let mut words = Vec::new(); // the latest timings, for the resampled sentence
+            while let Some(piece) = rx.recv().await {
+                (samples, cached) = (samples + piece.pcm.len(), cached || piece.cached);
+                if piece.rate == out_rate {
+                    if !piece.pcm.is_empty() && !queue_piece(seg_tx, run, &ledger, &text, pieces > 0, piece.pcm, piece.words).await {
+                        return None;
+                    }
+                    pieces += 1;
+                } else {
+                    if !piece.words.is_empty() {
+                        words = piece.words;
+                    }
+                    other_rate.get_or_insert_with(|| (Vec::new(), piece.rate)).0.extend_from_slice(&piece.pcm);
                 }
             }
+            if let Some((pcm, rate)) = other_rate {
+                match resample(resamplers, &pcm, rate, out_rate) {
+                    Ok(pcm) if !pcm.is_empty() => {
+                        if !queue_piece(seg_tx, run, &ledger, &text, pieces > 0, pcm, words).await {
+                            return None;
+                        }
+                        pieces += 1;
+                    }
+                    Ok(_) => {}
+                    Err(e) => ctx.events.emit(SessionEvent::Error(format!("TTS resample: {e:#}"))),
+                }
+            }
+            Some((samples, cached, pieces))
+        };
+        let (result, played) = tokio::join!(synth, play);
+        let Some((samples, cached, pieces)) = played else { return }; // Echo is gone
+        if samples > 0 {
+            ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: idx, samples, cached });
+        }
+        match result {
             // The sentence stays in the ledger as unspoken — never silently lost.
-            Ok(_) => ctx.events.emit(SessionEvent::Warn(format!("TTS returned no audio for: \"{text}\""))),
+            Ok(()) if pieces == 0 => ctx.events.emit(SessionEvent::Warn(format!("TTS returned no audio for: \"{text}\""))),
+            Ok(()) => {}
             Err(e) => {
                 warn!(target: "chorus", "TTS failed: {e:#}");
                 ctx.events.emit(SessionEvent::Error(format!("TTS: {e:#}")));
             }
         }
     }
+}
+
+/// Hand one piece of a sentence to playback (the first piece carries the
+/// sentence's text). `false` if Echo is gone.
+async fn queue_piece(seg_tx: &PipeTx<Segment>, run: u64, ledger: &Arc<Ledger>, text: &str, cont: bool, pcm: Vec<f32>, words: Vec<Word>) -> bool {
+    ledger.queued();
+    let text = if cont { String::new() } else { text.to_string() };
+    seg_tx.send_in(run, Segment { text, cont, pcm, words, ledger: ledger.clone() }).await.is_ok()
 }
 
 fn resample(cache: &mut HashMap<u32, Resampler>, pcm: &[f32], from: u32, to: u32) -> anyhow::Result<Vec<f32>> {

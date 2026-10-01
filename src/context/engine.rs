@@ -108,7 +108,13 @@ impl Engine {
                 v
             })
             .collect();
-        assemble(&AssembleInput { system: &system, history: &history, current_user: user, budget_tokens: self.cfg.compose_budget_tokens })
+        let prompt = assemble(&AssembleInput { system: &system, history: &history, current_user: user, budget_tokens: self.cfg.compose_budget_tokens });
+        tracing::trace!(target: "context", "🧾 system block\n{}", prompt.system);
+        if tracing::enabled!(target: "context", tracing::Level::DEBUG) {
+            let kept = prompt.messages.len().saturating_sub(usize::from(user.is_some()));
+            debug!(target: "context", turns = self.working.len(), messages_kept = kept, system_chars = prompt.system.len(), "🧾 composed\n{}", prompt.messages.iter().map(|m| format!("  {:?}: {}", m.role, m.content)).collect::<Vec<_>>().join("\n"));
+        }
+        prompt
     }
 
     fn maybe_compact(&mut self) {

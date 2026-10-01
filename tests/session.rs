@@ -32,14 +32,14 @@ fn pcm(ms: usize, amp: f32) -> Vec<u8> {
 
 async fn say(io: &SessionIo, speech_ms: usize) {
     for _ in 0..speech_ms / 30 {
-        let _ = io.input_tx.send(pcm(30, 0.3)).await;
+        let _ = io.input_tx.send(pcm(30, 0.3));
         sleep(Duration::from_millis(30)).await;
     }
 }
 
 async fn silence(io: &SessionIo, ms: usize) {
     for _ in 0..ms / 30 {
-        let _ = io.input_tx.send(pcm(30, 0.0)).await;
+        let _ = io.input_tx.send(pcm(30, 0.0));
         sleep(Duration::from_millis(30)).await;
     }
 }
@@ -72,7 +72,7 @@ async fn timeline(rig: &mut Rig, dur: Duration) -> Vec<Item> {
     let end = Instant::now() + dur;
     let mut items = vec![];
     while Instant::now() < end {
-        let _ = rig.io.input_tx.try_send(pcm(30, 0.0));
+        let _ = rig.io.input_tx.send(pcm(30, 0.0));
         let tick = sleep(Duration::from_millis(30));
         tokio::pin!(tick);
         loop {
@@ -178,7 +178,7 @@ async fn failed_primary_llm_fails_over_to_the_next_provider() {
     let mut rig = start(Arc::new(Words("hello")), vec![Arc::new(Broken), Arc::new(EchoLlm)], Arc::new(LongTone(0.1)), spec());
     say(&rig.io, 300).await;
     let (events, bytes) = run_for(&mut rig, Duration::from_millis(2_000)).await;
-    assert!(events.iter().any(|e| matches!(e, SessionEvent::ProviderFailover { slot: "llm", from: 0, to: 1, .. })), "{events:#?}");
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::ProviderFailover { slot, from: 0, to: 1, .. } if slot == "llm")), "{events:#?}");
     assert!(bytes > 0);
     rig.session.decommission().await;
 }
@@ -247,7 +247,7 @@ struct Judge;
 impl TurnJudge for Judge {
     async fn judge(&self, _: &ChatPrompt, said: &str) -> anyhow::Result<TurnVerdict> {
         let complete = said.contains("done");
-        Ok(TurnVerdict { complete, filler: (!complete).then(|| "Mm-hmm.".into()) })
+        Ok(TurnVerdict { complete, filler: (!complete).then(|| "Mm-hmm.".into()), ..TurnVerdict::default() })
     }
     fn fillers(&self) -> Vec<String> {
         vec!["Mm-hmm.".into()]
@@ -277,7 +277,7 @@ async fn a_complete_ruling_ends_the_turn_before_the_silence_timeout() {
     let started = Instant::now();
     let mut fired = None;
     while started.elapsed() < Duration::from_millis(1_500) && fired.is_none() {
-        let _ = rig.io.input_tx.try_send(pcm(30, 0.0));
+        let _ = rig.io.input_tx.send(pcm(30, 0.0));
         if let Ok(Some(SessionEvent::GateFired { path })) = tokio::time::timeout(Duration::from_millis(30), rig.io.events_rx.recv()).await {
             fired = Some(path);
         }
@@ -287,14 +287,12 @@ async fn a_complete_ruling_ends_the_turn_before_the_silence_timeout() {
 }
 
 #[tokio::test]
-async fn an_incomplete_ruling_plays_the_filler_and_the_timeout_still_ends_the_turn() {
+async fn an_incomplete_ruling_plays_the_filler_and_waits_for_more_words() {
     let mut rig = judged("I want to", Spec { silence_timeout_ms: 1_000, pause_flush_ms: 150, ..spec() });
     say(&rig.io, 300).await;
-    let items = timeline(&mut rig, Duration::from_millis(2_000)).await;
-    let first_audio = items.iter().position(|i| matches!(i, Item::Audio(_))).expect("the filler never played");
-    let fired = items.iter().position(|i| matches!(i, Item::Event(SessionEvent::GateFired { .. }))).expect("the timeout never ended the turn");
-    assert!(first_audio < fired, "the filler must play while the user may still go on");
-    assert!(matches!(items[fired], Item::Event(SessionEvent::GateFired { path: vesper::GatePath::Slow })));
+    let items = timeline(&mut rig, Duration::from_millis(3_000)).await;
+    assert!(items.iter().any(|i| matches!(i, Item::Audio(_))), "the filler never played");
+    assert!(pos(&items, |e| matches!(e, SessionEvent::GateFired { .. })).is_none(), "the silence alone must not end an unfinished turn");
     rig.session.decommission().await;
 }
 
@@ -313,7 +311,7 @@ async fn until_speaking(rig: &mut Rig) {
     say(&rig.io, 300).await;
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        let _ = rig.io.input_tx.try_send(pcm(30, 0.0));
+        let _ = rig.io.input_tx.send(pcm(30, 0.0));
         if let Ok(Some(SessionEvent::State(vesper::Phase::Speaking))) = tokio::time::timeout(Duration::from_millis(30), rig.io.events_rx.recv()).await {
             return;
         }
@@ -419,6 +417,9 @@ impl AnswerCheck for Approve {
     async fn fits(&self, _: &ChatPrompt, _: &str, _: &str, answer: &str) -> anyhow::Result<bool> {
         Ok(answer.contains("Paris"))
     }
+    async fn resume(&self, _: &ChatPrompt, _: &str, _: &str, user_said: &str) -> anyhow::Result<bool> {
+        Ok(user_said.is_empty())
+    }
 }
 
 async fn ask(rig: &mut Rig) -> (Vec<String>, Vec<vesper::CacheRoute>) {
@@ -456,5 +457,178 @@ async fn system_one_routes_a_cached_answer_as_is_or_as_context() {
     director.clear_cache().unwrap();
     director.cache_answer("how tall is mount everest", "About 8,849 metres.").await.unwrap();
     assert_eq!(ask(&mut rig).await, (vec!["LLM on its own.".into()], vec![vesper::CacheRoute::Miss]));
+    rig.session.decommission().await;
+}
+
+/// STT that takes `0` to answer (a slow network, a stuck stream).
+struct SlowStt(Duration);
+#[async_trait]
+impl SpeechDecoder for SlowStt {
+    async fn transcribe(&self, _: &[f32]) -> anyhow::Result<Option<String>> {
+        sleep(self.0).await;
+        Ok(Some("late".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_stuck_stt_never_stalls_the_microphone_or_the_vad() {
+    // The input path is unbounded (as with asyncio queues): however many
+    // segments wait on a slow STT, capture and VAD keep running — so barge-in
+    // and speech detection never freeze behind a transcription.
+    let spec = Spec { stt_timeout_ms: 4_000, stage_stall_timeout_ms: 30_000, ..spec() };
+    let mut rig = start(Arc::new(SlowStt(Duration::from_secs(3))), vec![Arc::new(EchoLlm)], Arc::new(LongTone(0.2)), spec);
+    // Twelve short utterances → twelve segments queued behind the stuck STT
+    // (more than any fixed-size queue on the way used to hold).
+    for _ in 0..12 {
+        say(&rig.io, 90).await;
+        silence(&rig.io, 90).await;
+    }
+    let mut vad_frames = 0;
+    for item in timeline(&mut rig, Duration::from_millis(600)).await {
+        if let Item::Event(SessionEvent::VadFrame { .. }) = item {
+            vad_frames += 1;
+        }
+    }
+    assert!(vad_frames >= 10, "the VAD kept running while STT was stuck ({vad_frames} frames)");
+    rig.session.decommission().await;
+}
+
+/// STT answering from a script, one entry per segment (`None`: no words).
+struct Script(std::sync::Mutex<std::collections::VecDeque<Option<&'static str>>>);
+#[async_trait]
+impl SpeechDecoder for Script {
+    async fn transcribe(&self, _: &[f32]) -> anyhow::Result<Option<String>> {
+        Ok(self.0.lock().unwrap().pop_front().flatten().map(String::from))
+    }
+}
+
+/// `secs` of tone per sentence, counting synthesis calls.
+struct CountingTone(f32, AtomicU32);
+#[async_trait]
+impl SpeechSynth for CountingTone {
+    async fn synthesize(&self, _: &str) -> anyhow::Result<Vec<f32>> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![0.01; (16_000.0 * self.0) as usize])
+    }
+    fn sample_rate_hz(&self) -> u32 {
+        16_000
+    }
+}
+
+#[tokio::test]
+async fn a_sound_without_words_pauses_the_reply_then_it_resumes_where_it_stopped() {
+    // Three 1.5 s sentences; a cough 1.5 s in; STT finds no words in it.
+    let s = Spec { str_accumulator_min_len: 5, str_accumulator_max_len: 40, tts_max_segment_chars: 40, ..spec() };
+    let stt = Arc::new(Script(std::sync::Mutex::new([Some("tell me a story"), None, None].into())));
+    let tts = Arc::new(CountingTone(1.5, AtomicU32::new(0)));
+    let mut rig = start(stt, vec![Arc::new(EchoLlm)], tts.clone(), s.clone());
+    say(&rig.io, 300).await;
+    let (_, before) = run_for(&mut rig, Duration::from_millis(1_500)).await;
+    say(&rig.io, 150).await; // the cough
+    let items = timeline(&mut rig, Duration::from_millis(6_000)).await;
+    let events: Vec<&SessionEvent> = items.iter().filter_map(|i| if let Item::Event(e) = i { Some(e) } else { None }).collect();
+    let after: usize = items.iter().map(|i| if let Item::Audio(n) = i { *n } else { 0 }).sum();
+
+    let held = events.iter().position(|e| matches!(e, SessionEvent::PlaybackHeld)).expect("the cough did not hold playback");
+    let resumed = events.iter().position(|e| matches!(e, SessionEvent::PlaybackResumed)).expect("the reply never resumed");
+    assert!(held < resumed);
+    assert!(!events.iter().any(|e| matches!(e, SessionEvent::BargeIn)), "a sound without words must not cancel the reply");
+    assert_eq!(tts.1.load(Ordering::SeqCst), 3, "nothing is synthesised twice");
+    let whole = 3 * 24_000 * 2; // three 1.5 s sentences of i16 at 16 kHz
+    assert!(before + after >= whole, "the whole reply played: {} of {whole} bytes", before + after);
+    let rewind = s.resume_rewind_ms as usize * 32; // i16 at 16 kHz
+    assert!(before + after >= whole + rewind, "the resume replays the last {} ms ({} extra bytes)", s.resume_rewind_ms, before + after - whole);
+    assert!(before + after <= whole + 16_000 + rewind, "only audio from the rewound cut on is resent ({} extra bytes)", before + after - whole);
+
+    let prompt = rig.memory.compose("next").await;
+    assert_eq!(prompt.messages[1].content, "I am VESPER, your voice assistant. I am always listening. How can I help you today?", "memory keeps the whole, resumed reply");
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn words_in_the_sound_make_it_a_barge_in_cut_where_playback_was_held() {
+    let s = Spec { str_accumulator_min_len: 5, str_accumulator_max_len: 40, tts_max_segment_chars: 40, ..spec() };
+    let stt = Arc::new(Script(std::sync::Mutex::new([Some("tell me a story"), Some("wait stop")].into())));
+    let mut rig = start(stt, vec![Arc::new(EchoLlm)], Arc::new(LongTone(1.5)), s);
+    say(&rig.io, 300).await;
+    run_for(&mut rig, Duration::from_millis(1_500)).await;
+    say(&rig.io, 150).await;
+    let (events, _) = run_for(&mut rig, Duration::from_millis(1_200)).await;
+    let held = events.iter().position(|e| matches!(e, SessionEvent::PlaybackHeld)).expect("no hold");
+    let barge = events.iter().position(|e| matches!(e, SessionEvent::BargeIn)).expect("words must confirm the barge-in");
+    assert!(held < barge && !events.iter().any(|e| matches!(e, SessionEvent::PlaybackResumed)));
+    let prompt = rig.memory.compose("go on").await;
+    let heard = &prompt.messages[1].content;
+    assert!(heard.starts_with("I am VESPER") && !heard.contains("How can I help"), "heard prefix ends at the hold: {heard}");
+    rig.session.decommission().await;
+}
+
+/// System 1 that continues a paused answer after a backchannel, and records
+/// what it was shown.
+#[derive(Default)]
+struct Backchannel(std::sync::Mutex<Vec<(String, String, String)>>);
+#[async_trait]
+impl AnswerCheck for Backchannel {
+    async fn fits(&self, _: &ChatPrompt, _: &str, _: &str, _: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    async fn resume(&self, _: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str) -> anyhow::Result<bool> {
+        self.0.lock().unwrap().push((heard.into(), unspoken.into(), user_said.into()));
+        Ok(matches!(user_said.to_lowercase().trim_end_matches('.'), "" | "uh-huh" | "okay"))
+    }
+}
+
+#[tokio::test]
+async fn system_one_continues_a_paused_answer_after_a_backchannel() {
+    // "uh-huh" has words, but system 1 rules it no reason to stop.
+    let s = Spec { str_accumulator_min_len: 5, str_accumulator_max_len: 40, tts_max_segment_chars: 40, ..spec() };
+    let system_one = Arc::new(Backchannel::default());
+    let backends = Backends {
+        vad: Arc::new(EnergyVad::default()),
+        stt: vec![Arc::new(Script(std::sync::Mutex::new([Some("tell me a story"), Some("uh-huh")].into())))],
+        llm: vec![Arc::new(EchoLlm)],
+        tts: vec![Arc::new(LongTone(1.5))],
+        turn_judge: None,
+        embedder: None,
+        answer_check: Some(system_one.clone()),
+    };
+    let mut rig = start_with(backends, s);
+    say(&rig.io, 300).await;
+    run_for(&mut rig, Duration::from_millis(1_500)).await;
+    say(&rig.io, 150).await; // "uh-huh"
+    let (events, _) = run_for(&mut rig, Duration::from_millis(5_500)).await;
+
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::PlaybackResumed)), "system 1 said go on");
+    assert!(!events.iter().any(|e| matches!(e, SessionEvent::BargeIn)));
+    assert_eq!(events.iter().filter(|e| matches!(e, SessionEvent::GateFired { .. })).count(), 0, "a backchannel is not a new query");
+    let shown = system_one.0.lock().unwrap().clone();
+    let (heard, unspoken, said) = &shown[0];
+    assert!(heard.starts_with("I am") && !unspoken.is_empty() && said == "uh-huh", "system 1 sees the paused answer and the words: {shown:?}");
+    let prompt = rig.memory.compose("next").await;
+    assert_eq!(prompt.messages.len(), 3, "one exchange, then the new query: {:?}", prompt.messages);
+    assert!(prompt.messages[1].content.ends_with("How can I help you today?"), "the answer went on to its end");
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn system_one_drops_a_paused_answer_for_a_new_question() {
+    let s = Spec { str_accumulator_min_len: 5, str_accumulator_max_len: 40, tts_max_segment_chars: 40, ..spec() };
+    let backends = Backends {
+        vad: Arc::new(EnergyVad::default()),
+        stt: vec![Arc::new(Script(std::sync::Mutex::new([Some("tell me a story"), Some("wait what time is it")].into())))],
+        llm: vec![Arc::new(EchoLlm)],
+        tts: vec![Arc::new(LongTone(1.5))],
+        turn_judge: None,
+        embedder: None,
+        answer_check: Some(Arc::new(Backchannel::default())),
+    };
+    let mut rig = start_with(backends, s);
+    say(&rig.io, 300).await;
+    run_for(&mut rig, Duration::from_millis(1_500)).await;
+    say(&rig.io, 150).await;
+    let (events, _) = run_for(&mut rig, Duration::from_millis(1_500)).await;
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::BargeIn)), "a new question drops the paused answer");
+    assert!(!events.iter().any(|e| matches!(e, SessionEvent::PlaybackResumed)));
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::UserTranscript(t) if t == "wait what time is it")), "and becomes the next query");
     rig.session.decommission().await;
 }

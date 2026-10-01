@@ -1,0 +1,73 @@
+[package]
+name        = "vesperd"
+version     = "0.1.0"
+edition     = "2021"
+rust-version.workspace = true
+description = "VESPER's backbone daemon: config, history, calls and audio, behind a local door (TUI) and a remote door (web app)"
+license     = "MIT"
+build       = "build.rs"
+
+[[bin]]
+name = "vesperd"
+path = "src/main.rs"
+
+[build-dependencies]
+vesper-build = { path = "../vesper-build" }
+flate2 = "1"
+tar    = { workspace = true }
+zip    = { version = "0.6", default-features = false, features = ["deflate"] }
+
+[features]
+# Pick the doors (at least one) and the echo canceller:
+#
+#   local      — the TUI's door: NDJSON over a Unix socket (`vesper-link::local`).
+#   remote     — the web app's door: WebSocket, browser audio (`vesper-observe`).
+#   aec-vpio   (default) — macOS VoiceProcessingIO audio unit: OS-native AEC +
+#              noise suppression, zero extra deps. No-op off macOS.
+#   aec-webrtc           — WebRTC AEC3 for the cpal backend (cross-platform;
+#              builds vendored C++ with meson + ninja). Wins over VPIO if both set.
+#
+#   cargo build -p vesperd --no-default-features --features remote,aec-vpio   # web only
+default    = ["local", "remote", "aec-vpio"]
+local      = []
+remote     = ["dep:vesper-observe"]
+aec-vpio   = []
+aec-webrtc = ["dep:webrtc-audio-processing"]
+
+[dependencies]
+vesper      = { path = "../.." }
+vesper-link = { path = "../vesper-link" }
+vesper-http = { path = "../vesper-http" }
+vesper-trace = { path = "../vesper-trace" }
+
+# Backends: the embedded VAD and every API task over the OpenAI-compatible standard.
+vad-silero    = { path = "../vad-silero" }
+openai-compat = { path = "../openai-compat" }
+elevenlabs    = { path = "../elevenlabs" }
+deepgram      = { path = "../deepgram" }
+fish-audio    = { path = "../fish-audio" }
+
+vesper-observe = { path = "../vesper-observe", optional = true }
+
+tokio              = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs", "net", "io-util"] }
+anyhow             = { workspace = true }
+tracing            = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+serde_json         = { workspace = true }
+chrono             = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid               = { version = "1" }
+
+# Microphone capture + speaker playback
+cpal = "0.15"
+
+# Lock-free SPSC rings between device callbacks and worker threads (real-time safe)
+rtrb = "0.4"
+
+# Acoustic echo cancellation — WebRTC AEC3 engine (opt-in via `aec-webrtc`).
+# `bundled` builds the vendored C++ (meson/ninja) so no system lib is needed.
+webrtc-audio-processing = { version = "2.1", features = ["bundled"], optional = true }
+
+# macOS full-duplex AEC via the VoiceProcessingIO audio unit (see the `aec`
+# feature). Already in the tree via cpal, so no extra build cost.
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = "0.11"

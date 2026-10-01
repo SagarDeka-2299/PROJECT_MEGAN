@@ -8,7 +8,8 @@ embedded model**; speech-to-text, the turn judge, the LLM and text-to-speech
 all speak the **OpenAI-compatible API**, so any provider plugs in by URL.
 
 - 🧱 **Layered**: a backend-agnostic core library (`vesper`), one crate per
-  backend, and a thin composition root (`vesper-cli`).
+  backend, and a backbone daemon (`vesperd`) with two separate front-ends: a
+  TUI for this machine and a web app for any machine.
 - ⚡ **Barge-in that can't be missed**: interruption is a level-triggered
   epoch, and every turn runs as its own cancellable task.
 - 🧠 **System 1 + system 2**: a small, fast *turn judge* decides on every pause
@@ -42,15 +43,44 @@ src/                          ── vesper (core library) ───────
 └── model_path.rs             runtime model resolver (resolve_model!)
 tests/session.rs              end-to-end orchestration tests
 crates/
-├── vesper-cli/               composition root: TUI, config, factory, audio devices (transport)
+├── vesperd/                  the backbone daemon: config, history, factory, calls, audio; two doors
+├── vesper-cli/               `vesper`, the TUI — a client of vesperd over a Unix socket
+├── vesper-link/              shared by both: config, call records, the local (TUI) protocol
+├── vesper-observe/           the remote protocol: calls over WebSocket (JSON + browser PCM)
 ├── openai-compat/            STT · turn judge · LLM · TTS over the OpenAI-compatible API
-├── vesper-observe/           live calls over WebSocket: observe (JSON) + optional control
+├── elevenlabs/               STT (Scribe) · TTS over the ElevenLabs API
 ├── vad-silero/               Silero v6 ONNX — the one embedded model
 └── vesper-build/             build-time fetch (Silero copy, ONNX Runtime; hash-pinned)
+web/index.html                the web app: standalone, dials vesperd's remote door
 ```
 
 Dependency direction is strictly one-way: backends depend only on `vesper`,
-the CLI depends on everything, and the core depends on no backend. How the
+`vesperd` depends on everything, the TUI only on `vesper-link` (no audio, no
+backends), and the core depends on no backend.
+
+### Processes: one backbone, two front-ends
+
+```
+ this machine                                        any machine (trusted network)
+ ┌──────────────┐  local protocol       ┌─────────┐  remote protocol   ┌─────────────────┐
+ │ vesper (TUI) │◄─ NDJSON, Unix socket ►│ vesperd │◄─ JSON + PCM, WS ─►│ web/index.html  │
+ │ human at the │   calls use THIS       │ backbone│   calls use the    │ in a browser    │
+ │ terminal     │   machine's mic/spk    │         │   BROWSER's mic/spk│                 │
+ └──────────────┘                        └─────────┘                    └─────────────────┘
+```
+
+`vesperd` owns everything stateful: the config file, call history, backends,
+the one live call and its audio. The TUI and the web app are separate programs
+that only ask it to do things; either can start, watch and end any call, and
+each sees calls the other started. Pick what to build:
+
+| Build | Command |
+|---|---|
+| everything (daemon with both doors + TUI) | `cargo build --release` |
+| daemon, web door only | `cargo build --release -p vesperd --no-default-features --features remote,aec-vpio` |
+| daemon, TUI door only | `cargo build --release -p vesperd --no-default-features --features local,aec-vpio` |
+| TUI only (e.g. rebuilt without the daemon) | `cargo build --release -p vesper-cli` |
+| web app | nothing to build: `web/index.html` is one static file | How the
 turn judge decides (which model, which prompt) lives only in `openai-compat`;
 the core sees a `TurnVerdict { complete, filler }`.
 
@@ -100,6 +130,37 @@ mic PCM ─► frame ─► pulse ──────► scribe ─────�
 Every stage runs under the **supervisor**, which restarts a stage that panics
 or stays busy past `stage_stall_timeout_ms`. Budgets end the session cleanly
 with `SessionEvent::Fatal` instead of crash-looping.
+
+### Half sentences and mumbling
+
+With system 1 on, silence alone never ends a turn: it waits for the judge,
+which rules on the words so far in one call and **picks every phrase from
+the configured options** (never at random): **finished** → answer;
+**unfinished** → its backchannel ("Mm-hmm.") and the turn stays open; quiet for
+`nudge_after_ms` → the nudge it picked from `[judge] nudges` ("Are you
+there?"); **unpronounceable nonsense** that fits nothing in the conversation →
+the repair it picked from `[judge] repairs` ("Sorry?") and those words are
+dropped. A repair is asked once in a row: unclear words right after one go to
+the LLM anyway. "Mm-hmm", "hmm", odd but sayable words and words the
+conversation calls for (a game, spelling) always pass. If the judge fails,
+the silence ends the turn as before.
+
+### Barge-in that tells noise from words
+
+A sound over the agent **pauses** it at once (the consumer drops its buffered
+audio) but keeps the turn: what the user said is transcribed and system 1
+decides, from the history, the heard and unspoken reply and the new words,
+whether to continue. Continue (a cough, a door, "mm-hmm") → the reply
+**resumes `resume_rewind_ms` (default 1 s) before the cut**, never earlier
+than the reply's start: audio already synthesised is resent (never
+synthesised twice) and the ledger shifts the rest of the reply. Otherwise it
+is a real barge-in. `resume_after_noise = false` restores cancel-on-sound;
+`barge_in_hold_ms` bounds the wait for the verdict.
+
+Memory keeps exactly what was heard, **to the word**: Fish Audio streams word
+timings with the audio (`/tts/stream/with-timestamp`), and a word counts as
+heard once it finished playing. A TTS without timings falls back to a
+proportional estimate, cut at a word.
 
 ### Resilience
 
@@ -159,25 +220,42 @@ the agent can follow its requests; the TUI shows them as `agent` lines.
 `SessionEvent` and folds the stream into a `Snapshot` of *now*: the phase, who
 is talking, each stage's state, the judge's last ruling, counters, and the last
 turn's latencies (**response** = user stopped → first reply audio, split into
-turn detect · ASR · LLM first token · first audio). The TUI draws from it, and
-`vesper-observe` streams it to any other platform:
+turn detect · ASR · LLM first token · first audio). `vesperd` streams it to
+both front-ends: the TUI over the **local protocol** (`vesper-link::local`:
+NDJSON over a `0600` Unix socket at `<data dir>/vesper/vesperd.sock`), and
+any machine over the **remote protocol** (`vesper-observe`):
 
 ```toml
-[observe]
-listen = "127.0.0.1:7878"      # ws://… — one JSON object per frame
-control = true                 # also accept Director commands
+[remote]
+listen = "0.0.0.0:7878"        # ws://… — "127.0.0.1:7878" for this machine only
+control = true                 # also start calls and accept Director commands
 ```
 
-Open `http://127.0.0.1:7878/` for the **live dashboard**: the phase orb,
-both voices' waveforms, every pipeline stage, the conversation as it streams,
-per-turn latency, and (with `control`) buttons to interrupt, insert and cache.
-A page opened mid-call gets the conversation so far.
+**No auth**: anyone who can reach the port sees transcripts and can drive
+calls, so open it beyond loopback only on a trusted network.
 
-Frames are tagged by `kind`: `hello` (`control`), `idle`, `call_started`, `snapshot` (≤10 Hz),
-`event` (`{seq, t_ms, event: {type, data}}`), `call_ended`, and `ack` / `error` for
-commands. With `control` on, a client drives the `Director`:
+The **web app** is `web/index.html`, a standalone file: copy it to any machine
+and open it, then type vesperd's address (`host:7878`) in its header (or pass
+`?backbone=host:7878`). It shows the phase orb, both voices' waveforms, every
+pipeline stage, the conversation as it streams and per-turn latency, and (with
+`control`) **Start call** — the call runs on *that browser's* mic and speaker
+— plus end, interrupt, insert and cache. Browsers only give a page the mic on
+a secure origin, so open it as a local file or from `localhost`
+(`python3 -m http.server -d web 8080`), or serve it over HTTPS (then vesperd
+needs a WSS proxy in front). A page opened mid-call gets the conversation so far.
+
+Frames are tagged by `kind`: `hello` (`control`), `idle`, `call_started`
+(`audio`: the PCM rates, only to the client whose call it is), `snapshot`
+(≤10 Hz), `event` (`{seq, t_ms, event: {type, data}}`), `call_ended`, and
+`ack` / `error` for commands (or notices, e.g. why a call could not start).
+During its own call a client sends its mic as binary frames (i16 LE mono at
+`input_rate`) and gets the reply back the same way, paced in real time; on
+`barge_in` it drops what it has queued; closing the socket ends the call.
+With `control` on, a client starts / ends calls and drives the `Director`:
 
 ```json
+{"op": "start_call"}
+{"op": "end_call"}
 {"op": "interrupt"}
 {"op": "insert_event",  "text": "The taxi has arrived."}
 {"op": "insert_speech", "text": "Your order is confirmed."}
@@ -193,8 +271,15 @@ the LLM as context). `semantic_cache_threshold` (0.5) only admits candidates:
 with `text-embedding-3-small`, paraphrases score about 0.65–0.75 and
 related-but-different questions about 0.5, and system 1 sorts those out.
 
-Clients stay connected across calls. Transcripts are sensitive and control
-steers the conversation, so keep it on loopback.
+`scripts/slow-brain.mjs` is a ready slow brain: after every reply it asks a
+model (default `qwen/qwen3.8-flash` on OpenRouter) for the user's likely next
+questions and caches spoken-style answers:
+
+```bash
+OPENROUTER_API_KEY=… node scripts/slow-brain.mjs
+```
+
+Clients stay connected across calls.
 
 ---
 
@@ -205,11 +290,17 @@ cp config.example.toml config.toml
 ```
 
 Paste an API key under `[providers.openai]` (or point the tasks at another
-provider), then:
+provider), then start the backbone and, in another terminal, the TUI:
+
+```bash
+cargo run --release -p vesperd
+```
 
 ```bash
 cargo run --release -p vesper-cli
 ```
+
+For the web app, set `[remote] listen` and open `web/index.html`.
 
 The build copies the Silero model and fetches the ONNX Runtime library it runs
 on into `~/.cache/vesper-models` (size + SHA-256 checked, never embedded in the
@@ -217,34 +308,38 @@ binary). Nothing else is downloaded.
 
 | Env var | Effect |
 |---|---|
-| `VESPER_CONFIG` | config file path |
+| `VESPER_CONFIG` | config file path (read by `vesperd`) |
+| `VESPER_SOCKET` | the local door's socket (both `vesperd` and `vesper`) |
 | `VESPER_MODEL_CACHE_DIR` | where the build puts Silero + ONNX Runtime |
 | `VESPER_SKIP_MODEL_FETCH=1` | skip the fetch (fast `cargo check` / CI) |
 | `VESPER_MODEL_DIR` | extra runtime search dir (also `<exe dir>/models/`) |
 | `ORT_DYLIB_PATH` | use your own ONNX Runtime |
 
 ```bash
-cargo run -p vesper-cli -- --check-config
+cargo run -p vesperd -- --check-config
 ```
 
 ```bash
 VESPER_SKIP_MODEL_FETCH=1 cargo test --workspace
 ```
 
-Logs go to `<data dir>/vesper/vesper.log` (`RUST_LOG=debug` for more).
+`vesperd` logs to stderr; the TUI to `<data dir>/vesper/vesper.log`
+(`RUST_LOG=debug` for more). `vesperd` stops cleanly on Ctrl-C / SIGTERM.
 
-**Headless calls** (demos, end-to-end checks without a microphone): the call
-hears WAV files instead of the mic, each followed by `VESPER_MIC_GAP_MS`
+**Headless calls** (demos, end-to-end checks without a microphone): a call on
+the daemon machine's audio hears WAV files instead of the mic, each followed by `VESPER_MIC_GAP_MS`
 (default 7000) of silence; replies are paced and metered but not played.
 
 ```bash
 say -o q.wav --data-format=LEI16@16000 "What is the tallest mountain?"
-VESPER_MIC_FILE=q.wav cargo run -p vesper-cli
+VESPER_MIC_FILE=q.wav cargo run -p vesperd
 ```
 
 ### Echo cancellation (full duplex)
 
-The mic stays open while VESPER speaks, so barge-in works mid-sentence.
+The mic stays open while VESPER speaks, so barge-in works mid-sentence. Web
+calls use the browser's own echo cancellation (headphones help); on the
+daemon machine:
 - **macOS default (`aec-vpio`)**: the VoiceProcessingIO unit owns mic and
   speaker and removes VESPER's voice in the OS.
 - **Elsewhere**: cpal streams, optionally with WebRTC AEC3 (`aec-webrtc`, needs

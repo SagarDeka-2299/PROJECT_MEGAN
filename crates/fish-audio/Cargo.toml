@@ -1,0 +1,18 @@
+[package]
+name        = "fish-audio"
+version     = "0.1.0"
+edition     = "2021"
+rust-version.workspace = true
+description = "VESPER TTS backend over the Fish Audio API (S2.1 Pro, streamed, [emotion] tags)"
+license     = "MIT"
+
+[dependencies]
+vesper = { path = "../.." }
+vesper-http = { path = "../vesper-http" }
+
+async-trait = { workspace = true }
+anyhow      = { workspace = true }
+base64      = "0.22"
+serde_json  = { workspace = true }
+futures     = { workspace = true }
+tokio       = { workspace = true, features = ["sync"] }

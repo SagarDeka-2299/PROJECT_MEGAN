@@ -1,8 +1,9 @@
-//! The CLI's configuration: one TOML file. Everything about *what is valid*
-//! lives here — the TUI only edits.
+//! VESPER's configuration: one TOML file, owned by `vesperd`. Everything about
+//! *what is valid* lives here — the TUI only edits (and sends it back).
 //!
 //! Silero is the only embedded model (VAD). Every other task speaks the
-//! OpenAI-compatible API, so a task is just *provider + model + options*:
+//! OpenAI-compatible API (STT and TTS may also use ElevenLabs), so a task is
+//! just *provider + model + options*:
 //!
 //! ```toml
 //! [providers.openai]   # base_url + api_key, defined once, used by any task
@@ -32,7 +33,8 @@ pub struct AppConfig {
     pub llm: LlmTask,
     pub tts: TtsTask,
     pub cache: CacheTask,
-    pub observe: ObserveConfig,
+    #[serde(alias = "observe")]
+    pub remote: RemoteConfig,
 }
 
 /// The brain's semantic cache: answers an external agent prepares, looked
@@ -51,13 +53,15 @@ impl Default for CacheTask {
     }
 }
 
-/// Stream live calls to other platforms (see `vesper-observe`).
+/// `vesperd`'s remote door: the WebSocket the web app connects to (see
+/// `vesper-observe`). No auth: bind beyond loopback only on a trusted network.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ObserveConfig {
-    /// WebSocket address, e.g. `127.0.0.1:7878`; empty = off.
+pub struct RemoteConfig {
+    /// WebSocket address, e.g. `127.0.0.1:7878` or `0.0.0.0:7878`; empty = off.
     pub listen: String,
-    /// Also accept commands (interrupt, insert event / speech / sound).
+    /// Also accept commands: start / end calls (with the browser's audio),
+    /// interrupt, insert event / speech / sound, cache.
     pub control: bool,
 }
 
@@ -68,11 +72,17 @@ impl Default for AppConfig {
             ("groq", "https://api.groq.com/openai/v1"),
             ("openrouter", "https://openrouter.ai/api/v1"),
             ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
+            ("elevenlabs", "https://api.elevenlabs.io/v1"),
+            ("deepgram", "https://api.deepgram.com/v1"),
+            ("fish", "https://api.fish.audio/v1"),
             ("together", "https://api.together.xyz/v1"),
             ("local", "http://localhost:8000/v1"),
         ]
         .into_iter()
-        .map(|(name, url)| (name.to_string(), Provider { base_url: url.into(), api_key: String::new() }))
+        .map(|(name, url)| {
+            let api = if matches!(name, "elevenlabs" | "deepgram" | "fish") { name } else { "" };
+            (name.to_string(), Provider { base_url: url.into(), api: api.into(), ..Provider::default() })
+        })
         .collect();
         Self {
             providers,
@@ -84,18 +94,44 @@ impl Default for AppConfig {
             llm: LlmTask::default(),
             tts: TtsTask::default(),
             cache: CacheTask::default(),
-            observe: ObserveConfig::default(),
+            remote: RemoteConfig::default(),
         }
     }
 }
 
-/// One OpenAI-compatible endpoint.
+/// One API endpoint.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Provider {
     pub base_url: String,
     /// May stay empty for keyless self-hosted servers.
     pub api_key: String,
+    /// `""` / `openai` (OpenAI-compatible, every task) | `elevenlabs` (STT,
+    /// TTS) | `deepgram` (STT) | `fish` (Fish Audio TTS).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub api: String,
+    /// Extra JSON merged into LLM / judge request bodies, e.g. OpenRouter's
+    /// `{ reasoning = { enabled = false } }`.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Provider {
+    /// The provider's API, `openai` when unset.
+    pub fn api(&self) -> &str {
+        if self.api.is_empty() { "openai" } else { &self.api }
+    }
+
+    /// Whether this API can serve `task` (`stt`, `tts`, `llm`, `judge`, `cache`).
+    pub fn serves(&self, task: &str) -> bool {
+        match self.api() {
+            "openai" => true,
+            "elevenlabs" => matches!(task, "stt" | "tts"),
+            "deepgram" => task == "stt",
+            "fish" => task == "tts",
+            _ => false,
+        }
+    }
 }
 
 /// A fallback: the same task on another provider and model.
@@ -150,13 +186,54 @@ pub struct JudgeTask {
     pub provider: String,
     /// A small, low-latency model: it runs on every pause.
     pub model: String,
+    /// `chat` (`/chat/completions`, any model) | `decisions` (OpenRouter's
+    /// decisions API, for decision models such as `~typesafe/jev-latest`) |
+    /// `systemone` (Jev's own protocol, also served locally by Laya).
+    pub endpoint: String,
     /// Backchannels played mid-turn, voiced once at call start (empty = none).
     pub fillers: Vec<String>,
+    /// The judge picks one to say if the user goes quiet mid-turn.
+    pub nudges: Vec<String>,
+    /// The judge picks one when the words made no sense (asked once in a
+    /// row; a second time the words go to the LLM). Empty = never asks.
+    pub repairs: Vec<String>,
+}
+
+fn phrases(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
 }
 
 impl Default for JudgeTask {
     fn default() -> Self {
-        Self { enabled: true, provider: "openai".into(), model: "gpt-4o-mini".into(), fillers: openai_compat::default_fillers() }
+        Self {
+            enabled: true,
+            provider: "openai".into(),
+            model: "gpt-4o-mini".into(),
+            endpoint: "chat".into(),
+            fillers: phrases(&["Mm-hmm.", "Go on.", "I'm listening."]),
+            nudges: phrases(&[
+                "Are you there?",
+                "Is there more?",
+                "Still with me?",
+                "Hello? Are you still there?",
+                "Anything else you wanted to add?",
+                "Did you want to finish that thought?",
+                "I'm still here. What were you saying?",
+                "Take your time. Go on.",
+                "And then?",
+                "Go ahead, I'm listening.",
+            ]),
+            repairs: phrases(&[
+                "Sorry?",
+                "Sorry, can you repeat that?",
+                "I didn't quite catch that.",
+                "Could you say that again?",
+                "Pardon?",
+                "Sorry, I missed that. One more time?",
+                "Come again?",
+                "Hmm, I didn't get that. Can you repeat?",
+            ]),
+        }
     }
 }
 
@@ -280,12 +357,31 @@ impl AppConfig {
         anyhow::ensure!(matches!(self.vad.backend.as_str(), "silero" | "energy"), "vad.backend must be `silero` or `energy`");
         for (name, p) in &self.providers {
             anyhow::ensure!(!p.base_url.trim().is_empty(), "provider `{name}` has an empty base_url");
+            anyhow::ensure!(matches!(p.api(), "openai" | "elevenlabs" | "deepgram" | "fish"), "provider `{name}`: api must be `openai`, `elevenlabs`, `deepgram` or `fish`");
         }
         let route = |task: &str, provider: &str, model: &str| -> anyhow::Result<()> {
             self.provider(provider).with_context(|| task.to_string())?;
             anyhow::ensure!(!model.trim().is_empty(), "{task}: model is empty");
             Ok(())
         };
+        // Speech-only APIs (ElevenLabs, Deepgram, Fish) serve only their tasks.
+        let serves = |task: &str, provider: &str| -> anyhow::Result<()> {
+            let p = self.provider(provider).with_context(|| task.to_string())?;
+            anyhow::ensure!(p.serves(task), "{task}: provider `{provider}` ({} API) does not serve {task}", p.api());
+            Ok(())
+        };
+        for (task, primary, fallbacks) in [("stt", &self.stt.provider, &self.stt.fallbacks), ("llm", &self.llm.provider, &self.llm.fallbacks), ("tts", &self.tts.provider, &self.tts.fallbacks)] {
+            serves(task, primary)?;
+            for f in fallbacks.iter() {
+                serves(task, &f.provider)?;
+            }
+        }
+        if self.judge.enabled {
+            serves("judge", &self.judge.provider)?;
+        }
+        if self.cache.enabled {
+            serves("cache", &self.cache.provider)?;
+        }
         route("stt", &self.stt.provider, &self.stt.model)?;
         route("llm", &self.llm.provider, &self.llm.model)?;
         route("tts", &self.tts.provider, &self.tts.model)?;
@@ -293,6 +389,7 @@ impl AppConfig {
         anyhow::ensure!(self.tts.sample_rate >= 8_000, "tts: sample_rate must be >= 8000");
         if self.judge.enabled {
             route("judge", &self.judge.provider, &self.judge.model)?;
+            anyhow::ensure!(matches!(self.judge.endpoint.as_str(), "chat" | "decisions" | "systemone"), "judge.endpoint must be `chat`, `decisions` or `systemone`");
         }
         if self.cache.enabled {
             route("cache", &self.cache.provider, &self.cache.model)?;
@@ -403,6 +500,26 @@ mod tests {
     fn the_shipped_example_matches_the_schema() {
         let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
         AppConfig::load(Path::new(example)).expect("config.example.toml must parse").validate().unwrap();
+    }
+
+    #[test]
+    fn elevenlabs_serves_speech_only_and_extra_reaches_the_body() {
+        let p: Provider = toml::from_str("base_url = \"https://openrouter.ai/api/v1\"\nextra = { reasoning = { enabled = false } }").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.providers.insert("openrouter".into(), p);
+        (cfg.stt.provider, cfg.stt.model) = ("elevenlabs".into(), "scribe_v2".into());
+        cfg.validate().unwrap();
+        assert_eq!(cfg.providers["openrouter"].extra["reasoning"]["enabled"], false);
+        let mut bad = cfg.clone();
+        bad.llm.provider = "elevenlabs".into();
+        assert!(bad.validate().unwrap_err().to_string().contains("does not serve llm"));
+        let mut bad = cfg.clone();
+        bad.stt.provider = "fish".into();
+        assert!(bad.validate().unwrap_err().to_string().contains("does not serve stt"));
+        let mut ok = cfg.clone();
+        (ok.stt.provider, ok.stt.model) = ("deepgram".into(), "nova-3".into());
+        (ok.tts.provider, ok.tts.model) = ("fish".into(), "s2.1-pro".into());
+        ok.validate().unwrap();
     }
 
     #[test]

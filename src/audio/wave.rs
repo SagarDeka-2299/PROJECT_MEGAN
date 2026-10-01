@@ -64,6 +64,42 @@ pub fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
+/// Bring a short phrase up to speech loudness: scale it until its RMS is
+/// `target_dbfs`, by at most `max_gain_db` and never past a −1 dBFS peak.
+/// Never makes it quieter. (A TTS may render a hum like "Mm-hmm" 30 dB below
+/// its speech.)
+pub fn level(pcm: &mut [f32], target_dbfs: f32, max_gain_db: f32) {
+    let (level, peak) = (rms(pcm), pcm.iter().fold(0.0f32, |m, x| m.max(x.abs())));
+    if level <= 0.0 || peak <= 0.0 {
+        return;
+    }
+    let db = |g: f32| 10f32.powf(g / 20.0);
+    let gain = (db(target_dbfs) / level).min(db(max_gain_db)).min(db(-1.0) / peak);
+    if gain > 1.0 {
+        pcm.iter_mut().for_each(|x| *x *= gain);
+    }
+}
+
+/// Mono 16-bit PCM WAV file bytes (for upload-style STT APIs).
+pub fn wav(pcm: &[f32], rate: u32) -> Vec<u8> {
+    let data = f32_to_i16_bytes(pcm);
+    let mut out = Vec::with_capacity(44 + data.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&data);
+    out
+}
+
 // ── Unit Tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -91,5 +127,33 @@ mod tests {
     fn rms_of_constant_signal() {
         assert_eq!(rms(&[]), 0.0);
         assert!((rms(&[0.5, -0.5, 0.5]) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wav_header_describes_the_samples() {
+        let w = wav(&[0.0, 0.5, -0.5], 16_000);
+        assert_eq!(&w[..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 6);
+        assert_eq!(w.len(), 44 + 6);
+    }
+
+    #[test]
+    fn level_lifts_a_quiet_phrase_to_speech_loudness_within_limits() {
+        let tone = |amp: f32| (0..2_400).map(|i| amp * (i as f32 * 0.05).sin()).collect::<Vec<f32>>();
+        let mut hum = tone(0.004); // ≈ −51 dBFS RMS
+        super::level(&mut hum, -22.0, 30.0);
+        assert!((20.0 * rms(&hum).log10() - (-21.0)).abs() < 1.0, "capped at +30 dB");
+        let mut quiet = tone(0.02);
+        super::level(&mut quiet, -22.0, 30.0);
+        assert!((20.0 * rms(&quiet).log10() - (-22.0)).abs() < 0.5, "brought to the target");
+        let mut loud = tone(0.9);
+        let before = loud.clone();
+        super::level(&mut loud, -22.0, 30.0);
+        assert_eq!(loud, before, "never quieter");
+        let mut spiky = vec![0.001; 2_400];
+        spiky[100] = 0.5;
+        super::level(&mut spiky, -22.0, 30.0);
+        assert!(spiky[100] <= 0.892, "never past −1 dBFS");
     }
 }

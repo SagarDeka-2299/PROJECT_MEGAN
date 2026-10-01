@@ -29,6 +29,7 @@ use crate::interrupt::Halt;
 use crate::resilience::{Check, Judge, Llm, Stt, Tts, Vad};
 use crate::session::director::{Director, Insert};
 use crate::session::supervisor::{supervise, StageFn};
+use crate::control::{PipeRx, PipeTx};
 use crate::stages::{
     chorus::{chorus_loop, ChorusIo, Segment},
     echo::{echo_loop, EchoIo},
@@ -62,7 +63,9 @@ pub struct Backends {
 /// The consumer's side of a running session.
 pub struct SessionIo {
     /// i16 LE mono PCM at `Spec::input_sample_rate_hz`, any chunk size.
-    pub input_tx: mpsc::Sender<Vec<u8>>,
+    /// Unbounded: capture never waits on the pipeline (a slow stage queues
+    /// audio instead of stalling — or dropping — the microphone).
+    pub input_tx: mpsc::UnboundedSender<Vec<u8>>,
     /// i16 LE mono PCM at `Spec::output_sample_rate_hz`. On
     /// `SessionEvent::BargeIn`, drain this and flush the device buffer.
     pub output_rx: mpsc::Receiver<Vec<u8>>,
@@ -119,7 +122,7 @@ impl NexusSession {
         // Each closure builds a fresh stage from the bus, so restarts reuse its queues.
         let stages = vec![
             stage(&bus, "frame", |b, _| Box::pin(frame_loop(b.ctx.clone(), b.input_rx.clone(), b.vad_tx.clone()))),
-            stage(&bus, "pulse", |b, hb| Box::pin(pulse_loop(b.ctx.clone(), hb, b.pulse(), b.vad.clone()))),
+            stage(&bus, "pulse", |b, hb| Box::pin(pulse_loop(b.ctx.clone(), hb, b.pulse(), b.vad.clone(), b.stt.clone()))),
             stage(&bus, "scribe", |b, hb| Box::pin(scribe_loop(b.ctx.clone(), hb, b.scribe(), b.stt.clone(), b.judge.clone(), b.context.clone()))),
             stage(&bus, "oracle", |b, _| Box::pin(oracle_loop(b.ctx.clone(), b.oracle(), b.llm.clone(), b.context.clone()))),
             stage(&bus, "chorus", |b, hb| Box::pin(chorus_loop(b.ctx.clone(), hb, b.chorus(), b.tts.clone()))),
@@ -160,17 +163,18 @@ struct Bus {
     context: ContextEngine,
     cache: Option<Arc<SemanticCache>>,
     check: Arc<Check>,
+    on_air: crate::stages::scribe::OnAir,
     // Queues, in pipeline order.
-    input_tx: mpsc::Sender<Vec<u8>>,
-    input_rx: Shared<mpsc::Receiver<Vec<u8>>>,
-    vad_tx: mpsc::Sender<Vec<f32>>,
-    vad_rx: Shared<mpsc::Receiver<Vec<f32>>>,
-    seg_tx: mpsc::Sender<Speech>,
-    seg_rx: Shared<mpsc::Receiver<Speech>>,
-    turn_tx: mpsc::Sender<Turn>,
-    turn_rx: Shared<mpsc::Receiver<Turn>>,
-    audio_tx: mpsc::Sender<Segment>,
-    audio_rx: Shared<mpsc::Receiver<Segment>>,
+    input_tx: mpsc::UnboundedSender<Vec<u8>>,
+    input_rx: Shared<mpsc::UnboundedReceiver<Vec<u8>>>,
+    vad_tx: mpsc::UnboundedSender<Vec<f32>>,
+    vad_rx: Shared<mpsc::UnboundedReceiver<Vec<f32>>>,
+    seg_tx: mpsc::UnboundedSender<Speech>,
+    seg_rx: Shared<mpsc::UnboundedReceiver<Speech>>,
+    turn_tx: PipeTx<Turn>,
+    turn_rx: Shared<PipeRx<Turn>>,
+    audio_tx: PipeTx<Segment>,
+    audio_rx: Shared<PipeRx<Segment>>,
     output_tx: mpsc::Sender<Vec<u8>>,
     insert_tx: mpsc::Sender<Insert>,
     insert_rx: Shared<mpsc::Receiver<Insert>>,
@@ -185,15 +189,18 @@ impl Bus {
     fn new(ctx: &Ctx, backends: Backends, context: ContextEngine) -> (Self, mpsc::Receiver<Vec<u8>>) {
         let (spec, events) = (&ctx.spec, &ctx.events);
         let tts = Arc::new(Tts::new(backends.tts, spec, events.clone()));
-        let (input_tx, input_rx) = mpsc::channel(256);
+        // The input path (mic → frame → VAD → ASR) is unbounded end to end:
+        // no stage ever waits on the next, as with asyncio queues.
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (output_tx, output_rx) = mpsc::channel(spec.output_queue_capacity);
-        let (vad_tx, vad_rx) = mpsc::channel(64);
-        let (seg_tx, seg_rx) = mpsc::channel(8);
+        let (vad_tx, vad_rx) = mpsc::unbounded_channel();
+        let (seg_tx, seg_rx) = mpsc::unbounded_channel();
         // The text queue: the turn playing, an event's reply generated behind
         // it, and room for a filler.
-        let (turn_tx, turn_rx) = mpsc::channel(4);
+        // The reply path's queues obey the control (stop / resume / restart).
+        let (turn_tx, turn_rx) = ctx.halt.control().pipe(4);
         let (insert_tx, insert_rx) = mpsc::channel(64);
-        let (audio_tx, audio_rx) = mpsc::channel(spec.audio_out_queue_capacity);
+        let (audio_tx, audio_rx) = ctx.halt.control().pipe(spec.audio_out_queue_capacity);
         let bus = Self {
             vad: Arc::new(Vad::new(backends.vad, spec)),
             stt: Arc::new(Stt::new(backends.stt, spec, events.clone())),
@@ -203,6 +210,7 @@ impl Bus {
             context,
             cache: backends.embedder.map(|e| Arc::new(SemanticCache::new(e, spec))),
             check: Arc::new(Check::new(backends.answer_check, spec)),
+            on_air: Arc::default(),
             input_tx,
             input_rx: shared(input_rx),
             vad_tx,
@@ -235,6 +243,8 @@ impl Bus {
             unsent: self.unsent.subscribe(),
             brain: self.brain.clone(),
             text: self.turn_tx.clone(),
+            on_air: self.on_air.clone(),
+            check: self.check.clone(),
         }
     }
 
@@ -246,6 +256,7 @@ impl Bus {
             inserts: self.insert_rx.clone(),
             cache: self.cache.clone(),
             check: self.check.clone(),
+            on_air: self.on_air.clone(),
         }
     }
 

@@ -8,7 +8,9 @@ use futures::stream::StreamExt;
 use serde::{Deserialize, Serialize};
 use vesper::traits::{ChatPrompt, ThinkingEngine, TokenStream};
 
-use crate::endpoint::{net, send, Endpoint, OPENAI_BASE_URL};
+use crate::endpoint::{Endpoint, OPENAI_BASE_URL};
+use vesper::trace::Task;
+use vesper_http::Http;
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -17,11 +19,17 @@ pub struct LlmConfig {
     pub api_key: String,
     pub model: String,
     pub temperature: f32,
+    /// Provider-specific fields merged into every request body.
+    pub extra: Extra,
 }
+
+/// Extra JSON fields for a request body, e.g. OpenRouter's
+/// `{"reasoning": {"enabled": false}}` so a thinking model answers at once.
+pub type Extra = serde_json::Map<String, serde_json::Value>;
 
 impl Default for LlmConfig {
     fn default() -> Self {
-        Self { base_url: OPENAI_BASE_URL.into(), api_key: String::new(), model: "gpt-4o-mini".into(), temperature: 0.7 }
+        Self { base_url: OPENAI_BASE_URL.into(), api_key: String::new(), model: "gpt-4o-mini".into(), temperature: 0.7, extra: Extra::new() }
     }
 }
 
@@ -32,11 +40,19 @@ pub(crate) struct Msg<'a> {
 }
 
 #[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<Msg<'a>>,
     stream: bool,
+    stream_options: StreamOptions,
     temperature: f32,
+    #[serde(flatten)]
+    extra: &'a Extra,
 }
 
 #[derive(Deserialize)]
@@ -60,15 +76,15 @@ struct Delta {
 pub struct OpenAiLlm {
     endpoint: Endpoint,
     temperature: f32,
-    client: reqwest::Client,
+    extra: Extra,
 }
 
 impl OpenAiLlm {
-    pub fn new(cfg: &LlmConfig) -> anyhow::Result<Self> {
+    pub fn new(cfg: &LlmConfig, http: Http) -> anyhow::Result<Self> {
         Ok(Self {
-            endpoint: Endpoint::new("LLM", &cfg.base_url, &cfg.api_key, &cfg.model)?,
+            endpoint: Endpoint::new("LLM", &cfg.base_url, &cfg.api_key, &cfg.model, http)?,
             temperature: cfg.temperature,
-            client: Endpoint::client()?,
+            extra: cfg.extra.clone(),
         })
     }
 }
@@ -81,16 +97,12 @@ impl ThinkingEngine for OpenAiLlm {
             messages.push(Msg { role: "system", content: &prompt.system });
         }
         messages.extend(prompt.messages.iter().map(|m| Msg { role: m.role.as_str(), content: &m.content }));
-        let body = ChatRequest { model: &self.endpoint.model, messages, stream: true, temperature: self.temperature };
-        let resp = send("LLM", self.endpoint.post(&self.client, "chat/completions").json(&body)).await?;
-
+        let body = ChatRequest { model: &self.endpoint.model, messages, stream: true, stream_options: StreamOptions { include_usage: true }, temperature: self.temperature, extra: &self.extra };
+        // Ask for the usage in the final chunk (the transport records it).
+        let chunks = self.endpoint.call(Task::Llm, "LLM", "chat/completions").json(&body)?.stream().await?;
         let mut lines = SseLines::default();
-        let tokens = resp
-            .bytes_stream()
-            .map(move |chunk| match chunk {
-                Ok(bytes) => Ok(lines.push(&bytes)),
-                Err(e) => Err(net(e)),
-            })
+        let tokens = chunks
+            .map(move |chunk| chunk.map(|bytes| lines.push(&bytes)))
             .flat_map(|r| match r {
                 Ok(toks) => futures::stream::iter(toks.into_iter().map(Ok).collect::<Vec<_>>()),
                 Err(e) => futures::stream::iter(vec![Err(e)]),
@@ -122,9 +134,7 @@ impl SseLines {
                 continue;
             }
             match serde_json::from_str::<StreamChunk>(data) {
-                Ok(chunk) => out.extend(
-                    chunk.choices.into_iter().filter_map(|c| c.delta.content).filter(|c| !c.is_empty()),
-                ),
+                Ok(chunk) => out.extend(chunk.choices.into_iter().filter_map(|c| c.delta.content).filter(|c| !c.is_empty())),
                 Err(e) => tracing::debug!(target: "llm_openai", "skipping unparsable SSE line: {e}"),
             }
         }

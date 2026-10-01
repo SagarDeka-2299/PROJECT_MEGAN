@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use vesper::error::transient;
 use vesper::traits::{AnswerCheck, ChatPrompt, TurnJudge, TurnVerdict};
 
-use crate::endpoint::{send, transcript, Endpoint, OPENAI_BASE_URL};
-use crate::llm::Msg;
+use crate::endpoint::{transcript, Endpoint, OPENAI_BASE_URL};
+use crate::llm::{Extra, Msg};
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -20,6 +20,13 @@ pub struct JudgeConfig {
     pub model: String,
     /// Backchannels the judge may pick while the user is mid-turn (empty = none).
     pub fillers: Vec<String>,
+    /// Phrases it may pick to invite the user on if they go quiet mid-turn.
+    pub nudges: Vec<String>,
+    /// Phrases it may pick to ask the user to repeat words that made no sense
+    /// (empty = never asks).
+    pub repairs: Vec<String>,
+    /// Provider-specific fields merged into every request body.
+    pub extra: Extra,
 }
 
 /// Default backchannels.
@@ -29,7 +36,7 @@ pub fn default_fillers() -> Vec<String> {
 
 impl Default for JudgeConfig {
     fn default() -> Self {
-        Self { base_url: OPENAI_BASE_URL.into(), api_key: String::new(), model: "gpt-4o-mini".into(), fillers: default_fillers() }
+        Self { base_url: OPENAI_BASE_URL.into(), api_key: String::new(), model: "gpt-4o-mini".into(), fillers: default_fillers(), nudges: Vec::new(), repairs: Vec::new(), extra: Extra::new() }
     }
 }
 
@@ -44,26 +51,51 @@ answer now, however short (\"Hi.\", \"Yes.\", \"What's the time?\").\n\
 complete = false only when they are clearly cut off: they end mid-clause or on a word like \"and\", \"but\", \
 \"to\", \"the\", \"because\", \"um\", \"so\", or announce more to come (\"I have two questions.\").\n\
 When unsure, choose true.\n\
-Reply with JSON only: {\"complete\": true|false, \"filler\": string|null}.";
+Reply with JSON only: {\"complete\": true|false, \"filler\": string|null, \"repair\": string|null, \"nudge\": string|null}.";
 
 pub struct OpenAiJudge {
     endpoint: Endpoint,
     instructions: String,
     fillers: Vec<String>,
-    client: reqwest::Client,
+    nudges: Vec<String>,
+    repairs: Vec<String>,
+    extra: Extra,
+}
+
+/// The non-blank phrases of a configured list.
+pub(crate) fn phrases(list: &[String]) -> Vec<String> {
+    list.iter().map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect()
+}
+
+fn listed(list: &[String]) -> String {
+    list.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>().join(", ")
 }
 
 impl OpenAiJudge {
-    pub fn new(cfg: &JudgeConfig) -> anyhow::Result<Self> {
-        let fillers: Vec<String> = cfg.fillers.iter().map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect();
-        let rule = if fillers.is_empty() {
-            " filler is always null.".to_string()
-        } else {
-            let list = fillers.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>().join(", ");
-            format!(" filler is null when complete is true; when complete is false it is the one of [{list}] that fits best, or null.")
+    pub fn new(cfg: &JudgeConfig, http: vesper_http::Http) -> anyhow::Result<Self> {
+        let (fillers, nudges, repairs) = (phrases(&cfg.fillers), phrases(&cfg.nudges), phrases(&cfg.repairs));
+        let mut rules = String::new();
+        rules += &match fillers.is_empty() {
+            true => " filler is always null.".to_string(),
+            false => format!(" filler is null when complete is true; when complete is false it is the one of [{}] that fits best, or null.", listed(&fillers)),
         };
-        let endpoint = Endpoint::new("turn judge", &cfg.base_url, &cfg.api_key, &cfg.model)?;
-        Ok(Self { endpoint, instructions: format!("{INSTRUCTIONS}{rule}"), fillers, client: Endpoint::client()? })
+        rules += &match repairs.is_empty() {
+            true => " repair is always null.".to_string(),
+            false => format!(
+                " The words come from speech recognition. repair is null for anything that can be said: real words, \
+                 backchannels and hesitations (mm-hmm, hmm, uh, um), short, unfinished or odd word combinations, and anything \
+                 the conversation calls for (a game, spelling, codes, names, random words the user was asked for). Only when \
+                 the transcript is complete nonsense that cannot even be pronounced is repair the one of [{}] that best asks \
+                 the user to say it again.",
+                listed(&repairs)
+            ),
+        };
+        rules += &match nudges.is_empty() {
+            true => " nudge is always null.".to_string(),
+            false => format!(" nudge is null when complete is true; otherwise it is the one of [{}] that best invites the user on should they stop here and stay quiet.", listed(&nudges)),
+        };
+        let endpoint = Endpoint::new("turn judge", &cfg.base_url, &cfg.api_key, &cfg.model, http)?;
+        Ok(Self { endpoint, instructions: format!("{INSTRUCTIONS}{rules}"), fillers, nudges, repairs, extra: cfg.extra.clone() })
     }
 }
 
@@ -73,6 +105,8 @@ struct Request<'a> {
     messages: [Msg<'a>; 2],
     temperature: f32,
     max_tokens: u32,
+    #[serde(flatten)]
+    extra: &'a Extra,
 }
 
 #[derive(Deserialize)]
@@ -94,12 +128,24 @@ struct Ruling {
     complete: bool,
     #[serde(default)]
     filler: Option<String>,
+    #[serde(default)]
+    repair: Option<String>,
+    #[serde(default)]
+    nudge: Option<String>,
 }
 
 const CHECK_INSTRUCTIONS: &str = "You check a prepared answer for a voice assistant. An answer was prepared \
 earlier for a question similar to what the user just asked. Decide whether it answers exactly what the user \
 asked now and is still right in this conversation — not a different question, detail, time, place or person. \
 Reply with JSON only: {\"use\": true|false}.";
+
+const RESUME_INSTRUCTIONS: &str = "You decide for a voice assistant whose spoken answer was paused because the \
+microphone picked up a sound while it was speaking. You get the conversation, the paused answer (the part already \
+spoken and the part not yet spoken) and what the user said during the pause — possibly nothing (a noise, a cough, \
+music) or talk not meant for the assistant. Continue the answer (true) when nothing needs a new reply: noise, a \
+backchannel such as \"uh-huh\", \"okay\", \"yeah\", \"go on\", \"right\", laughter, or background talk. Drop it and \
+answer anew (false) when the user asks something, corrects or stops the assistant (\"wait\", \"stop\", \"no\"), or \
+changes the subject. Reply with JSON only: {\"continue\": true|false}.";
 
 impl OpenAiJudge {
     /// One small, deterministic chat call; the reply's text.
@@ -109,9 +155,10 @@ impl OpenAiJudge {
             messages: [Msg { role: "system", content: system }, Msg { role: "user", content: user }],
             temperature: 0.0,
             max_tokens: 60,
+            extra: &self.extra,
         };
-        let resp = send(task, self.endpoint.post(&self.client, "chat/completions").json(&body)).await?;
-        let resp: Response = resp.json().await.map_err(|e| transient(e.without_url()))?;
+        let raw = self.endpoint.call(vesper::trace::Task::Judge, task, "chat/completions").json(&body)?.send().await?;
+        let resp: Response = serde_json::from_slice(&raw).map_err(|e| transient(anyhow::anyhow!("{task}: bad response: {e}")))?;
         Ok(resp.choices.into_iter().next().and_then(|c| c.message.content).unwrap_or_default())
     }
 }
@@ -125,7 +172,7 @@ fn conversation(history: &ChatPrompt) -> String {
 impl TurnJudge for OpenAiJudge {
     async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict> {
         let ask = format!("Conversation so far:\n{}\n\nThe user's words up to the pause: \"{user_said}\"", conversation(history));
-        parse(&self.ask("turn judge", &self.instructions, &ask).await?, &self.fillers)
+        parse(&self.ask("turn judge", &self.instructions, &ask).await?, &self.fillers, &self.nudges, &self.repairs)
     }
 
     fn fillers(&self) -> Vec<String> {
@@ -150,6 +197,21 @@ impl AnswerCheck for OpenAiJudge {
         }
         Ok(serde_json::from_str::<Use>(json).map_err(|e| anyhow::anyhow!("answer check returned bad JSON ({e}): {json}"))?.ok)
     }
+
+    async fn resume(&self, history: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str) -> anyhow::Result<bool> {
+        let ask = format!(
+            "Conversation so far:\n{}\n\nThe paused answer — already spoken: \"{heard}\"\nNot yet spoken: \"{unspoken}\"\nThe user said during the pause: \"{user_said}\"",
+            conversation(history)
+        );
+        let text = self.ask("resume check", RESUME_INSTRUCTIONS, &ask).await?;
+        let json = json_object(&text).ok_or_else(|| anyhow::anyhow!("resume check returned no JSON: {text:?}"))?;
+        #[derive(Deserialize)]
+        struct Go {
+            #[serde(rename = "continue")]
+            on: bool,
+        }
+        Ok(serde_json::from_str::<Go>(json).map_err(|e| anyhow::anyhow!("resume check returned bad JSON ({e}): {json}"))?.on)
+    }
 }
 
 /// The outermost `{…}` of a model reply (prose or code fences around it are fine).
@@ -163,14 +225,14 @@ fn json_object(text: &str) -> Option<&str> {
 /// Read the JSON verdict, tolerating prose or code fences around it. A filler
 /// is kept only for an incomplete turn and only if it is one of `allowed`
 /// (returned in its listed spelling, so it matches the pre-voiced audio).
-fn parse(text: &str, allowed: &[String]) -> anyhow::Result<TurnVerdict> {
+fn parse(text: &str, allowed: &[String], nudges: &[String], repairs: &[String]) -> anyhow::Result<TurnVerdict> {
     let Some(json) = json_object(text) else { anyhow::bail!("turn judge returned no JSON: {text:?}") };
     let r: Ruling = serde_json::from_str(json).map_err(|e| anyhow::anyhow!("turn judge returned bad JSON ({e}): {json}"))?;
-    let filler = r
-        .filler
-        .filter(|_| !r.complete)
-        .and_then(|f| allowed.iter().find(|a| a.eq_ignore_ascii_case(f.trim())).cloned());
-    Ok(TurnVerdict { complete: r.complete, filler })
+    let pick = |choice: Option<String>, list: &[String]| choice.and_then(|f| list.iter().find(|a| a.eq_ignore_ascii_case(f.trim())).cloned());
+    let repair = pick(r.repair, repairs);
+    let filler = pick(r.filler.filter(|_| !r.complete && repair.is_none()), allowed);
+    let nudge = pick(r.nudge.filter(|_| !r.complete), nudges);
+    Ok(TurnVerdict { complete: r.complete, filler, repair, nudge })
 }
 
 #[cfg(test)]
@@ -180,12 +242,17 @@ mod tests {
     #[test]
     fn parses_fenced_json_and_keeps_only_listed_fillers_for_incomplete_turns() {
         let allowed = ["Mm-hmm.".to_string(), "Go on.".to_string()];
-        let v = parse("```json\n{\"complete\": false, \"filler\": \"go on.\"}\n```", &allowed).unwrap();
+        let v = parse("```json\n{\"complete\": false, \"filler\": \"go on.\"}\n```", &allowed, &[], &[]).unwrap();
         assert!(!v.complete && v.filler.as_deref() == Some("Go on."));
-        let v = parse("{\"complete\": true, \"filler\": \"Go on.\"}", &allowed).unwrap();
+        let v = parse("{\"complete\": true, \"filler\": \"Go on.\"}", &allowed, &[], &[]).unwrap();
         assert!(v.complete && v.filler.is_none(), "no filler once the turn is over");
-        let v = parse("{\"complete\": false, \"filler\": \"Tell me more!\"}", &allowed).unwrap();
+        let v = parse("{\"complete\": false, \"filler\": \"Tell me more!\"}", &allowed, &[], &[]).unwrap();
         assert!(v.filler.is_none(), "unlisted phrase has no voiced audio");
-        assert!(parse("I think they are done", &allowed).is_err());
+        assert!(parse("I think they are done", &allowed, &[], &[]).is_err());
+        let (nudges, repairs) = (["And then?".to_string()], ["Sorry?".to_string()]);
+        let v = parse(r#"{"complete": false, "filler": "Go on.", "repair": "sorry?", "nudge": "And then?"}"#, &allowed, &nudges, &repairs).unwrap();
+        assert_eq!((v.repair.as_deref(), v.filler, v.nudge.as_deref()), (Some("Sorry?"), None, Some("And then?")), "mumbling: ask again, no backchannel");
+        let v = parse(r#"{"complete": true, "repair": "Pardon?", "nudge": "And then?"}"#, &allowed, &nudges, &repairs).unwrap();
+        assert_eq!((v.repair, v.nudge), (None, None), "unlisted repair; no nudge once complete");
     }
 }

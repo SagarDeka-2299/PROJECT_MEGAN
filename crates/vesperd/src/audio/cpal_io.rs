@@ -34,7 +34,7 @@ type Started = anyhow::Result<Vec<JoinHandle<()>>>;
 pub fn start(
     input_rate: u32,
     output_rate: u32,
-    mic_tx: mpsc::Sender<Vec<u8>>,
+    mic_tx: mpsc::UnboundedSender<Vec<u8>>,
     spk_rx: mpsc::Receiver<Vec<u8>>,
     shared: Arc<Shared>,
 ) -> anyhow::Result<(Device, Vec<JoinHandle<()>>)> {
@@ -60,7 +60,7 @@ pub fn start(
 fn open(
     input_rate: u32,
     output_rate: u32,
-    mic_tx: mpsc::Sender<Vec<u8>>,
+    mic_tx: mpsc::UnboundedSender<Vec<u8>>,
     spk_rx: mpsc::Receiver<Vec<u8>>,
     shared: Arc<Shared>,
 ) -> anyhow::Result<([cpal::Stream; 2], Vec<JoinHandle<()>>)> {

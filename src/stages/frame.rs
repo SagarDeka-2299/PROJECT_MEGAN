@@ -9,7 +9,7 @@ use tracing::info;
 use crate::audio::{i16_bytes_to_f32, AudioAccumulator};
 use crate::stages::{Ctx, Shared};
 
-pub async fn frame_loop(ctx: Ctx, input_rx: Shared<mpsc::Receiver<Vec<u8>>>, vad_tx: mpsc::Sender<Vec<f32>>) {
+pub async fn frame_loop(ctx: Ctx, input_rx: Shared<mpsc::UnboundedReceiver<Vec<u8>>>, vad_tx: mpsc::UnboundedSender<Vec<f32>>) {
     let mut input_rx = input_rx.lock().await;
     let mut acc = AudioAccumulator::new(ctx.spec.vad_chunk_bytes());
     info!(target: "frame", "👂 Frame online");
@@ -22,12 +22,12 @@ pub async fn frame_loop(ctx: Ctx, input_rx: Shared<mpsc::Receiver<Vec<u8>>>, vad
         let Some(raw) = raw else {
             // Input closed: flush the zero-padded remainder, then end.
             if let Some(last) = acc.flush() {
-                let _ = vad_tx.send(i16_bytes_to_f32(&last)).await;
+                let _ = vad_tx.send(i16_bytes_to_f32(&last));
             }
             break;
         };
         for chunk in acc.push(&raw) {
-            if vad_tx.send(i16_bytes_to_f32(&chunk)).await.is_err() {
+            if vad_tx.send(i16_bytes_to_f32(&chunk)).is_err() {
                 return;
             }
         }

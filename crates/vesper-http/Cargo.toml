@@ -1,0 +1,16 @@
+[package]
+name        = "vesper-http"
+version     = "0.1.0"
+edition     = "2021"
+rust-version.workspace = true
+description = "The one transport every provider backend calls through; it records each call exactly (vesper::trace)"
+license     = "MIT"
+
+[dependencies]
+vesper     = { path = "../.." }
+anyhow     = { workspace = true }
+base64     = "0.22"
+futures    = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+reqwest    = { workspace = true, features = ["multipart"] }

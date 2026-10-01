@@ -3,6 +3,7 @@
 //! **SpeechSynth** converts one sentence of text into spoken audio.
 
 use async_trait::async_trait;
+use tokio::sync::mpsc;
 
 /// Injectable TTS interface.
 #[async_trait]
@@ -18,6 +19,117 @@ pub trait SpeechSynth: Send + Sync + 'static {
     /// Native output rate of [`Self::synthesize`]. The pipeline resamples to
     /// `Spec::output_sample_rate_hz` itself, so backends never resample.
     fn sample_rate_hz(&self) -> u32;
+
+    /// Stream one sentence: send its audio to `out` piece by piece as it is
+    /// produced (so playback starts on the first piece), returning once every
+    /// piece is sent — with the word timings, when the provider reports them.
+    /// The default sends [`Self::synthesize`] as one piece, without timings.
+    async fn synthesize_stream(&self, text: &str, out: &mpsc::Sender<Voiced>) -> anyhow::Result<()> {
+        let pcm = self.synthesize(text).await?;
+        if !pcm.is_empty() {
+            let _ = out.send(Voiced { pcm, words: Vec::new() }).await;
+        }
+        Ok(())
+    }
+
+    /// The `[tag]`s this voice performs (without brackets), grouped by what
+    /// they do; the LLM is offered exactly these (see [`tag_guide`]). Empty:
+    /// tags are stripped, never voiced, so the LLM is told not to write any.
+    fn voice_tags(&self) -> &'static [(TagKind, &'static [&'static str])] {
+        &[]
+    }
+}
+
+/// One streamed piece of a sentence's speech.
+#[derive(Debug, Clone, Default)]
+pub struct Voiced {
+    /// Mono f32 at [`SpeechSynth::sample_rate_hz`].
+    pub pcm: Vec<f32>,
+    /// The sentence's word timings known so far, replacing any sent before
+    /// (empty: none reported).
+    pub words: Vec<Word>,
+}
+
+/// A spoken word: when it plays, in seconds from the start of its
+/// sentence's audio.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub start: f32,
+    pub end: f32,
+}
+
+/// What a voice tag changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagKind {
+    /// How the speaker feels (`[happy]`, `[worried]`).
+    Emotion,
+    /// How the words are delivered (`[whispering]`, `[shouting]`).
+    Tone,
+    /// An audible non-speech sound (`[laughing]`, `[sighing]`).
+    Sound,
+    /// Silence (`[break]`).
+    Pause,
+}
+
+impl TagKind {
+    fn label(self) -> &'static str {
+        match self {
+            TagKind::Emotion => "Emotions (how you feel)",
+            TagKind::Tone => "Tone of voice",
+            TagKind::Sound => "Sounds you actually make (audible)",
+            TagKind::Pause => "Pauses",
+        }
+    }
+}
+
+/// The system-prompt section that tells the LLM which audio tags the voice
+/// performs — composed from the primary TTS's [`SpeechSynth::voice_tags`], so
+/// switching the voice switches the vocabulary.
+pub fn tag_guide(groups: &[(TagKind, &[&str])]) -> String {
+    let groups: Vec<_> = groups.iter().filter(|(_, tags)| !tags.is_empty()).collect();
+    if groups.is_empty() {
+        return "\n\nNever put anything in square brackets: the voice reads plain words only.".into();
+    }
+    let bracket = |tags: &[&str]| tags.iter().map(|t| format!("[{t}]")).collect::<Vec<_>>().join(", ");
+    let lists: String = groups.iter().map(|(kind, tags)| format!("\n  - {}: {}", kind.label(), bracket(tags))).collect();
+    let sounds = groups.iter().find(|(kind, _)| *kind == TagKind::Sound).map_or(String::new(), |(_, tags)| {
+        format!(
+            "\n- Make real sounds where a person would: a laugh when something is funny, a sigh when something is tiring, sad or a relief. \
+             Put the sound tag right where the sound happens, e.g. \"[{}] Oh, that's a good one!\"",
+            tags[0]
+        )
+    });
+    format!(
+        "\n\nVoice and feeling (this voice performs these tags):\n\
+         - You sound like a person, not a reader: start almost every sentence with a lowercase tag in square brackets that sets how it is said, \
+         matched to the moment and the user's mood.{sounds}\n\
+         - Use only these tags, exactly as written:{lists}\n\
+         - One or two tags per sentence at most; vary them from sentence to sentence.\n\
+         - Never explain, describe or mention the tags, and never put anything else in square brackets."
+    )
+}
+
+/// Split ElevenLabs-style audio tags (`[laughs]`, `[whispers]`) out of `text`:
+/// the words left to speak (whitespace collapsed) and the tags, in order.
+/// Brackets holding anything but a few words stay in the text.
+pub fn audio_tags(text: &str) -> (String, Vec<String>) {
+    let (mut words, mut tags, mut rest) = (String::new(), Vec::new(), text);
+    while let Some(open) = rest.find('[') {
+        let Some(len) = rest[open..].find(']') else { break };
+        let tag = rest[open + 1..open + len].trim();
+        let is_tag = !tag.is_empty() && tag.len() <= 32 && tag.chars().all(|c| c.is_alphabetic() || c == ' ' || c == '-');
+        words.push_str(&rest[..open]);
+        if is_tag {
+            tags.push(tag.to_lowercase());
+            words.push(' ');
+        } else {
+            words.push_str(&rest[open..=open + len]);
+        }
+        rest = &rest[open + len + 1..];
+    }
+    words.push_str(rest);
+    (words.split_whitespace().collect::<Vec<_>>().join(" "), tags)
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────
@@ -49,5 +161,31 @@ impl SpeechSynth for SineSynth {
 
     fn sample_rate_hz(&self) -> u32 {
         self.sample_rate_hz
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{audio_tags, tag_guide, TagKind};
+
+    #[test]
+    fn the_guide_lists_every_voice_tag_by_kind() {
+        let guide = tag_guide(&[(TagKind::Emotion, &["happy", "worried"]), (TagKind::Sound, &["laughing", "sighing"]), (TagKind::Pause, &["break"])]);
+        assert!(guide.contains("Emotions (how you feel): [happy], [worried]"), "{guide}");
+        assert!(guide.contains("Sounds you actually make (audible): [laughing], [sighing]"), "{guide}");
+        assert!(guide.contains("Pauses: [break]"), "{guide}");
+        assert!(guide.contains("e.g. \"[laughing] Oh"), "{guide}");
+        assert!(!tag_guide(&[(TagKind::Emotion, &["calm"])]).contains("real sounds"));
+        assert!(tag_guide(&[]).contains("Never put anything in square brackets"));
+    }
+
+    #[test]
+    fn tags_are_split_from_the_words() {
+        let (words, tags) = audio_tags("[laughs] Oh, that's good! [whispers]  Keep it quiet.");
+        assert_eq!(words, "Oh, that's good! Keep it quiet.");
+        assert_eq!(tags, ["laughs", "whispers"]);
+        assert_eq!(audio_tags("[sighs]"), (String::new(), vec!["sighs".to_string()]));
+        // Not a tag: numbers / long text stay.
+        assert_eq!(audio_tags("see [1] and [").0, "see [1] and [");
     }
 }

@@ -1,15 +1,15 @@
-//! TUI state and navigation. What is *valid* lives in `app_config`; the call
-//! lifecycle lives in `call.rs`; the terminal loop in `run.rs`.
+//! TUI state and navigation. What is *valid* lives in `vesper_link::config`;
+//! calls (run by `vesperd`) in `call.rs`; the terminal loop in `run.rs`.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use tokio::sync::oneshot;
+use vesper_link::config::{AppConfig, Slot};
+use vesper_link::local::{FromDaemon, ToDaemon};
+use vesper_link::CallRecord;
 
-use crate::app_config::{AppConfig, Slot};
-use crate::history::{CallRecord, HistoryStore};
-use crate::session_runtime::SessionHandle;
+use crate::client::Daemon;
+use crate::tui::call::LiveCall;
 use crate::tui::edit::{self, EditBuffer};
 use crate::tui::screens;
 use vesper::Phase;
@@ -38,16 +38,18 @@ pub enum EditTarget {
 }
 
 pub struct App {
+    pub daemon: Daemon,
+    /// A copy of the daemon's config: edited here, saved there.
     pub config: AppConfig,
-    pub config_path: PathBuf,
-    /// Set when the config file could not be loaded: the TUI still runs on
-    /// defaults but never saves, so the user's file is left untouched.
+    /// Set when the daemon could not load its config file: it runs on
+    /// defaults and never saves over it.
     pub config_error: Option<String>,
+    /// The daemon's remote door (web app), if open.
+    pub remote: Option<String>,
     pub dirty: bool,
     pub should_quit: bool,
     pub screen: Screen,
 
-    pub history: HistoryStore,
     pub history_cache: Vec<CallRecord>,
     pub history_selected: usize,
 
@@ -58,7 +60,7 @@ pub struct App {
     pub edit_buffer: Option<EditBuffer>,
 
     // ── Call ──
-    pub session_handle: Option<SessionHandle>,
+    pub call: Option<LiveCall>,
     pub session_state: Phase,
     pub call_record: Option<CallRecord>,
     pub call_assistant_buf: String,
@@ -66,70 +68,57 @@ pub struct App {
     /// Recent mic / speaker levels (newest last) for the waveforms.
     pub mic_wave: VecDeque<f32>,
     pub spk_wave: VecDeque<f32>,
-    /// Streams calls to other platforms when `[observe] listen` is set.
-    pub observe: Option<vesper_observe::Server>,
     /// First transcript line shown in the history detail view.
     pub detail_scroll: usize,
 
     // ── Loading ──
-    /// The in-flight session build. Kept even after Esc, so a cancelled
-    /// build is still torn down properly and a new one can't overlap it.
-    pub loading_rx: Option<oneshot::Receiver<anyhow::Result<SessionHandle>>>,
-    pub loading_cancelled: bool,
     pub loading_label: String,
     pub loading_tick: usize,
     pub loading_stack: String,
 }
 
 impl App {
-    pub fn new(config_path: PathBuf) -> anyhow::Result<Self> {
-        let (config, config_error) = match AppConfig::load(&config_path) {
-            Ok(c) => (c, None),
-            Err(e) => (AppConfig::default(), Some(format!("{e:#} — running on defaults; the file will not be overwritten"))),
-        };
-        let history = HistoryStore::open_default()?;
-        let history_cache = history.list().unwrap_or_default();
+    /// From the daemon's `hello`.
+    pub fn new(daemon: Daemon, hello: FromDaemon) -> anyhow::Result<Self> {
+        let FromDaemon::Hello { config, config_error, history, remote } = hello else { anyhow::bail!("vesperd did not say hello") };
+        let config_error = config_error.map(|e| format!("{e} — running on defaults; the file will not be overwritten"));
         Ok(Self {
+            daemon,
             call_status_msg: config_error.clone().unwrap_or_default(),
-            config,
-            config_path,
+            config: *config,
             config_error,
+            remote,
             dirty: false,
             should_quit: false,
             screen: Screen::Home,
-            history,
-            history_cache,
+            history_cache: history,
             history_selected: 0,
             home_selected: 0,
             config_section_selected: 0,
             config_backend_selected: 0,
             config_field_selected: 0,
             edit_buffer: None,
-            session_handle: None,
+            call: None,
             session_state: Phase::Listening,
             call_record: None,
             call_assistant_buf: String::new(),
             mic_wave: VecDeque::from(vec![0.0; WAVE_HISTORY]),
             spk_wave: VecDeque::from(vec![0.0; WAVE_HISTORY]),
-            observe: None,
             detail_scroll: 0,
-            loading_rx: None,
-            loading_cancelled: false,
             loading_label: String::new(),
             loading_tick: 0,
             loading_stack: String::new(),
         })
     }
 
-    /// Persist the config (never over a file we failed to load).
+    /// Send the edited config to the daemon to save (it refuses to write
+    /// over a file it failed to load, and says why).
     pub fn save_config(&mut self) {
         if !self.dirty || self.config_error.is_some() {
             return;
         }
-        match self.config.save(&self.config_path) {
-            Ok(()) => self.dirty = false,
-            Err(e) => self.call_status_msg = format!("could not save config: {e:#}"),
-        }
+        self.daemon.send(ToDaemon::SaveConfig { config: Box::new(self.config.clone()) });
+        self.dirty = false;
     }
 
     pub fn on_event(&mut self, ev: Event) {
@@ -155,15 +144,10 @@ impl App {
                 KeyCode::PageDown => self.detail_scroll += 10,
                 _ => {}
             },
-            Screen::Loading => {
-                if key.code == KeyCode::Esc {
-                    self.cancel_loading();
-                }
-            }
-            Screen::Call => {
+            Screen::Loading | Screen::Call => {
                 let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
                 if ctrl_c || key.code == KeyCode::Esc {
-                    self.end_call(None);
+                    self.end_call();
                 }
             }
         }
@@ -319,7 +303,7 @@ impl App {
             }
             KeyCode::Char('d') => {
                 if let Some(rec) = self.history_cache.get(self.history_selected) {
-                    let _ = self.history.delete(rec.id);
+                    self.daemon.send(ToDaemon::DeleteHistory { id: rec.id });
                     self.history_cache.remove(self.history_selected);
                     self.history_selected = self.history_selected.min(self.history_cache.len().saturating_sub(1));
                 }

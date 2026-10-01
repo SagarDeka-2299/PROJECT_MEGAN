@@ -1,12 +1,19 @@
 [workspace]
 members = [
     "crates/vad-silero",
+    "crates/deepgram",
+    "crates/elevenlabs",
+    "crates/fish-audio",
     "crates/openai-compat",
     "crates/vesper-build",
     "crates/vesper-cli",
+    "crates/vesper-http",
+    "crates/vesper-link",
     "crates/vesper-observe",
+    "crates/vesper-trace",
+    "crates/vesperd",
 ]
-default-members = ["crates/vesper-cli"]
+default-members = ["crates/vesperd", "crates/vesper-cli"]
 resolver        = "2"
 
 [workspace.package]

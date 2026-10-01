@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use vesper::error::transient;
 use vesper::traits::Embedder;
 
-use crate::endpoint::{send, Endpoint, OPENAI_BASE_URL};
+use crate::endpoint::{Endpoint, OPENAI_BASE_URL};
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -23,12 +23,11 @@ impl Default for EmbedConfig {
 
 pub struct OpenAiEmbedder {
     endpoint: Endpoint,
-    client: reqwest::Client,
 }
 
 impl OpenAiEmbedder {
-    pub fn new(cfg: &EmbedConfig) -> anyhow::Result<Self> {
-        Ok(Self { endpoint: Endpoint::new("embeddings", &cfg.base_url, &cfg.api_key, &cfg.model)?, client: Endpoint::client()? })
+    pub fn new(cfg: &EmbedConfig, http: vesper_http::Http) -> anyhow::Result<Self> {
+        Ok(Self { endpoint: Endpoint::new("embeddings", &cfg.base_url, &cfg.api_key, &cfg.model, http)? })
     }
 }
 
@@ -52,8 +51,8 @@ struct Datum {
 impl Embedder for OpenAiEmbedder {
     async fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
         let body = Request { model: &self.endpoint.model, input: text };
-        let resp = send("embeddings", self.endpoint.post(&self.client, "embeddings").json(&body)).await?;
-        let resp: Response = resp.json().await.map_err(|e| transient(e.without_url()))?;
+        let raw = self.endpoint.call(vesper::trace::Task::Embed, "embeddings", "embeddings").json(&body)?.send().await?;
+        let resp: Response = serde_json::from_slice(&raw).map_err(|e| transient(anyhow::anyhow!("embeddings: bad response: {e}")))?;
         resp.data.into_iter().next().map(|d| d.embedding).ok_or_else(|| anyhow::anyhow!("embeddings: empty response"))
     }
 }

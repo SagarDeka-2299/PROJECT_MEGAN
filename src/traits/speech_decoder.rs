@@ -1,7 +1,10 @@
 //! # `traits::speech_decoder` — SpeechDecoder (ASR interface)
 //!
-//! **SpeechDecoder** is the ASR interface — a simple async trait: audio in,
-//! transcript out. Real backends: Triton gRPC, Whisper HTTP, OpenAI Realtime, etc.
+//! **SpeechDecoder** is the ASR interface: audio in, transcript out. A batch
+//! backend transcribes each segment when it is complete; a **streaming**
+//! backend is [`fed`](SpeechDecoder::feed) the audio as it is captured and
+//! [`transcribe`](SpeechDecoder::transcribe) only finalizes what it already
+//! heard — so the transcript is ready moments after the user stops.
 
 use async_trait::async_trait;
 
@@ -22,6 +25,21 @@ pub trait SpeechDecoder: Send + Sync + 'static {
     /// * `Ok(None)`       — audio was silence / too short to transcribe
     /// * `Err(_)`         — backend error (network, model crash, etc.)
     async fn transcribe(&self, chunk: &[f32]) -> anyhow::Result<Option<String>>;
+
+    /// Streaming backends: every sample of the next segment, in order, as it
+    /// is captured (the same samples `transcribe` then receives). Must not
+    /// block. Batch backends ignore it.
+    fn feed(&self, _pcm: &[f32]) {}
+
+    /// The audio fed since the last `transcribe` will not be transcribed.
+    fn discard(&self) {}
+
+    /// What a streaming provider has heard of the current segment so far,
+    /// updated as the user speaks (empty once the segment is transcribed).
+    /// For display only; `transcribe` gives the text the turn uses.
+    fn hearing(&self) -> Option<tokio::sync::watch::Receiver<String>> {
+        None
+    }
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────

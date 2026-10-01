@@ -17,26 +17,39 @@
 //!
 //! A barge-in only fires while an assistant turn is *active* (from gate fire
 //! until its audio has finished playing), and at most once per turn.
+//!
+//! **Tentative barge-in** ([`Halt::hold`]): sound over the agent first only
+//! *holds* playback at the instant it was detected (the cut). The epoch is
+//! untouched, so the turn — its LLM stream, synthesised audio, ledger — lives
+//! on until the sound is transcribed: [`Halt::confirm`] (words: a real
+//! barge-in, split at the cut) or [`Halt::release`] (no words: resume).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
-use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+use crate::control::Control;
 
 #[derive(Debug)]
 pub struct Halt {
     kill: CancellationToken,
-    epoch: watch::Sender<u64>,
     assistant_active: AtomicBool,
+    /// The reply path's stop / resume / restart (the epoch is its run).
+    control: Control,
+    /// When the last barge-in (or hold) cut playback: what was heard ends here.
+    cut: Mutex<Option<Instant>>,
 }
 
 impl Halt {
     pub fn new() -> Self {
-        Self {
-            kill: CancellationToken::new(),
-            epoch: watch::Sender::new(0),
-            assistant_active: AtomicBool::new(false),
-        }
+        Self { kill: CancellationToken::new(), assistant_active: AtomicBool::new(false), control: Control::new(), cut: Mutex::new(None) }
+    }
+
+    /// The reply path's control plane (pipes are made from it).
+    pub fn control(&self) -> &Control {
+        &self.control
     }
 
     // ── Kill switch ───────────────────────────────────────────────────────
@@ -58,9 +71,9 @@ impl Halt {
 
     // ── Barge-in ──────────────────────────────────────────────────────────
 
-    /// Current barge-in epoch. Stamp new turns / segments with it.
+    /// Current barge-in epoch (the control's run).
     pub fn epoch(&self) -> u64 {
-        *self.epoch.borrow()
+        self.control.run()
     }
 
     /// Mark an assistant turn as active (called when the gate fires).
@@ -77,11 +90,13 @@ impl Halt {
         self.assistant_active.load(Ordering::SeqCst)
     }
 
-    /// User speech detected. If an assistant turn is active, cancel it by
-    /// bumping the epoch. Returns `true` only for the call that fired.
+    /// User speech over an active turn: **restart** the reply path (drop the
+    /// turn). Returns `true` only for the call that fired.
     pub fn barge_in(&self) -> bool {
         if self.assistant_active.swap(false, Ordering::SeqCst) {
-            self.epoch.send_modify(|e| *e += 1);
+            let cut = self.control.stopped_at().unwrap_or_else(Instant::now);
+            *self.cut.lock().unwrap_or_else(|p| p.into_inner()) = Some(cut);
+            self.control.restart();
             tracing::debug!(target: "halt", epoch = self.epoch(), "⚡ BARGE-IN");
             true
         } else {
@@ -89,11 +104,50 @@ impl Halt {
         }
     }
 
-    /// Resolves once the epoch differs from `since` (i.e. a barge-in happened
-    /// after the caller stamped `since`). Resolves immediately if it already has.
+    /// Sound over an active turn: **stop** the reply path here, keep the turn.
+    /// `true` only for the call that stopped it.
+    pub fn hold(&self) -> bool {
+        self.is_turn_active() && self.control.stop()
+    }
+
+    /// The held sound needs a new answer: a barge-in after all (cut where held).
+    pub fn confirm(&self) -> bool {
+        self.is_held() && self.barge_in()
+    }
+
+    /// The held sound needs no new answer: **resume**. `true` if it was held.
+    pub fn release(&self) -> bool {
+        self.control.resume()
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.control.is_stopped()
+    }
+
+    /// When playback was held, while it is.
+    pub fn held_at(&self) -> Option<Instant> {
+        self.control.stopped_at()
+    }
+
+    /// Resolves once playback is held.
+    pub async fn held(&self) {
+        self.control.stopped().await
+    }
+
+    /// Resolves once playback is no longer held (resumed or restarted).
+    pub async fn unheld(&self) {
+        self.control.running().await
+    }
+
+    /// Where the last barge-in cut the reply off: the heard prefix ends here.
+    pub fn cut(&self) -> Option<Instant> {
+        *self.cut.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Resolves once the epoch differs from `since` (a restart happened).
+    /// Resolves immediately if it already has.
     pub async fn interrupted(&self, since: u64) {
-        let mut rx = self.epoch.subscribe();
-        let _ = rx.wait_for(|e| *e != since).await;
+        self.control.restarted(since).await
     }
 }
 
@@ -117,6 +171,22 @@ mod tests {
         assert!(h.barge_in());
         assert!(!h.barge_in(), "second speech frame must not re-fire");
         assert_eq!(h.epoch(), 1);
+    }
+
+    #[test]
+    fn a_hold_is_confirmed_as_a_barge_in_or_released() {
+        let h = Halt::new();
+        assert!(!h.hold(), "no turn active");
+        h.begin_turn();
+        assert!(h.hold());
+        assert!(!h.hold(), "one hold at a time");
+        assert!(h.release(), "no words: resume");
+        assert!(!h.is_held() && h.is_turn_active() && h.epoch() == 0, "the turn lives on");
+        assert!(h.hold());
+        let cut = h.held_at().unwrap();
+        assert!(h.confirm(), "words: a barge-in");
+        assert_eq!((h.epoch(), h.cut()), (1, Some(cut)), "cut where it was held");
+        assert!(!h.confirm() && !h.release(), "nothing held any more");
     }
 
     #[tokio::test]

@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 
 use crate::events::{CacheRoute, GatePath, Phase, SessionEvent, SessionEventRx};
@@ -25,7 +25,7 @@ use crate::session::InsertKind;
 
 /// An event with its time since the call started and its position in the
 /// call's event sequence (to join [`Observer::recent`] with live events).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Stamped {
     pub seq: u64,
     pub t_ms: u64,
@@ -33,7 +33,7 @@ pub struct Stamped {
 }
 
 /// The whole session at one instant.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     /// Time of the last event folded in.
     pub t_ms: u64,
@@ -58,7 +58,7 @@ pub struct Snapshot {
     marks: Marks,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct User {
     /// The VAD hears speech.
     pub speaking: bool,
@@ -68,9 +68,12 @@ pub struct User {
     pub silence_left_ms: Option<u64>,
     /// What the user has said this turn (transcribed so far).
     pub said: String,
+    /// Words heard while they speak, not yet transcribed for the turn.
+    #[serde(default)]
+    pub hearing: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Agent {
     /// Inserts waiting their turn.
     pub queued: usize,
@@ -83,7 +86,7 @@ pub struct Agent {
     pub interrupts: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Cache {
     pub entries: usize,
     /// Cached answers delivered as they were.
@@ -95,7 +98,7 @@ pub struct Cache {
     pub last: Option<Lookup>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Lookup {
     pub t_ms: u64,
     pub score: f32,
@@ -104,43 +107,45 @@ pub struct Lookup {
     pub route: CacheRoute,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Asr {
     pub busy: bool,
 }
 
 /// The turn judge's latest word on the current utterance.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Ruling {
     pub t_ms: u64,
     #[serde(flatten)]
     pub outcome: Judgement,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Judgement {
     /// The turn is over: the reply starts now.
     Complete,
     /// The user will go on; `filler` was played meanwhile.
     NotDone { filler: Option<String> },
+    /// The words made no sense; the user was asked to repeat.
+    Garbled,
     /// The judge failed; the silence timer decides.
     Failed { reason: String },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndOfTurn {
     pub t_ms: u64,
     pub path: GatePath,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Llm {
     pub streaming: bool,
     pub tokens: usize,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Tts {
     pub busy: bool,
     /// Sentence of the current reply being (or last) synthesised.
@@ -148,7 +153,7 @@ pub struct Tts {
 }
 
 /// Latest turn's timings (ms). `None` until measured.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Latency {
     /// Last speech segment's transcription.
     pub asr: Option<u64>,
@@ -162,7 +167,7 @@ pub struct Latency {
     pub response: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Counters {
     pub turns: u64,
     pub barge_ins: u64,
@@ -172,7 +177,7 @@ pub struct Counters {
     pub errors: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Notice {
     pub t_ms: u64,
     pub error: bool,
@@ -216,14 +221,20 @@ impl Snapshot {
                     self.latency.asr = since(self.marks.asr_started, t_ms);
                 }
             }
+            SessionEvent::UserHearing(text) => self.user.hearing.clone_from(text),
             SessionEvent::UserTranscript(text) => {
+                self.user.hearing.clear();
                 if !self.user.said.is_empty() {
                     self.user.said.push(' ');
                 }
                 self.user.said.push_str(text);
             }
-            SessionEvent::TurnJudged { complete, filler } => {
-                let outcome = if *complete { Judgement::Complete } else { Judgement::NotDone { filler: filler.clone() } };
+            SessionEvent::TurnJudged { complete, filler, garbled } => {
+                let outcome = match (*garbled, *complete) {
+                    (true, _) => Judgement::Garbled,
+                    (false, true) => Judgement::Complete,
+                    (false, false) => Judgement::NotDone { filler: filler.clone() },
+                };
                 if !complete && filler.is_some() {
                     self.counters.fillers += 1;
                 }
@@ -265,6 +276,8 @@ impl Snapshot {
                     self.latency.response = since(self.marks.user_stopped, t_ms);
                 }
             }
+            SessionEvent::PlaybackHeld => self.notice(t_ms, false, "paused — checking whether that was speech".into()),
+            SessionEvent::PlaybackResumed => self.notice(t_ms, false, "not speech — resumed where it stopped".into()),
             SessionEvent::BargeIn => {
                 self.counters.barge_ins += 1;
                 self.marks.end_of_turn = None;
@@ -441,7 +454,7 @@ mod tests {
         let s = fold(&[
             (0, VadFrame { is_speech: true, rms: 0.2 }),
             (500, VadFrame { is_speech: false, rms: 0.0 }),
-            (900, TurnJudged { complete: false, filler: Some("Go on.".into()) }),
+            (900, TurnJudged { complete: false, filler: Some("Go on.".into()), garbled: false }),
             (950, PlaybackQueued { bytes: 640, total_so_far: 640, level: 0.1 }),
         ]);
         assert_eq!(s.latency.first_audio, None);

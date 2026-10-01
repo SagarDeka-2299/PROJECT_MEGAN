@@ -5,7 +5,7 @@
 //! core setting appears automatically and edits are type-checked and
 //! validated by the core before they are accepted.
 
-use crate::app_config::{AppConfig, Slot};
+use vesper_link::config::{AppConfig, Slot};
 use crate::tui::edit::FieldKind;
 
 /// Editable fields for the chosen `option` of `slot`: `(name, displayed value)`.
@@ -18,7 +18,12 @@ pub fn fields_for(slot: Slot, option: &str, cfg: &AppConfig) -> Vec<(String, Str
         Slot::Vad => vec![f("threshold", cfg.vad.threshold.to_string())],
         Slot::Stt => vec![f("model", cfg.stt.model.clone()), f("language", cfg.stt.language.clone())],
         Slot::Judge if option == "off" => vec![],
-        Slot::Judge => vec![f("model", cfg.judge.model.clone()), f("fillers", cfg.judge.fillers.join(" | "))],
+        Slot::Judge => vec![
+            f("model", cfg.judge.model.clone()),
+            f("fillers", cfg.judge.fillers.join(" | ")),
+            f("nudges", cfg.judge.nudges.join(" | ")),
+            f("repairs", cfg.judge.repairs.join(" | ")),
+        ],
         Slot::Llm => vec![f("model", cfg.llm.model.clone()), f("temperature", cfg.llm.temperature.to_string())],
         Slot::Tts => vec![
             f("model", cfg.tts.model.clone()),
@@ -54,6 +59,8 @@ pub fn commit_field(cfg: &mut AppConfig, slot: Slot, option: &str, field: &str, 
         (Slot::Stt, "language") => cfg.stt.language = v,
         (Slot::Judge, "model") => cfg.judge.model = v,
         (Slot::Judge, "fillers") => cfg.judge.fillers = v.split('|').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect(),
+        (Slot::Judge, "nudges") => cfg.judge.nudges = v.split('|').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect(),
+        (Slot::Judge, "repairs") => cfg.judge.repairs = v.split('|').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect(),
         (Slot::Llm, "model") => cfg.llm.model = v,
         (Slot::Llm, "temperature") => cfg.llm.temperature = num(&v)?,
         (Slot::Tts, "model") => cfg.tts.model = v,

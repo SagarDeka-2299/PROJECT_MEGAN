@@ -1,7 +1,9 @@
-//! # `audio` — full-duplex device I/O
+//! # `audio` — where a call's sound comes from and goes to
 //!
-//! [`Duplex`] owns the microphone and speaker for one call and connects them to
-//! the session's PCM channels. Two backends, chosen at build time:
+//! [`Duplex`] owns this machine's microphone and speaker for one call and
+//! connects them to the session's PCM channels; [`BrowserAudio`] does the same
+//! for the web app's browser, and [`FileAudio`] for headless runs. Two device
+//! backends, chosen at build time:
 //!
 //! - **VoiceProcessingIO** (`cfg(vpio)`, the macOS default): one Apple audio
 //!   unit owns mic + speaker and cancels echo in the OS.
@@ -13,6 +15,7 @@
 
 #[cfg(feature = "aec-webrtc")]
 mod aec;
+mod browser;
 #[cfg(not(vpio))]
 mod cpal_io;
 mod file;
@@ -28,6 +31,7 @@ use tokio::sync::mpsc;
 
 #[cfg(feature = "aec-webrtc")]
 pub use aec::EchoCanceller as Aec;
+pub use browser::{BrowserAudio, BROWSER_LATENCY_MS};
 pub use file::FileAudio;
 pub use ring::PLAYBACK_LATENCY_MS;
 
@@ -52,6 +56,9 @@ pub struct Levels {
     pub speaker: f32,
 }
 
+/// Reads a call's current levels (shared with the doors).
+pub type Meter = Arc<dyn Fn() -> Levels + Send + Sync>;
+
 /// A running mic + speaker pair. Drop to stop.
 pub struct Duplex {
     shared: Arc<ring::Shared>,
@@ -70,7 +77,7 @@ impl Duplex {
     pub fn start(
         input_rate: u32,
         output_rate: u32,
-        mic_tx: mpsc::Sender<Vec<u8>>,
+        mic_tx: mpsc::UnboundedSender<Vec<u8>>,
         spk_rx: mpsc::Receiver<Vec<u8>>,
     ) -> anyhow::Result<Self> {
         let shared = Arc::new(ring::Shared::default());
@@ -86,9 +93,12 @@ impl Duplex {
         self.shared.flush();
     }
 
-    pub fn levels(&self) -> Levels {
-        let (mic, speaker) = self.shared.levels();
-        Levels { mic, speaker }
+    pub fn meter(&self) -> Meter {
+        let s = self.shared.clone();
+        Arc::new(move || {
+            let (mic, speaker) = s.levels();
+            Levels { mic, speaker }
+        })
     }
 }
 

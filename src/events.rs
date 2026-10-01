@@ -11,13 +11,15 @@
 
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use std::borrow::Cow;
+
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::session::InsertKind;
 
 /// What ended the user's turn (either one wakes the brain).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GatePath {
     /// The silence timer expired.
@@ -36,7 +38,7 @@ impl GatePath {
 }
 
 /// What became of a semantic-cache lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheRoute {
     /// Nothing close enough: the LLM answers on its own.
@@ -49,7 +51,7 @@ pub enum CacheRoute {
 
 /// One observable event from a running session. Serialises as
 /// `{"type": "user_transcript", "data": "…"}` for external observers.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum SessionEvent {
     // ── Lifecycle ──────────────────────────────────────────────────────────
@@ -64,12 +66,19 @@ pub enum SessionEvent {
     /// The user spoke over the agent; the turn was cancelled and queued audio
     /// dropped. Consumers must flush any audio they still buffer.
     BargeIn,
+    /// Sound over the agent: playback stopped (consumers flush what they
+    /// buffer, as for `BargeIn`) until the sound is transcribed. Followed by
+    /// `BargeIn` (it was speech) or `PlaybackResumed` (it was not).
+    PlaybackHeld,
+    /// The sound that paused the agent had no words: the reply goes on from
+    /// where it stopped (resent audio follows; nothing is synthesised twice).
+    PlaybackResumed,
     /// A recoverable failure (after retries/fallbacks). The session continues.
     Error(String),
     /// A non-fatal notice worth surfacing (e.g. TTS returned no audio).
     Warn(String),
     /// A provider failed and the next one in the chain took over.
-    ProviderFailover { slot: &'static str, from: usize, to: usize, reason: String },
+    ProviderFailover { slot: Cow<'static, str>, from: usize, to: usize, reason: String },
     /// An external agent cut the assistant off (always follows `BargeIn`).
     AgentInterrupt,
     /// An external agent queued an insert.
@@ -87,15 +96,24 @@ pub enum SessionEvent {
     /// The semantic cache changed (an external brain taught or cleared it).
     CacheUpdated { entries: usize },
     /// The supervisor restarted a crashed or stalled stage.
-    StageRestarted { stage: &'static str },
+    StageRestarted { stage: Cow<'static, str> },
     /// The session gave up (error budget or restart budget exhausted). It is
     /// shutting down; the consumer should end the call.
     Fatal(String),
 
     // ── Telemetry (sheddable) ─────────────────────────────────────────────
     VadFrame { is_speech: bool, rms: f32 },
-    /// The turn judge (system 1) ruled on the user's utterance so far.
-    TurnJudged { complete: bool, filler: Option<String> },
+    /// The words heard so far while the user speaks (streaming STT); the
+    /// final text follows as `UserTranscript`. Empty: nothing pending.
+    UserHearing(String),
+    /// The turn judge (system 1) ruled on the user's utterance so far
+    /// (`garbled`: the words made no sense; the user is asked to repeat).
+    TurnJudged {
+        complete: bool,
+        filler: Option<String>,
+        #[serde(default)]
+        garbled: bool,
+    },
     /// The turn judge failed (timeout, provider error); the silence timer
     /// still ends the turn.
     TurnJudgeFailed(String),
@@ -124,12 +142,13 @@ impl SessionEvent {
                 | SessionEvent::TtsActive { .. }
                 | SessionEvent::TtsSynthesized { .. }
                 | SessionEvent::AsrBusy(_)
+                | SessionEvent::UserHearing(_)
         )
     }
 }
 
 /// Coarse session phase that drives consumer UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     /// Waiting for the user.

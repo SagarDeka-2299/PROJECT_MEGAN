@@ -42,6 +42,9 @@ pub struct Spec {
     pub pause_flush_ms: u64,
     /// Don't ask the turn judge about utterances shorter than this (chars).
     pub judge_min_chars: usize,
+    /// After the judge rules a turn unfinished, this much quiet plays the
+    /// nudge it picked ("Are you there?"); the turn stays open.
+    pub nudge_after_ms: u64,
 
     // ── Sentence splitting + TTS coalescing ───────────────────────────────
     /// Minimum sentence length (bytes) before punctuation may split.
@@ -87,6 +90,18 @@ pub struct Spec {
     /// How long a failed provider is skipped before it is tried again.
     pub provider_cooldown_ms: u64,
 
+    // ── Barge-in ──────────────────────────────────────────────────────────
+    /// Sound over the agent only *pauses* it until the sound is transcribed:
+    /// words → the barge-in stands; nothing (a cough, a door, music) → the
+    /// reply resumes where it stopped. `false`: any sound cancels at once.
+    pub resume_after_noise: bool,
+    /// Longest a pause may wait for that verdict before it counts as a real
+    /// barge-in.
+    pub barge_in_hold_ms: u64,
+    /// A resumed reply starts this far before the cut, so the listener
+    /// catches the thread again (0: exactly at the cut).
+    pub resume_rewind_ms: u64,
+
     // ── Supervision ───────────────────────────────────────────────────────
     /// Longest a cancelled turn may take to tear down after a barge-in.
     pub bargein_teardown_timeout_ms: u64,
@@ -116,6 +131,7 @@ impl Default for Spec {
             silence_timeout_ms: 800,
             pause_flush_ms: 250,
             judge_min_chars: 4,
+            nudge_after_ms: 4_000,
 
             str_accumulator_min_len: 20,
             str_accumulator_max_len: 150,
@@ -138,6 +154,9 @@ impl Default for Spec {
             retry_backoff_ms: 150,
             provider_cooldown_ms: 30_000,
 
+            resume_after_noise: true,
+            barge_in_hold_ms: 2_500,
+            resume_rewind_ms: 1_000,
             bargein_teardown_timeout_ms: 2_000,
             stage_stall_timeout_ms: 60_000,
             watchdog_interval_ms: 1_000,

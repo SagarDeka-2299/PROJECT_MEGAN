@@ -23,7 +23,7 @@ pub mod voice_activation;
 pub use answer_check::AnswerCheck;
 pub use embedder::{BagOfWords, Embedder};
 pub use speech_decoder::{EchoStt, SpeechDecoder};
-pub use speech_synth::{SineSynth, SpeechSynth};
+pub use speech_synth::{audio_tags, tag_guide, SineSynth, SpeechSynth, TagKind, Voiced, Word};
 pub use thinking_engine::{ChatMessage, ChatPrompt, EchoLlm, Role, ThinkingEngine, TokenStream};
 pub use turn_judge::{TurnJudge, TurnVerdict};
 pub use voice_activation::{EnergyVad, VoiceActivation};
