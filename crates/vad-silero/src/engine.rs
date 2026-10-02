@@ -68,8 +68,12 @@ impl SileroVad {
         }
 
         let model_path = vesper::resolve_model!(SILERO_FILE, None)?;
+        // No spinning: idle ORT threads busy-wait for the next run by default,
+        // stealing the cores the audio tasks need (heard as breaking playback).
         let session = Session::builder()?
             .with_intra_threads(cfg.num_threads.max(1) as usize)?
+            .with_intra_op_spinning(false)?
+            .with_inter_op_spinning(false)?
             .commit_from_file(&model_path)?;
 
         let frame_samples: usize = if cfg.sample_rate == 16_000 { 512 } else { 256 };

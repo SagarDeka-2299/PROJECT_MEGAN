@@ -34,7 +34,8 @@ impl CamPlus {
     pub fn new(model: &str, threads: usize) -> anyhow::Result<Self> {
         let override_path = (!model.trim().is_empty()).then(|| Path::new(model.trim()));
         let path = vesper::resolve_model!(MODEL_FILE, override_path)?;
-        let session = Session::builder()?.with_intra_threads(threads.max(1))?.commit_from_file(path)?;
+        // No spinning: idle ORT threads would busy-wait between runs and starve the audio tasks.
+        let session = Session::builder()?.with_intra_threads(threads.max(1))?.with_intra_op_spinning(false)?.with_inter_op_spinning(false)?.commit_from_file(path)?;
         let window = (0..FRAME).map(|i| (0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (FRAME - 1) as f32).cos()).powf(0.85)).collect();
         Ok(Self { session, fft: RealFftPlanner::new().plan_fft_forward(FFT), window, mel: mel_banks() })
     }

@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::audio::{f32_to_i16_bytes, rms};
 use crate::control::PipeRx;
@@ -40,6 +40,8 @@ use crate::stages::{Ctx, Shared};
 const RETAIN: Duration = Duration::from_millis(500);
 /// Fade-in on the first resent audio after a resume (no click at the seam).
 const FADE_MS: f64 = 10.0;
+/// Sending a chunk this much later than planned eats into the consumer's buffer: logged.
+const LATE: Duration = Duration::from_millis(60);
 
 pub struct EchoIo {
     pub seg_rx: Shared<PipeRx<Segment>>,
@@ -179,8 +181,15 @@ async fn send(ctx: &Ctx, out: &mpsc::Sender<Vec<u8>>, f: &mut Flight, pace: &Pac
             _ = ctx.halt.interrupted(f.run) => return Step::Interrupted,
             _ = ctx.halt.held() => return Step::Held,
             r = async {
-                tokio::time::sleep_until(due.checked_sub(pace.lead + pace.latency).unwrap_or(due)).await;
-                out.send(bytes).await
+                let at = due.checked_sub(pace.lead + pace.latency).unwrap_or(due);
+                tokio::time::sleep_until(at).await;
+                let woke = Instant::now();
+                let r = out.send(bytes).await;
+                let (late, blocked) = (woke.saturating_duration_since(at), woke.elapsed());
+                if late + blocked > LATE {
+                    warn!(target: "echo", late_ms = late.as_millis() as u64, send_ms = blocked.as_millis() as u64, "output behind schedule");
+                }
+                r
             } => if r.is_err() { return Step::Closed },
         }
         f.next = end;

@@ -61,6 +61,7 @@ fn build_vad(cfg: &AppConfig) -> anyhow::Result<Arc<dyn VoiceActivation>> {
             model: v.gate_model.clone(),
             floor_dbfs: v.gate_floor_dbfs,
             threshold: v.gate_threshold,
+            threshold_over_assistant: v.gate_threshold_over_assistant,
             num_threads: v.num_threads.max(2),
         })?));
     }

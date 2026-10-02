@@ -200,6 +200,8 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
             // Held playback is not over: it may resume (the ledger then moves on).
             _ = sleep_until(played_out), if played_out.is_some() && !ctx.halt.is_held() => Step::PlayedOut,
             _ = ctx.halt.unheld(), if ctx.halt.is_held() => Step::Recheck,
+            // A hold must re-arm the wait above: playback paused, so it is not over.
+            _ = ctx.halt.held(), if !ctx.halt.is_held() => Step::Recheck,
             _ = async { live.front().expect("guarded").ledger.changed.notified().await }, if !live.is_empty() => Step::Recheck,
             _ = io.brain.notified() => Step::UserTurn,
             i = inserts.recv(), if inserts_open => i.map_or(Step::InsertsClosed, Step::Inserted),
@@ -232,6 +234,7 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
                     turn.gen_err = err;
                 }
             }
+            Step::PlayedOut if ctx.halt.is_held() => {} // held as it ended: wait for the verdict
             Step::PlayedOut => {
                 if let Some(mut turn) = live.pop_front() {
                     let (heard, unspoken) = turn.ledger.split_at(Instant::now());

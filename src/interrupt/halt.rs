@@ -81,9 +81,11 @@ impl Halt {
         self.assistant_active.store(true, Ordering::SeqCst);
     }
 
-    /// Mark the active turn as finished (its audio has played out).
+    /// Mark the active turn as finished (its audio has played out). A hold
+    /// never outlives its turn: one still standing is released.
     pub fn end_turn(&self) {
         self.assistant_active.store(false, Ordering::SeqCst);
+        self.control.resume();
     }
 
     pub fn is_turn_active(&self) -> bool {
@@ -111,8 +113,16 @@ impl Halt {
     }
 
     /// The held sound needs a new answer: a barge-in after all (cut where held).
+    /// With no turn left to cut, the hold is simply released (never left standing).
     pub fn confirm(&self) -> bool {
-        self.is_held() && self.barge_in()
+        if !self.is_held() {
+            return false;
+        }
+        let fired = self.barge_in();
+        if !fired {
+            self.release();
+        }
+        fired
     }
 
     /// The held sound needs no new answer: **resume**. `true` if it was held.
@@ -207,5 +217,20 @@ mod tests {
         h.decommission();
         assert!(h.is_killed());
         tokio::time::timeout(Duration::from_millis(100), h.killed()).await.unwrap();
+    }
+
+    #[test]
+    fn a_hold_never_outlives_its_turn() {
+        let h = Halt::new();
+        h.begin_turn();
+        assert!(h.hold() && h.is_held());
+        h.end_turn();
+        assert!(!h.is_held(), "the turn ended: its hold is released");
+
+        h.begin_turn();
+        assert!(h.hold());
+        h.assistant_active.store(false, Ordering::SeqCst); // the turn went away under the hold
+        assert!(!h.confirm(), "no turn to cut");
+        assert!(!h.is_held(), "…so the hold is released, not left standing");
     }
 }

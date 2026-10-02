@@ -405,6 +405,10 @@ impl Vad {
         self.inner.lag_ms()
     }
 
+    pub fn assistant_speaking(&self, on: bool) {
+        self.inner.assistant_speaking(on)
+    }
+
     pub async fn filter(&self, chunk: &[f32]) -> anyhow::Result<Vec<(Vec<f32>, bool)>> {
         deadline(self.timeout, "vad", self.inner.filter(chunk)).await
     }

@@ -111,6 +111,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                 };
                 let _busy = hb.busy();
                 // The audio Pulse works on, with the VAD's verdicts (the voice gate's a hop at a time).
+                vad.assistant_speaking(ctx.halt.is_turn_active());
                 let pieces = match vad.filter(&chunk).await {
                     Ok(v) => {
                         vad_failures = 0;

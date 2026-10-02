@@ -160,8 +160,11 @@ pub struct VadConfig {
     pub gate_model: String,
     /// Voice gate: frames quieter than this (dBFS) are not voice.
     pub gate_floor_dbfs: f32,
-    /// Voice gate: similarity to the voiceprint (cosine) that counts as the user.
+    /// Voice gate: similarity to the voiceprint (cosine) that counts as the user…
     pub gate_threshold: f32,
+    /// …while the assistant speaks: the user's voice is mixed with its own and
+    /// scores lower, and a missed barge-in is worse than a brief pause.
+    pub gate_threshold_over_assistant: f32,
 }
 
 impl Default for VadConfig {
@@ -175,6 +178,7 @@ impl Default for VadConfig {
             gate_model: String::new(),
             gate_floor_dbfs: -45.0,
             gate_threshold: 0.36,
+            gate_threshold_over_assistant: 0.2,
         }
     }
 }

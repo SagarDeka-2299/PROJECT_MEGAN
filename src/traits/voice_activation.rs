@@ -22,6 +22,11 @@ pub trait VoiceActivation: Send + Sync + 'static {
         0
     }
 
+    /// Told before each chunk whether the assistant is speaking: a speaker
+    /// gate may judge more leniently then (the user's voice arrives mixed
+    /// with the assistant's own, and a missed barge-in is worse than a pause).
+    fn assistant_speaking(&self, _on: bool) {}
+
     /// The audio Pulse uses (and hands STT) for `chunk`, in `(audio, is_speech)`
     /// pieces. A plain VAD passes `chunk` through; a speaker gate
     /// may return it in bigger steps (nothing until it has a whole hop).

@@ -13,7 +13,7 @@
 //! Files: `campplus-zh-en-advanced.onnx` (fetched at build) and the voiceprint JSON written
 //! at enrollment ([`voiceprint`]).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -41,8 +41,11 @@ pub struct GateConfig {
     pub model: String,
     /// Frames quieter than this (dBFS) are not voice.
     pub floor_dbfs: f32,
-    /// Cosine similarity to the voiceprint that counts as the user.
+    /// Cosine similarity to the voiceprint that counts as the user…
     pub threshold: f32,
+    /// …and while the assistant speaks (the user's voice is then mixed with
+    /// the assistant's own, so it scores lower).
+    pub threshold_over_assistant: f32,
     pub num_threads: u32,
 }
 
@@ -57,6 +60,8 @@ struct Shared {
     voiceprint: Vec<f32>,
     floor_dbfs: f32,
     threshold: f32,
+    threshold_over_assistant: f32,
+    assistant_speaking: AtomicBool,
     /// Hops the current "speaking" still holds for.
     hold: AtomicU64,
 }
@@ -67,7 +72,15 @@ impl VoiceGate {
         let voiceprint = voiceprint::load(&vesper::model_path::expand_tilde(cfg.voiceprint.trim()), &mut model)?;
         info!(target: "vad_gate", threshold = cfg.threshold, floor_dbfs = cfg.floor_dbfs, "✅ voice gate ready (CAM++) — only the enrolled voice counts as speech");
         Ok(Self {
-            shared: Arc::new(Shared { model: Mutex::new(model), voiceprint, floor_dbfs: cfg.floor_dbfs, threshold: cfg.threshold, hold: AtomicU64::new(0) }),
+            shared: Arc::new(Shared {
+                model: Mutex::new(model),
+                voiceprint,
+                floor_dbfs: cfg.floor_dbfs,
+                threshold: cfg.threshold,
+                threshold_over_assistant: cfg.threshold_over_assistant,
+                assistant_speaking: AtomicBool::new(false),
+                hold: AtomicU64::new(0),
+            }),
             buf: Mutex::new((vec![0.0; WINDOW], Vec::with_capacity(2 * HOP))),
         })
     }
@@ -94,7 +107,8 @@ impl Shared {
     fn verdict(&self, window: &[f32]) -> anyhow::Result<bool> {
         let embedding = self.model.lock().unwrap_or_else(|p| p.into_inner()).embed(window, self.floor_dbfs, MIN_FRAMES)?;
         let score = embedding.map(|e| cosine(&e, &self.voiceprint));
-        let present = score.is_some_and(|s| s >= self.threshold);
+        let threshold = if self.assistant_speaking.load(Ordering::Relaxed) { self.threshold_over_assistant } else { self.threshold };
+        let present = score.is_some_and(|s| s >= threshold);
         if let Some(score) = score {
             tracing::debug!(target: "vad_gate", score = format!("{score:.2}"), present, "gate");
         }
@@ -140,6 +154,10 @@ impl VoiceActivation for VoiceGate {
 
     fn lag_ms(&self) -> u32 {
         Self::lag_ms()
+    }
+
+    fn assistant_speaking(&self, on: bool) {
+        self.shared.assistant_speaking.store(on, Ordering::Relaxed);
     }
 }
 
@@ -192,7 +210,7 @@ mod tests {
 #[ignore]
 async fn gate_a_folder() {
     let var = |k| std::env::var(k).unwrap();
-    let gate = VoiceGate::new(&GateConfig { voiceprint: var("GATE_VOICEPRINT"), model: String::new(), floor_dbfs: -45.0, threshold: 0.36, num_threads: 2 }).unwrap();
+    let gate = VoiceGate::new(&GateConfig { voiceprint: var("GATE_VOICEPRINT"), model: String::new(), floor_dbfs: -45.0, threshold: 0.36, threshold_over_assistant: 0.2, num_threads: 2 }).unwrap();
     let mut files: Vec<_> = std::fs::read_dir(var("GATE_IN")).unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
     for f in files {

@@ -17,7 +17,10 @@ use super::Meter;
 
 /// The web app's playback buffer plus the network, added to the session's
 /// output latency so the heard prefix on barge-in stays accurate.
-pub const BROWSER_LATENCY_MS: u32 = 150;
+// ponytail: fixed slack; Fish pieces arrive up to ~0.5 s late at p99 (traced),
+// so 300 ms leaves ~2 % of sentences with a gap. Adapt it to the measured
+// lateness if that still shows.
+pub const BROWSER_LATENCY_MS: u32 = 300;
 
 /// A running browser link. Drop to stop.
 pub struct BrowserAudio {
