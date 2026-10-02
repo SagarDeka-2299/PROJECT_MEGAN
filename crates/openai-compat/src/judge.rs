@@ -143,9 +143,11 @@ const RESUME_INSTRUCTIONS: &str = "You decide for a voice assistant whose spoken
 microphone picked up a sound while it was speaking. You get the conversation, the paused answer (the part already \
 spoken and the part not yet spoken) and what the user said during the pause — possibly nothing (a noise, a cough, \
 music) or talk not meant for the assistant. Continue the answer (true) when nothing needs a new reply: noise, a \
-backchannel such as \"uh-huh\", \"okay\", \"yeah\", \"go on\", \"right\", laughter, or background talk. Drop it and \
-answer anew (false) when the user asks something, corrects or stops the assistant (\"wait\", \"stop\", \"no\"), or \
-changes the subject. Reply with JSON only: {\"continue\": true|false}.";
+backchannel such as \"uh-huh\", \"okay\", \"yeah\", \"go on\", \"right\", laughter, background talk — or a \
+question or request that the part not yet spoken already answers, so going on is exactly the reply (e.g. \"and the \
+price?\" when the rest is about the price). Drop it and answer anew (false) when the user asks something the rest \
+does not answer, corrects or stops the assistant (\"wait\", \"stop\", \"no\"), or changes the subject. Reply with \
+JSON only: {\"continue\": true|false}.";
 
 impl OpenAiJudge {
     /// One small, deterministic chat call; the reply's text.

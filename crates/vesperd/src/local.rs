@@ -75,7 +75,7 @@ async fn client(stream: UnixStream, backbone: Backbone, remote: Option<String>) 
     let mut updates = backbone.updates.subscribe();
     let mut live = backbone.live.clone();
     let hello = backbone.hello().await?;
-    send(&mut wr, &FromDaemon::Hello { config: Box::new(hello.config), config_error: hello.config_error, history: hello.history, remote }).await?;
+    send(&mut wr, &FromDaemon::Hello { config: Box::new(hello.config), config_error: hello.config_error, history: hello.history, remote, voice: hello.voice }).await?;
 
     let mut watching: Option<Watching> = None;
     live.mark_changed(); // announce a call that is already live
@@ -96,6 +96,7 @@ async fn client(stream: UnixStream, backbone: Backbone, remote: Option<String>) 
                 Ok(Update::Starting(origin)) => send(&mut wr, &FromDaemon::CallStarting { origin }).await?,
                 Ok(Update::Failed(message)) => send(&mut wr, &FromDaemon::Error { message }).await?,
                 Ok(Update::Ended { reason, record }) => send(&mut wr, &FromDaemon::CallEnded { reason, record: record.map(Box::new) }).await?,
+                Ok(Update::Voice(voice)) => send(&mut wr, &FromDaemon::Voice { voice }).await?,
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             },
@@ -132,6 +133,21 @@ async fn command(backbone: &Backbone, wr: &mut OwnedWriteHalf, cmd: ToDaemon) ->
         ToDaemon::DeleteHistory { id } => backbone.send(Cmd::DeleteHistory(id)),
         ToDaemon::StartCall => backbone.send(Cmd::StartCall(Origin::Local, AudioSource::Device)),
         ToDaemon::EndCall => backbone.send(Cmd::EndCall),
+        // The result reaches every TUI as an update; only a failure is answered here.
+        ToDaemon::EnrollVoice { seconds } => {
+            let (tx, rx) = oneshot::channel();
+            backbone.send(Cmd::EnrollFromMic(seconds.clamp(8, 30), tx));
+            if let Err(message) = rx.await? {
+                send(wr, &FromDaemon::Error { message }).await?;
+            }
+        }
+        ToDaemon::ForgetVoice => {
+            let (tx, rx) = oneshot::channel();
+            backbone.send(Cmd::ForgetVoice(tx));
+            if let Err(message) = rx.await? {
+                send(wr, &FromDaemon::Error { message }).await?;
+            }
+        }
     }
     Ok(())
 }

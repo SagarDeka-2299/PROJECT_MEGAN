@@ -77,6 +77,11 @@ pub struct OracleIo {
     pub turn_tx: PipeTx<Turn>,
     /// The external agent's inserts, in order.
     pub inserts: Shared<mpsc::Receiver<Insert>>,
+    /// System 1's phrases (filler, nudge, repair) for the open user turn.
+    pub phrases: Shared<mpsc::Receiver<String>>,
+    /// What the user said over a paused answer that then went on (system 1:
+    /// no new reply needed): kept for the history, after that answer.
+    pub asides: Shared<mpsc::UnboundedReceiver<String>>,
     /// Answers prepared by an external brain, looked up by meaning.
     pub cache: Option<Arc<SemanticCache>>,
     /// System 1's verdict on a cached answer: as-is or as context.
@@ -92,12 +97,15 @@ enum What {
     Event(String),
     Speech,
     Sound,
+    /// A filler, nudge or repair: played as a turn (so the user can cut it
+    /// like any speech), but never part of the conversation.
+    Phrase,
 }
 
 impl What {
     fn insert_kind(&self) -> Option<InsertKind> {
         match self {
-            What::User(_) => None,
+            What::User(_) | What::Phrase => None,
             What::Event(_) => Some(InsertKind::Event),
             What::Speech => Some(InsertKind::Speech),
             What::Sound => Some(InsertKind::Sound),
@@ -110,6 +118,8 @@ struct Live {
     epoch: u64,
     ledger: Arc<Ledger>,
     gen_err: Option<anyhow::Error>,
+    /// The user's asides during this answer, committed right after it.
+    asides: Vec<String>,
 }
 
 enum Step {
@@ -120,12 +130,20 @@ enum Step {
     UserTurn,
     Inserted(Insert),
     InsertsClosed,
+    Phrase(Option<String>),
+    Aside(Option<String>),
     Recheck,
 }
 
 pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: ContextEngine) {
     let mut inserts = io.inserts.lock().await;
     let mut inserts_open = true;
+    let mut phrases = io.phrases.lock().await;
+    let mut phrases_open = true;
+    let mut asides = io.asides.lock().await;
+    let mut asides_open = true;
+    // A phrase to say now (only while nothing else is live; the user's turn goes first).
+    let mut phrase: Option<String> = None;
     let mut queue: VecDeque<Insert> = VecDeque::new();
     // Started turns, oldest first; only the newest can still be producing.
     let mut live: VecDeque<Live> = VecDeque::new();
@@ -138,9 +156,11 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
         let mut waiting_on_user = false;
         if producing.is_none() {
             let query = if std::mem::take(&mut user_ready) { io.slot.lock().unwrap_or_else(|p| p.into_inner()).take() } else { None };
-            let next = match query {
-                Some(q) => Some(Next::User(q)),
-                None => match queue.front() {
+            let say = phrase.take().filter(|_| live.is_empty());
+            let next = match (query, say) {
+                (Some(q), _) => Some(Next::User(q)),
+                (None, Some(p)) => Some(Next::Phrase(p)),
+                (None, None) => match queue.front() {
                     None => None,
                     Some(_) if user_speaking(&ctx, &io.slot) => {
                         waiting_on_user = true;
@@ -162,7 +182,8 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
             }
         }
 
-        *io.on_air.lock().unwrap_or_else(|p| p.into_inner()) = live.front().map(|l| l.ledger.clone());
+        // A phrase is not an answer to weigh: words over it are simply a new query.
+        *io.on_air.lock().unwrap_or_else(|p| p.into_inner()) = live.front().filter(|l| !matches!(l.what, What::Phrase)).map(|l| l.ledger.clone());
 
         // ── Wait for something to happen ─────────────────────────────────
         let epoch = live.front().map(|l| l.epoch);
@@ -182,6 +203,8 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
             _ = async { live.front().expect("guarded").ledger.changed.notified().await }, if !live.is_empty() => Step::Recheck,
             _ = io.brain.notified() => Step::UserTurn,
             i = inserts.recv(), if inserts_open => i.map_or(Step::InsertsClosed, Step::Inserted),
+            p = phrases.recv(), if phrases_open => Step::Phrase(p),
+            a = asides.recv(), if asides_open => Step::Aside(a),
             _ = tokio::time::sleep(USER_POLL), if waiting_on_user => Step::Recheck,
         };
 
@@ -193,9 +216,11 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
                 }
                 // What was heard ends where playback was cut (held), not now.
                 let cut = ctx.halt.cut().unwrap_or_else(Instant::now);
-                for turn in live.drain(..) {
+                for mut turn in live.drain(..) {
                     let (heard, unspoken) = turn.ledger.split_at(cut);
+                    let said = std::mem::take(&mut turn.asides);
                     interrupted(&ctx, &io.slot, &context, turn, heard, unspoken).await;
+                    commit_asides(&context, said).await;
                 }
                 if matches!(ctx.events.current_phase(), Phase::Thinking | Phase::Speaking) {
                     ctx.events.phase(Phase::Listening);
@@ -208,9 +233,11 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
                 }
             }
             Step::PlayedOut => {
-                if let Some(turn) = live.pop_front() {
+                if let Some(mut turn) = live.pop_front() {
                     let (heard, unspoken) = turn.ledger.split_at(Instant::now());
+                    let said = std::mem::take(&mut turn.asides);
                     completed(&ctx, &context, turn, heard, unspoken).await;
+                    commit_asides(&context, said).await;
                 }
                 if live.is_empty() {
                     ctx.halt.end_turn();
@@ -220,6 +247,16 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
             Step::UserTurn => user_ready = true,
             Step::Inserted(insert) => queue.push_back(insert),
             Step::InsertsClosed => inserts_open = false,
+            // Stale if VESPER is already busy (a reply on its way or playing).
+            Step::Phrase(Some(p)) => phrase = (live.is_empty() && producing.is_none()).then_some(p),
+            Step::Phrase(None) => phrases_open = false,
+            // It belongs after the answer it was said over (the one on air); with
+            // none left, it goes in now.
+            Step::Aside(Some(said)) => match live.iter_mut().find(|l| !matches!(l.what, What::Phrase)) {
+                Some(turn) => turn.asides.push(said),
+                None => commit_asides(&context, vec![said]).await,
+            },
+            Step::Aside(None) => asides_open = false,
             Step::Recheck => {}
         }
     }
@@ -229,6 +266,7 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
 enum Next {
     User(String),
     Insert(Insert),
+    Phrase(String),
 }
 
 /// The user is mid-utterance, or their finished turn is about to start.
@@ -247,7 +285,7 @@ async fn start(
 ) -> Option<(Live, Option<Owned<anyhow::Result<()>>>)> {
     let epoch = ctx.halt.epoch();
     ctx.halt.begin_turn();
-    if live.is_empty() {
+    if live.is_empty() && !matches!(next, Next::Phrase(_)) {
         ctx.events.phase(Phase::Thinking);
     }
     let ledger = Arc::new(Ledger::default());
@@ -261,6 +299,10 @@ async fn start(
             info!(target: "oracle", %query, "💭 turn start");
             let task = llm_turn(query.clone(), None, io.cache.clone());
             (What::User(query), Body::Sentences(sentences), Some(task))
+        }
+        Next::Phrase(text) => {
+            info!(target: "oracle", phrase = %text, "💬 phrase");
+            (What::Phrase, Body::Phrase(text), None)
         }
         Next::Insert(insert) => {
             let kind = insert.kind();
@@ -287,7 +329,7 @@ async fn start(
     };
     drop(sentence_tx); // the producing task holds the only sender
     io.turn_tx.send_in(epoch, Turn { body, ledger: ledger.clone() }).await.ok()?;
-    Some((Live { what, epoch, ledger, gen_err: None }, task))
+    Some((Live { what, epoch, ledger, gen_err: None, asides: Vec::new() }, task))
 }
 
 /// A live turn was cut off by a barge-in.
@@ -309,7 +351,7 @@ async fn interrupted(ctx: &Ctx, slot: &QuerySlot, context: &ContextEngine, turn:
         }
         What::User(query) | What::Event(query) => query,
         What::Speech => String::new(),
-        What::Sound => return,
+        What::Sound | What::Phrase => return,
     };
     if heard.is_empty() {
         return;
@@ -340,13 +382,23 @@ async fn completed(ctx: &Ctx, context: &ContextEngine, turn: Live, heard: String
             return;
         }
         What::Speech => String::new(),
-        What::Sound => return,
+        What::Sound | What::Phrase => return,
     };
     if !unspoken.is_empty() {
         warn!(target: "oracle", %heard, %unspoken, "turn settled with words never played");
     }
     info!(target: "oracle", "✅ turn complete");
     context.commit(TurnRecord { user, assistant: heard, unspoken, interrupted: false }).await;
+}
+
+/// The user's words over an answer that went on: in the history after it,
+/// marked so the LLM does not take them for a question still to answer.
+async fn commit_asides(context: &ContextEngine, said: Vec<String>) {
+    for said in said {
+        info!(target: "oracle", %said, "📝 aside kept in the conversation");
+        let user = format!("{said} [said while you were still answering; you went on with that answer]");
+        context.commit(TurnRecord { user, assistant: String::new(), unspoken: String::new(), interrupted: false }).await;
+    }
 }
 
 /// Barge-in teardown watchdog: abort the turn and make sure it is really gone.

@@ -42,6 +42,7 @@ vesper-trace = { path = "../vesper-trace" }
 
 # Backends: the embedded VAD and every API task over the OpenAI-compatible standard.
 vad-silero    = { path = "../vad-silero" }
+vad-gate      = { path = "../vad-gate" }
 openai-compat = { path = "../openai-compat" }
 elevenlabs    = { path = "../elevenlabs" }
 deepgram      = { path = "../deepgram" }

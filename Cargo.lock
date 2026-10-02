@@ -2760,6 +2760,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "vad-gate"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ndarray",
+ "ort",
+ "realfft",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "vesper",
+ "vesper-build",
+]
+
+[[package]]
 name = "vad-silero"
 version = "0.1.0"
 dependencies = [
@@ -2910,6 +2927,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "vad-gate",
  "vad-silero",
  "vesper",
  "vesper-build",

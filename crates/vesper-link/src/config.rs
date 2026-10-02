@@ -152,11 +152,30 @@ pub struct VadConfig {
     pub threshold: f32,
     pub num_threads: u32,
     pub energy_threshold: f32,
+    /// The enrolled user's voiceprint (written at enrollment). Set: the voice
+    /// gate (CAM++) replaces `backend` — only the user's voice counts as
+    /// speech. Empty: `backend` as usual.
+    pub voiceprint: String,
+    /// Voice gate model override (empty: `campplus-zh-en-advanced.onnx` in the models dir).
+    pub gate_model: String,
+    /// Voice gate: frames quieter than this (dBFS) are not voice.
+    pub gate_floor_dbfs: f32,
+    /// Voice gate: similarity to the voiceprint (cosine) that counts as the user.
+    pub gate_threshold: f32,
 }
 
 impl Default for VadConfig {
     fn default() -> Self {
-        Self { backend: "silero".into(), threshold: 0.5, num_threads: 1, energy_threshold: 0.01 }
+        Self {
+            backend: "silero".into(),
+            threshold: 0.5,
+            num_threads: 1,
+            energy_threshold: 0.01,
+            voiceprint: String::new(),
+            gate_model: String::new(),
+            gate_floor_dbfs: -45.0,
+            gate_threshold: 0.36,
+        }
     }
 }
 
@@ -355,6 +374,11 @@ impl AppConfig {
         self.blueprint.validate()?;
         self.context.validate()?;
         anyhow::ensure!(matches!(self.vad.backend.as_str(), "silero" | "energy"), "vad.backend must be `silero` or `energy`");
+        let voiceprint = self.vad.voiceprint.trim();
+        if !voiceprint.is_empty() {
+            let path = vesper::model_path::expand_tilde(voiceprint);
+            anyhow::ensure!(path.is_file(), "vad.voiceprint: {} does not exist (enroll your voice again)", path.display());
+        }
         for (name, p) in &self.providers {
             anyhow::ensure!(!p.base_url.trim().is_empty(), "provider `{name}` has an empty base_url");
             anyhow::ensure!(matches!(p.api(), "openai" | "elevenlabs" | "deepgram" | "fish"), "provider `{name}`: api must be `openai`, `elevenlabs`, `deepgram` or `fish`");

@@ -296,6 +296,34 @@ async fn an_incomplete_ruling_plays_the_filler_and_waits_for_more_words() {
     rig.session.decommission().await;
 }
 
+#[tokio::test]
+async fn the_user_cuts_a_filler_like_any_speech() {
+    let mut rig = start_with(
+        Backends {
+            vad: Arc::new(EnergyVad::default()),
+            stt: vec![Arc::new(Words("I want to"))],
+            llm: vec![Arc::new(EchoLlm)],
+            tts: vec![Arc::new(LongTone(2.0))], // a long filler, to talk over
+            turn_judge: Some(Arc::new(Judge)),
+            embedder: None,
+            answer_check: None,
+        },
+        Spec { silence_timeout_ms: 1_000, pause_flush_ms: 150, ..spec() },
+    );
+    say(&rig.io, 300).await;
+    let mut playing = false;
+    let started = Instant::now();
+    while !playing && started.elapsed() < Duration::from_millis(3_000) {
+        let _ = rig.io.input_tx.send(pcm(30, 0.0));
+        playing = matches!(tokio::time::timeout(Duration::from_millis(30), rig.io.events_rx.recv()).await, Ok(Some(SessionEvent::PlaybackQueued { .. })));
+    }
+    assert!(playing, "the filler never played");
+    say(&rig.io, 300).await;
+    let items = timeline(&mut rig, Duration::from_millis(1_500)).await;
+    assert!(pos(&items, |e| matches!(e, SessionEvent::PlaybackHeld | SessionEvent::BargeIn)).is_some(), "talking over the filler must pause or cut it");
+    rig.session.decommission().await;
+}
+
 // ── Director: an external agent steering the session ────────────────────────
 
 fn pos(items: &[Item], f: impl Fn(&SessionEvent) -> bool) -> Option<usize> {
@@ -605,8 +633,10 @@ async fn system_one_continues_a_paused_answer_after_a_backchannel() {
     let (heard, unspoken, said) = &shown[0];
     assert!(heard.starts_with("I am") && !unspoken.is_empty() && said == "uh-huh", "system 1 sees the paused answer and the words: {shown:?}");
     let prompt = rig.memory.compose("next").await;
-    assert_eq!(prompt.messages.len(), 3, "one exchange, then the new query: {:?}", prompt.messages);
+    assert_eq!(prompt.messages.len(), 3, "one exchange, then the aside with the new query: {:?}", prompt.messages);
     assert!(prompt.messages[1].content.ends_with("How can I help you today?"), "the answer went on to its end");
+    let last = &prompt.messages[2].content;
+    assert!(last.starts_with("uh-huh [said while you were still answering") && last.ends_with("next"), "the aside follows the answer: {last}");
     rig.session.decommission().await;
 }
 

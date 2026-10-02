@@ -1,0 +1,23 @@
+[package]
+name        = "vad-gate"
+version     = "0.1.0"
+edition     = "2021"
+rust-version.workspace = true
+description = "VESPER voice gate: CAM++ speaker verification as a VAD that only hears the enrolled user"
+license     = "MIT"
+build       = "build.rs"
+
+[build-dependencies]
+vesper-build = { path = "../vesper-build" }
+
+[dependencies]
+vesper      = { path = "../.." }
+ort         = { workspace = true }
+ndarray     = { workspace = true }
+async-trait = { workspace = true }
+tokio       = { workspace = true, features = ["sync", "rt"] }
+anyhow      = { workspace = true }
+tracing     = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+realfft     = "3.5"

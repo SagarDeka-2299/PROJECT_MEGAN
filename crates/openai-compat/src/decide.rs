@@ -165,8 +165,8 @@ impl AnswerCheck for DecisionJudge {
         let questions = json!({ "continue": choice(
             "A sound paused the assistant mid-answer. Should it continue that answer where it stopped?",
             json!({
-                "yes": "nothing needs a new reply: noise, a cough, music, a backchannel (uh-huh, okay, yeah, go on), laughter, or talk not meant for the assistant",
-                "no": "the user asked something, corrected or stopped the assistant (wait, stop, no), or changed the subject",
+                "yes": "nothing needs a new reply (noise, a cough, music, a backchannel like uh-huh, okay, yeah, go on, laughter, or talk not meant for the assistant), or the user asked something the not-yet-spoken part already answers, so going on is exactly the reply",
+                "no": "the user asked something the not-yet-spoken part does not answer, corrected or stopped the assistant (wait, stop, no), or changed the subject",
             }),
         )});
         let rest = format!("The paused answer, already spoken: \"{heard}\"\nNot yet spoken: \"{unspoken}\"\nThe user said during the pause: \"{user_said}\"");

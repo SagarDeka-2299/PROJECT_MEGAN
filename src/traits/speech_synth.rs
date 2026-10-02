@@ -38,6 +38,13 @@ pub trait SpeechSynth: Send + Sync + 'static {
     fn voice_tags(&self) -> &'static [(TagKind, &'static [&'static str])] {
         &[]
     }
+
+    /// The voice also follows short free-form cues in brackets
+    /// (`[warm and happy]`), anywhere in a sentence — [`Self::voice_tags`]
+    /// are then examples, not the whole vocabulary.
+    fn free_form_tags(&self) -> bool {
+        false
+    }
 }
 
 /// One streamed piece of a sentence's speech.
@@ -84,9 +91,9 @@ impl TagKind {
 }
 
 /// The system-prompt section that tells the LLM which audio tags the voice
-/// performs — composed from the primary TTS's [`SpeechSynth::voice_tags`], so
-/// switching the voice switches the vocabulary.
-pub fn tag_guide(groups: &[(TagKind, &[&str])]) -> String {
+/// performs — composed from the primary TTS's [`SpeechSynth::voice_tags`] and
+/// [`SpeechSynth::free_form_tags`], so switching the voice switches the vocabulary.
+pub fn tag_guide(groups: &[(TagKind, &[&str])], free_form: bool) -> String {
     let groups: Vec<_> = groups.iter().filter(|(_, tags)| !tags.is_empty()).collect();
     if groups.is_empty() {
         return "\n\nNever put anything in square brackets: the voice reads plain words only.".into();
@@ -100,17 +107,30 @@ pub fn tag_guide(groups: &[(TagKind, &[&str])]) -> String {
             tags[0]
         )
     });
+    let rules = if free_form {
+        format!(
+            "\n- Tags you can use:{lists}\n\
+             - These are examples, not limits: also write your own short cue the same way (two to five plain lowercase words), \
+             e.g. [warm and happy], [whispering, a little sad], [speaking slowly], [excited, faster], [voice breaking], [teasing].\n\
+             - The feeling of a sentence goes at its start; a tone, a pause or a sound goes mid-sentence right where it happens, \
+             e.g. \"That's [whispering] our little secret.\" or \"I [emphasis] really mean it.\"\n\
+             - Up to three cues per sentence; vary them from sentence to sentence and let them follow the conversation's mood."
+        )
+    } else {
+        format!(
+            "\n- Use only these tags, exactly as written:{lists}\n\
+             - One or two tags per sentence at most; vary them from sentence to sentence."
+        )
+    };
     format!(
         "\n\nVoice and feeling (this voice performs these tags):\n\
          - You sound like a person, not a reader: start almost every sentence with a lowercase tag in square brackets that sets how it is said, \
-         matched to the moment and the user's mood.{sounds}\n\
-         - Use only these tags, exactly as written:{lists}\n\
-         - One or two tags per sentence at most; vary them from sentence to sentence.\n\
+         matched to the moment and the user's mood.{sounds}{rules}\n\
          - Never explain, describe or mention the tags, and never put anything else in square brackets."
     )
 }
 
-/// Split ElevenLabs-style audio tags (`[laughs]`, `[whispers]`) out of `text`:
+/// Split audio tags (`[laughs]`, `[whispering, a little sad]`) out of `text`:
 /// the words left to speak (whitespace collapsed) and the tags, in order.
 /// Brackets holding anything but a few words stay in the text.
 pub fn audio_tags(text: &str) -> (String, Vec<String>) {
@@ -118,7 +138,7 @@ pub fn audio_tags(text: &str) -> (String, Vec<String>) {
     while let Some(open) = rest.find('[') {
         let Some(len) = rest[open..].find(']') else { break };
         let tag = rest[open + 1..open + len].trim();
-        let is_tag = !tag.is_empty() && tag.len() <= 32 && tag.chars().all(|c| c.is_alphabetic() || c == ' ' || c == '-');
+        let is_tag = !tag.is_empty() && tag.len() <= 48 && tag.chars().all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | ',' | '\''));
         words.push_str(&rest[..open]);
         if is_tag {
             tags.push(tag.to_lowercase());
@@ -170,13 +190,16 @@ mod tests {
 
     #[test]
     fn the_guide_lists_every_voice_tag_by_kind() {
-        let guide = tag_guide(&[(TagKind::Emotion, &["happy", "worried"]), (TagKind::Sound, &["laughing", "sighing"]), (TagKind::Pause, &["break"])]);
+        let guide = tag_guide(&[(TagKind::Emotion, &["happy", "worried"]), (TagKind::Sound, &["laughing", "sighing"]), (TagKind::Pause, &["break"])], false);
         assert!(guide.contains("Emotions (how you feel): [happy], [worried]"), "{guide}");
         assert!(guide.contains("Sounds you actually make (audible): [laughing], [sighing]"), "{guide}");
         assert!(guide.contains("Pauses: [break]"), "{guide}");
         assert!(guide.contains("e.g. \"[laughing] Oh"), "{guide}");
-        assert!(!tag_guide(&[(TagKind::Emotion, &["calm"])]).contains("real sounds"));
-        assert!(tag_guide(&[]).contains("Never put anything in square brackets"));
+        assert!(guide.contains("Use only these tags"), "{guide}");
+        assert!(!tag_guide(&[(TagKind::Emotion, &["calm"])], false).contains("real sounds"));
+        assert!(tag_guide(&[], false).contains("Never put anything in square brackets"));
+        let free = tag_guide(&[(TagKind::Emotion, &["happy"])], true);
+        assert!(free.contains("examples, not limits") && free.contains("[warm and happy]") && !free.contains("Use only"), "{free}");
     }
 
     #[test]
@@ -185,6 +208,7 @@ mod tests {
         assert_eq!(words, "Oh, that's good! Keep it quiet.");
         assert_eq!(tags, ["laughs", "whispers"]);
         assert_eq!(audio_tags("[sighs]"), (String::new(), vec!["sighs".to_string()]));
+        assert_eq!(audio_tags("That's [whispering, a little sad] our secret.").0, "That's our secret.", "free-form cues are tags too");
         // Not a tag: numbers / long text stay.
         assert_eq!(audio_tags("see [1] and [").0, "see [1] and [");
     }

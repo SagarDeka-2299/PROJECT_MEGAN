@@ -54,6 +54,16 @@ fn routes<'a>(provider: &'a str, model: &'a str, fallbacks: &'a [Route]) -> impl
 
 fn build_vad(cfg: &AppConfig) -> anyhow::Result<Arc<dyn VoiceActivation>> {
     let v = &cfg.vad;
+    if !v.voiceprint.trim().is_empty() {
+        // An enrolled user: only their voice (CAM++) counts as speech.
+        return Ok(Arc::new(vad_gate::VoiceGate::new(&vad_gate::GateConfig {
+            voiceprint: v.voiceprint.clone(),
+            model: v.gate_model.clone(),
+            floor_dbfs: v.gate_floor_dbfs,
+            threshold: v.gate_threshold,
+            num_threads: v.num_threads.max(2),
+        })?));
+    }
     Ok(match v.backend.as_str() {
         "energy" => Arc::new(EnergyVad { threshold: v.energy_threshold }),
         _ => Arc::new(vad_silero::SileroVad::new(&vad_silero::SileroBackendConfig {

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/vad-silero",
+    "crates/vad-gate",
     "crates/deepgram",
     "crates/elevenlabs",
     "crates/fish-audio",

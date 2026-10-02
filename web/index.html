@@ -151,6 +151,24 @@ header .btn { height: 34px; }
 .btn.end { background: var(--error); border-color: var(--error); color: #fff; }
 .btn.end:hover { background: color-mix(in srgb, var(--error) 85%, #000); }
 .note { font-size: 12.5px; color: var(--muted); }
+.voice-body { display: grid; gap: 12px; }
+.voice-body [hidden] { display: none !important; }
+.voice-body audio { width: 100%; height: 40px; }
+.note.ok { color: var(--success); }
+.note.bad { color: var(--error); }
+.dot.rec { display: inline-block; background: var(--error); animation: blink 1s infinite; }
+@keyframes blink { 50% { opacity: .3; } }
+/* Recording: a countdown to the minimum, a progress track, the live mic level. */
+.rec-box { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid var(--hairline); border-radius: 12px; }
+.rec-top { display: flex; align-items: baseline; gap: 8px; }
+.rec-count { font: 600 30px/1 var(--mono); font-variant-numeric: tabular-nums; color: var(--ink); letter-spacing: -0.5px; }
+.rec-total { font: 500 12.5px/1 var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
+.rec-track { height: 6px; border-radius: 999px; background: var(--strong); overflow: hidden; }
+.rec-track > div { height: 100%; width: 0; border-radius: 999px; background: var(--ink-2); transition: width 100ms linear; }
+.rec-level { height: 3px; }
+.rec-level > div { background: var(--muted-soft); transition: width 80ms linear; }
+.rec-box.done .rec-count, .rec-box.done .rec-say { color: var(--success); }
+.rec-box.done .rec-track:not(.rec-level) > div { background: var(--success); }
 
 /* event log */
 .log { font: 12px/1.6 var(--mono); color: var(--body); height: 180px; overflow-y: auto; }
@@ -224,6 +242,33 @@ header .btn { height: 34px; }
         <div class="lat-top"><span class="n" id="latN">—</span><span class="u" id="latU"></span><span class="l">from you stopping to VESPER's first sound</span></div>
         <div class="bars" id="bars"></div>
         <div class="hist" id="hist" aria-label="response time per turn"></div>
+      </section>
+
+      <section class="card">
+        <p class="eyebrow">Your voice <span class="aside"><span class="pill" id="voiceState">not enrolled</span></span></p>
+        <div class="voice-body">
+          <p class="note" id="voiceNote">Record or upload at least 8 s of your voice. Once saved, only your voice starts turns and interrupts VESPER.</p>
+          <div id="voiceSaved" hidden>
+            <p class="note" style="margin:0 0 6px">Saved recording · what vesperd uses</p>
+            <audio id="voiceSavedAudio" controls preload="metadata"></audio>
+          </div>
+          <div class="row" id="voicePick">
+            <button class="btn primary" id="voiceRec"><span class="dot" id="recDot" hidden></span> <span id="voiceRecLabel">Record</span></button>
+            <button class="btn" id="voiceUpload">Upload</button>
+            <input type="file" id="voiceFile" accept="audio/*" hidden>
+            <span class="spacer"></span>
+            <button class="btn" id="voiceForget" hidden>Forget voice</button>
+          </div>
+          <div class="rec-box" id="voiceRecBox" hidden>
+            <div class="rec-top"><span class="rec-count" id="voiceCount">8.0</span><span class="note rec-say" id="voiceSay">seconds to go — keep reading</span><span class="spacer"></span><span class="rec-total" id="voiceTotal">0.0 s</span></div>
+            <div class="rec-track" aria-label="progress to the minimum"><div id="voiceProgress"></div></div>
+            <div class="rec-track rec-level" aria-label="microphone level"><div id="voiceLevel"></div></div>
+          </div>
+          <div id="voicePreview" hidden>
+            <audio id="voiceAudio" controls></audio>
+            <div class="row" style="margin-top:10px"><span class="note" id="voiceLen"></span><span class="spacer"></span><button class="btn" id="voiceCancel">Cancel</button><button class="btn primary" id="voiceSave">Save</button></div>
+          </div>
+        </div>
       </section>
     </div>
 
@@ -475,7 +520,10 @@ document.querySelectorAll('[data-op]').forEach((b) => b.addEventListener('click'
 // ── browser audio: a call started here runs on this browser's mic + speaker ──
 // vesperd paces the reply in real time; we keep a small jitter buffer and drop
 // it on barge-in. The browser cancels its own echo (headphones help anyway).
-let audio = null; // { ctx, stream, node, out, up, sources, next }
+let audio = null; // { ctx, stream, node, out, up, sources, next, bus }
+// A barge-in or hold fades the reply out over this instead of stopping it dead.
+const FADE_OUT_S = 0.08;
+function newBus(ctx) { const g = ctx.createGain(); g.connect(ctx.destination); return g; }
 async function openMic() {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error('the browser allows it only on a secure page: open this file locally, from localhost, or over HTTPS');
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
@@ -486,7 +534,7 @@ async function openMic() {
   const node = ctx.createScriptProcessor(2048, 1, 1);
   ctx.createMediaStreamSource(stream).connect(node);
   node.connect(ctx.destination); // keeps the tap pulled; it outputs silence
-  return { ctx, stream, node, out: 0, up: null, sources: new Set(), next: 0 };
+  return { ctx, stream, node, out: 0, up: null, sources: new Set(), next: 0, bus: newBus(ctx) };
 }
 function closeAudio() {
   if (!audio) return;
@@ -551,7 +599,7 @@ function play(data) {
   b.copyToChannel(y, 0);
   const src = audio.ctx.createBufferSource();
   src.buffer = b;
-  src.connect(audio.ctx.destination);
+  src.connect(audio.bus);
   const now = Math.ceil(audio.ctx.currentTime * sr);
   if (audio.next < now + sr * 0.02) audio.next = now + Math.round(sr * 0.12); // (re)fill the jitter buffer
   src.start(audio.next / sr);
@@ -561,7 +609,12 @@ function play(data) {
 }
 function flushPlayback() {
   if (!audio) return;
-  for (const s of audio.sources) { try { s.stop(); } catch {} }
+  const old = audio.bus, t = audio.ctx.currentTime;
+  old.gain.setValueAtTime(old.gain.value, t);
+  old.gain.linearRampToValueAtTime(0, t + FADE_OUT_S);
+  for (const s of audio.sources) { try { s.stop(t + FADE_OUT_S); } catch {} }
+  setTimeout(() => old.disconnect(), FADE_OUT_S * 1000 + 50);
+  audio.bus = newBus(audio.ctx); // what comes next (a resume, a new reply) plays at full level
   audio.sources.clear();
   audio.next = 0;
   if (audio.out) audio.up = resampler(audio.out, audio.ctx.sampleRate);
@@ -577,7 +630,120 @@ function callBtn() {
   b.classList.toggle('end', inCall);
   b.disabled = !control || !ws || ws.readyState !== 1 || (starting && !inCall);
   if (!inCall) $('sub').textContent = idleLine();
+  voiceUi();
 }
+
+// ── Your voice: record or upload → preview → save; vesperd makes the voiceprint ──
+// Success or failure shows only once vesperd answers (a `voice` or `error` frame).
+const MIN_S = 8, MAX_S = 60;
+const v = { status: { enrolled: false, seconds: 0 }, rec: null, pcm: null, url: null, saving: false };
+function voiceUi(note, kind = '') {
+  const s = v.status, recording = !!v.rec;
+  $('voiceState').textContent = s.enrolled ? `enrolled · ${Math.round(s.seconds)} s` : 'not enrolled';
+  $('voicePick').hidden = !!v.pcm;
+  $('voiceSaved').hidden = !s.enrolled || !!v.pcm || recording;
+  $('voicePreview').hidden = !v.pcm;
+  $('voiceForget').hidden = !s.enrolled || recording;
+  $('voiceUpload').hidden = recording;
+  $('recDot').hidden = !recording; $('recDot').className = 'dot rec';
+  $('voiceRecLabel').textContent = recording ? 'Stop' : 'Record';
+  $('voiceRecBox').hidden = !recording;
+  const live = !!ws && ws.readyState === 1;
+  $('voiceRec').disabled = (!recording && (inCall || starting)) || v.saving;
+  $('voiceSave').disabled = !live || !control || v.saving || !v.pcm || v.pcm.length < MIN_S * 16000;
+  $('voiceCancel').disabled = v.saving;
+  $('voiceForget').disabled = !live || !control || v.saving;
+  if (v.pcm) $('voiceLen').textContent = v.pcm.length < MIN_S * 16000 ? `${(v.pcm.length / 16000).toFixed(1)} s — too short, record at least ${MIN_S} s` : `${(v.pcm.length / 16000).toFixed(1)} s`;
+  if (note !== undefined) { $('voiceNote').textContent = note; $('voiceNote').className = 'note' + (kind ? ' ' + kind : ''); }
+}
+function preview(pcm) {
+  v.pcm = pcm.length > MAX_S * 16000 ? pcm.subarray(0, MAX_S * 16000) : pcm;
+  const n = v.pcm.length, d = new DataView(new ArrayBuffer(44 + n * 2)), w = (o, t) => [...t].forEach((c, i) => d.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); d.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt '); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true);
+  d.setUint32(24, 16000, true); d.setUint32(28, 32000, true); d.setUint16(32, 2, true); d.setUint16(34, 16, true); w(36, 'data'); d.setUint32(40, n * 2, true);
+  v.pcm.forEach((x, i) => d.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x)) * 0x7fff, true));
+  if (v.url) URL.revokeObjectURL(v.url);
+  v.url = URL.createObjectURL(new Blob([d], { type: 'audio/wav' }));
+  $('voiceAudio').src = v.url;
+  voiceUi(pcm.length > MAX_S * 16000 ? `Using the first ${MAX_S} s. Listen back, then save it or cancel.` : 'Listen back, then save it or cancel.');
+}
+async function record() {
+  if (v.rec) { v.rec.stop(); return; }
+  const ctx = new AudioContext({ sampleRate: 16000 });
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } }); }
+  catch (e) { ctx.close(); return voiceUi(`Microphone unavailable: ${e.message}`, 'bad'); }
+  const src = ctx.createMediaStreamSource(stream), node = ctx.createScriptProcessor(4096, 1, 1), chunks = [];
+  let level = 0;
+  node.onaudioprocess = (e) => {
+    const x = e.inputBuffer.getChannelData(0); chunks.push(x.slice());
+    level = Math.sqrt(x.reduce((a, s) => a + s * s, 0) / x.length);
+  };
+  src.connect(node); node.connect(ctx.destination);
+  const t0 = performance.now();
+  // Counts down to the minimum, then up to the cap; ~10 fps.
+  const tick = setInterval(() => {
+    const secs = (performance.now() - t0) / 1000, left = MIN_S - secs, done = left <= 0;
+    $('voiceRecBox').classList.toggle('done', done);
+    $('voiceCount').textContent = done ? '✓' : left.toFixed(1);
+    $('voiceSay').textContent = done ? 'minimum reached — stop whenever you like' : 'seconds to go — keep reading';
+    $('voiceTotal').textContent = `${secs.toFixed(1)} s / ${MAX_S} s`;
+    $('voiceProgress').style.width = `${Math.min(100, (secs / MIN_S) * 100)}%`;
+    $('voiceLevel').style.width = `${Math.min(100, (20 * Math.log10(level + 1e-9) + 60) / 50 * 100)}%`;
+    if (secs >= MAX_S) v.rec.stop();
+  }, 100);
+  v.rec = { stop() {
+    clearInterval(tick); stream.getTracks().forEach((t) => t.stop()); ctx.close(); v.rec = null;
+    $('voiceRecBox').classList.remove('done');
+    const pcm = new Float32Array(chunks.reduce((a, c) => a + c.length, 0)); let o = 0; for (const c of chunks) { pcm.set(c, o); o += c.length; }
+    preview(pcm);
+  } };
+  $('voiceCount').textContent = MIN_S.toFixed(1); $('voiceTotal').textContent = `0.0 s / ${MAX_S} s`;
+  $('voiceProgress').style.width = $('voiceLevel').style.width = '0';
+  voiceUi('Read anything aloud in your normal voice, in a quiet room. Longer gives a stronger voiceprint.');
+}
+async function upload(file) {
+  try {
+    const raw = await new AudioContext().decodeAudioData(await file.arrayBuffer());
+    const off = new OfflineAudioContext(1, Math.ceil(raw.duration * 16000), 16000), src = off.createBufferSource();
+    src.buffer = raw; src.connect(off.destination); src.start();
+    preview((await off.startRendering()).getChannelData(0));
+  } catch (e) { voiceUi(`Could not read that file: ${e.message || e}`, 'bad'); }
+}
+function cancel() { v.pcm = null; if (v.url) URL.revokeObjectURL(v.url); v.url = null; $('voiceAudio').removeAttribute('src'); voiceUi('Record or upload at least 8 s of your voice. Once saved, only your voice starts turns and interrupts VESPER.'); }
+function sendVoice(cmd) {
+  if (!ws || ws.readyState !== 1) return voiceUi('Not connected to vesperd.', 'bad');
+  v.saving = cmd.op; voiceUi(cmd.op === 'enroll' ? 'Saving… vesperd is making your voiceprint.' : 'Forgetting your voice…');
+  ws.send(JSON.stringify(cmd));
+}
+function save() {
+  const pcm = new Int16Array(v.pcm.length); v.pcm.forEach((x, i) => { pcm[i] = Math.max(-1, Math.min(1, x)) * 0x7fff; });
+  let bin = ''; const bytes = new Uint8Array(pcm.buffer);
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  sendVoice({ op: 'enroll', pcm: btoa(bin) });
+}
+// vesperd's answer: the new voice status (success) or an error frame (failure).
+function voiceAnswer(status, error) {
+  const op = v.saving; v.saving = false;
+  if (status) {
+    v.status = status;
+    // vesperd keeps the recording; a fresh URL each time it changes (never a stale copy).
+    const a = $('voiceSavedAudio');
+    if (status.enrolled) a.src = `${wsUrl(backbone).replace(/^ws/, 'http')}/voice/enroll.wav?t=${Date.now()}`;
+    else a.removeAttribute('src');
+  }
+  if (!op) return voiceUi();
+  if (error) return voiceUi(op === 'enroll' ? `Saving failed: ${error}` : `Could not forget it: ${error}`, 'bad');
+  if (op === 'enroll' && status.enrolled) { cancel(); return voiceUi(`Saved ✓ ${Math.round(status.seconds)} s of your voice. From your next call only you start turns and interrupt.`, 'ok'); }
+  voiceUi(op === 'enroll' ? 'Saving failed.' : 'Voice forgotten. VESPER hears everyone again.', op === 'enroll' ? 'bad' : 'ok');
+}
+$('voiceRec').onclick = record;
+$('voiceUpload').onclick = () => $('voiceFile').click();
+$('voiceFile').onchange = () => { const f = $('voiceFile').files[0]; $('voiceFile').value = ''; if (f) upload(f); };
+$('voiceCancel').onclick = cancel;
+$('voiceSave').onclick = save;
+$('voiceForget').onclick = () => sendVoice({ op: 'forget_voice' });
+
 $('callBtn').addEventListener('click', async () => {
   if (!ws || ws.readyState !== 1) return toast('Not connected');
   if (inCall) return ws.send(JSON.stringify({ op: 'end_call' }));
@@ -655,9 +821,10 @@ function connect(delay = 0) {
         case 'call_ended': closeAudio(); inCall = false; status('call ended', ''); setControl(control); if (snap) onSnapshot(snap); break;
         case 'snapshot': onSnapshot(f.snapshot); break;
         case 'usage': usage = f.usage; renderUsage(); break;
+        case 'voice': voiceAnswer(f.voice); break;
         case 'event': onEvent(f.t_ms, f.event); break;
         case 'ack': toast({ start_call: 'Starting the call…', end_call: 'Ending the call', interrupt: 'Interrupted', insert_event: 'Event queued', insert_speech: 'Speech queued', insert_sound: 'Chime queued', cache_answer: 'Answer cached', clear_cache: 'Cache cleared' }[f.op] || 'Done'); break;
-        case 'error': if (starting && !inCall) { starting = false; closeAudio(); } callBtn(); toast(f.message); break;
+        case 'error': if (starting && !inCall) { starting = false; closeAudio(); } if (v.saving) voiceAnswer(null, f.message); callBtn(); toast(f.message); break;
       }
     };
   }, delay);

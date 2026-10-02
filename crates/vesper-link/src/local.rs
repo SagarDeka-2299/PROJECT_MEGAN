@@ -44,6 +44,21 @@ pub enum ToDaemon {
     StartCall,
     /// End the live call (or cancel one that is still starting).
     EndCall,
+    /// Record `seconds` of the user on the daemon machine's mic (no call may
+    /// be running) and enroll that voice (answered by `voice` or `error`).
+    EnrollVoice { seconds: u32 },
+    /// Forget the enrolled voice: the plain VAD hears everyone again.
+    ForgetVoice,
+}
+
+/// The enrolled voice (its voiceprint makes the voice gate the VAD).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Voice {
+    pub enrolled: bool,
+    /// Length of the enrollment recording.
+    pub seconds: f32,
+    /// The voiceprint file (`[vad] voiceprint`; empty when not enrolled).
+    pub voiceprint: String,
 }
 
 /// Daemon → TUI.
@@ -59,6 +74,8 @@ pub enum FromDaemon {
         history: Vec<CallRecord>,
         /// The remote door's address, if it is open.
         remote: Option<String>,
+        #[serde(default)]
+        voice: Voice,
     },
     ConfigSaved,
     /// A command failed, or a call could not start.
@@ -73,6 +90,8 @@ pub enum FromDaemon {
     Levels { mic: f32, speaker: f32 },
     /// `record` is what was saved to history (none if the call never started).
     CallEnded { reason: Option<String>, record: Option<Box<CallRecord>> },
+    /// The enrolled voice changed (or was asked about).
+    Voice { voice: Voice },
 }
 
 /// One protocol line: JSON + `\n`.

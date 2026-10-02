@@ -178,6 +178,10 @@ struct Bus {
     output_tx: mpsc::Sender<Vec<u8>>,
     insert_tx: mpsc::Sender<Insert>,
     insert_rx: Shared<mpsc::Receiver<Insert>>,
+    phrase_tx: mpsc::Sender<String>,
+    phrase_rx: Shared<mpsc::Receiver<String>>,
+    aside_tx: mpsc::UnboundedSender<String>,
+    aside_rx: Shared<mpsc::UnboundedReceiver<String>>,
     // Signals.
     unsent: Arc<watch::Sender<bool>>,
     slot: QuerySlot,
@@ -196,10 +200,13 @@ impl Bus {
         let (vad_tx, vad_rx) = mpsc::unbounded_channel();
         let (seg_tx, seg_rx) = mpsc::unbounded_channel();
         // The text queue: the turn playing, an event's reply generated behind
-        // it, and room for a filler.
+        // it, and room for one more (a phrase before a reply).
         // The reply path's queues obey the control (stop / resume / restart).
         let (turn_tx, turn_rx) = ctx.halt.control().pipe(4);
         let (insert_tx, insert_rx) = mpsc::channel(64);
+        // System 1's phrases: one waiting at most (a stale filler is worthless).
+        let (phrase_tx, phrase_rx) = mpsc::channel(1);
+        let (aside_tx, aside_rx) = mpsc::unbounded_channel();
         let (audio_tx, audio_rx) = ctx.halt.control().pipe(spec.audio_out_queue_capacity);
         let bus = Self {
             vad: Arc::new(Vad::new(backends.vad, spec)),
@@ -224,6 +231,10 @@ impl Bus {
             output_tx,
             insert_tx,
             insert_rx: shared(insert_rx),
+            phrase_tx,
+            phrase_rx: shared(phrase_rx),
+            aside_tx,
+            aside_rx: shared(aside_rx),
             unsent: Arc::new(watch::Sender::new(false)),
             slot: QuerySlot::default(),
             brain: Arc::new(Notify::new()),
@@ -242,7 +253,8 @@ impl Bus {
             slot: self.slot.clone(),
             unsent: self.unsent.subscribe(),
             brain: self.brain.clone(),
-            text: self.turn_tx.clone(),
+            phrases: self.phrase_tx.clone(),
+            asides: self.aside_tx.clone(),
             on_air: self.on_air.clone(),
             check: self.check.clone(),
         }
@@ -254,6 +266,8 @@ impl Bus {
             slot: self.slot.clone(),
             turn_tx: self.turn_tx.clone(),
             inserts: self.insert_rx.clone(),
+            phrases: self.phrase_rx.clone(),
+            asides: self.aside_rx.clone(),
             cache: self.cache.clone(),
             check: self.check.clone(),
             on_air: self.on_air.clone(),

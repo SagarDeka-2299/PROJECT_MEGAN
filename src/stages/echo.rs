@@ -143,7 +143,7 @@ pub async fn echo_loop(ctx: Ctx, io: EchoIo) {
             }
             Step::Segment(run, seg) => {
                 if ctx.halt.is_turn_active() && !ctx.halt.is_held() {
-                    ctx.events.phase(Phase::Speaking); // not for a filler between turns
+                    ctx.events.phase(Phase::Speaking);
                 }
                 let start = audible_until.max(Instant::now() + pace.latency);
                 let dur = Duration::from_secs_f64(seg.pcm.len() as f64 / pace.rate);

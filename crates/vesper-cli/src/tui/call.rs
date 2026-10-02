@@ -96,6 +96,16 @@ impl App {
                     wave.push_back(level);
                 }
             }
+            FromDaemon::Voice { voice } => {
+                // Keep our copy of the config in step (it is saved back on quit).
+                self.config.vad.voiceprint = voice.voiceprint.clone();
+                self.call_status_msg = if voice.enrolled {
+                    format!("✅ Voice enrolled ({:.0} s) — from the next call only your voice starts turns and interrupts", voice.seconds)
+                } else {
+                    "Voice forgotten — the plain VAD hears everyone again".into()
+                };
+                self.voice = voice;
+            }
             FromDaemon::CallEnded { reason, record } => {
                 self.call = None;
                 self.call_record = None;

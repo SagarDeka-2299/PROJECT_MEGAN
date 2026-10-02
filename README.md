@@ -3,9 +3,11 @@
 **VESPER — Voice Exchange & Synchronous Perception-Expression Runtime.**
 
 A real-time, full-duplex voice assistant in Rust + Tokio: a supervised cascade
-(VAD → ASR → end-of-turn gate → LLM → TTS → speaker). **Silero VAD is the only
-embedded model**; speech-to-text, the turn judge, the LLM and text-to-speech
-all speak the **OpenAI-compatible API**, so any provider plugs in by URL.
+(VAD → ASR → end-of-turn gate → LLM → TTS → speaker). The only local models
+are **Silero VAD** and, once you enroll your voice, a **CAM++ speaker check**
+that replaces it; speech-to-text, the turn judge, the LLM and text-to-speech
+are providers (OpenAI-compatible, Deepgram, Fish Audio, ElevenLabs) picked in
+the config.
 
 - 🧱 **Layered**: a backend-agnostic core library (`vesper`), one crate per
   backend, and a backbone daemon (`vesperd`) with two separate front-ends: a
@@ -14,8 +16,10 @@ all speak the **OpenAI-compatible API**, so any provider plugs in by URL.
   epoch, and every turn runs as its own cancellable task.
 - 🧠 **System 1 + system 2**: a small, fast *turn judge* decides on every pause
   whether the user is done. Done → the main LLM starts without waiting for the
-  silence timer. Not done → a pre-voiced backchannel ("Mm-hmm.") plays while
-  the user goes on.
+  silence timer. Not done → after a little more quiet, a pre-voiced
+  backchannel ("Mm-hmm.") plays — as a turn the user can cut like any speech.
+- 🗣️ **Your voice only**: enroll a recording and only your voice starts turns,
+  interrupts, and reaches speech-to-text.
 - 📚 **Context engine**: pluggable context sources assembled under a token
   budget; history keeps what the user *heard*, not what was generated.
 - 🛡️ **Resilient**: per-call deadlines, retries, provider failover, stage
@@ -47,10 +51,14 @@ crates/
 ├── vesper-cli/               `vesper`, the TUI — a client of vesperd over a Unix socket
 ├── vesper-link/              shared by both: config, call records, the local (TUI) protocol
 ├── vesper-observe/           the remote protocol: calls over WebSocket (JSON + browser PCM)
-├── openai-compat/            STT · turn judge · LLM · TTS over the OpenAI-compatible API
+├── vesper-http/ · vesper-trace/  every provider call through one client, recorded to SQLite
+├── openai-compat/            STT · turn judge (system 1) · LLM · TTS · embeddings, OpenAI-compatible
+├── deepgram/                 streaming STT (live WebSocket, batch fallback)
+├── fish-audio/               streaming TTS with word timings and [emotion] / free-form cues
 ├── elevenlabs/               STT (Scribe) · TTS over the ElevenLabs API
-├── vad-silero/               Silero v6 ONNX — the one embedded model
-└── vesper-build/             build-time fetch (Silero copy, ONNX Runtime; hash-pinned)
+├── vad-silero/               Silero v6 ONNX — the default VAD
+├── vad-gate/                 CAM++ speaker check: the VAD once a voice is enrolled; enrollment
+└── vesper-build/             build-time fetch (Silero copy, CAM++, ONNX Runtime; hash-pinned)
 web/index.html                the web app: standalone, dials vesperd's remote door
 ```
 
@@ -80,9 +88,10 @@ each sees calls the other started. Pick what to build:
 | daemon, web door only | `cargo build --release -p vesperd --no-default-features --features remote,aec-vpio` |
 | daemon, TUI door only | `cargo build --release -p vesperd --no-default-features --features local,aec-vpio` |
 | TUI only (e.g. rebuilt without the daemon) | `cargo build --release -p vesper-cli` |
-| web app | nothing to build: `web/index.html` is one static file | How the
-turn judge decides (which model, which prompt) lives only in `openai-compat`;
-the core sees a `TurnVerdict { complete, filler }`.
+| web app | nothing to build: `web/index.html` is one static file |
+
+How the turn judge decides (which model, which prompt) lives only in
+`openai-compat`; the core sees a `TurnVerdict { complete, filler, nudge, repair }`.
 
 ---
 
@@ -93,23 +102,27 @@ mic PCM ─► frame ─► pulse ──────► scribe ─────�
            (chunk)  (VAD, pause    (ASR ▸ turn judge)      │ timeout OR  (settle,        │ sentences
                      flush,         │                      │ complete    commit)         ▼
                      timeout)       │ not complete ▸ filler                        chorus (TTS ▸ resample)
-                       │            └──► fillers (phrase → speech, pre-voiced) ──► echo (pacing, heard-ledger) ─► speaker PCM
+                       │            └──► oracle: phrase turn (pre-voiced) ───────► echo (pacing, heard-ledger) ─► speaker PCM
                        └─► Halt::barge_in (epoch++)
 ```
 
 1. **frame** re-cuts arbitrary mic chunks into fixed VAD frames.
-2. **pulse** classifies speech (Silero). A short pause (`pause_flush_ms`) sends
-   the speech so far to ASR without ending the turn; `silence_timeout_ms` of
+2. **pulse** classifies speech (Silero, or the voice gate once a voice is
+   enrolled) and pads each segment with `speech_pad_before_ms` /
+   `speech_pad_after_ms` of audio. A short pause (`pause_flush_ms`) sends the
+   speech so far to ASR without ending the turn; `silence_timeout_ms` of
    silence sends the rest marked *end of turn*. Speech during an assistant
-   turn fires **barge-in**.
+   turn holds it (see barge-in below).
 3. **scribe** transcribes and merges segments into one query slot. The turn
    ends on **either** trigger — no AND gate:
    - **silence timeout** → the brain starts (the queue is FIFO, so every
      earlier segment is already transcribed);
    - **turn judge** (system 1), asked after each transcript with the
      conversation from the context engine: *complete* → the brain starts now;
-     *not complete* → its filler phrase goes to the **text queue** like any
-     other phrase. A ruling counts only if the user said nothing newer meanwhile.
+     *not complete* → after `filler_after_ms` more quiet, its filler phrase
+     goes to the oracle, which says it as a **phrase turn**. A ruling counts
+     only if the user said nothing newer meanwhile; one made stale by the query
+     changing under it (a false start's query coming back) is asked again.
 4. **oracle** starts the turn as its own task: context engine ▸ **semantic
    cache** ▸ brain. An answer an external brain prepared for a question that
    *means* about the same is a candidate; **system 1** (the judge's model,
@@ -136,7 +149,8 @@ with `SessionEvent::Fatal` instead of crash-looping.
 With system 1 on, silence alone never ends a turn: it waits for the judge,
 which rules on the words so far in one call and **picks every phrase from
 the configured options** (never at random): **finished** → answer;
-**unfinished** → its backchannel ("Mm-hmm.") and the turn stays open; quiet for
+**unfinished** → its backchannel ("Mm-hmm.") once the user stays quiet for
+`filler_after_ms` (1.2 s), and the turn stays open; quiet for
 `nudge_after_ms` → the nudge it picked from `[judge] nudges` ("Are you
 there?"); **unpronounceable nonsense** that fits nothing in the conversation →
 the repair it picked from `[judge] repairs` ("Sorry?") and those words are
@@ -145,22 +159,54 @@ the LLM anyway. "Mm-hmm", "hmm", odd but sayable words and words the
 conversation calls for (a game, spelling) always pass. If the judge fails,
 the silence ends the turn as before.
 
+Fillers, nudges and repairs are **phrase turns** run by the oracle, so they
+pause and cut exactly like a reply: talking over one drops it. They never
+enter the conversation history, and one is dropped if VESPER is already busy.
+
 ### Barge-in that tells noise from words
 
 A sound over the agent **pauses** it at once (the consumer drops its buffered
 audio) but keeps the turn: what the user said is transcribed and system 1
 decides, from the history, the heard and unspoken reply and the new words,
-whether to continue. Continue (a cough, a door, "mm-hmm") → the reply
-**resumes `resume_rewind_ms` (default 1 s) before the cut**, never earlier
-than the reply's start: audio already synthesised is resent (never
-synthesised twice) and the ledger shifts the rest of the reply. Otherwise it
+whether to continue. Continue (a cough, a door, "mm-hmm", or a question **the
+rest of the reply already answers**) → the reply **resumes
+`resume_rewind_ms` (default 1 s) before the cut**, never earlier than the
+reply's start: audio already synthesised is resent (never synthesised twice)
+and the ledger shifts the rest of the reply. Whatever the user said is not
+dropped: it goes into the history **right after that reply** as an aside
+(marked as said mid-answer, so the LLM does not answer it again). Otherwise it
 is a real barge-in. `resume_after_noise = false` restores cancel-on-sound;
 `barge_in_hold_ms` bounds the wait for the verdict.
+
+Cutting the voice — a hold or a barge-in — **fades it out over 80 ms**
+instead of stopping dead, on the device and in the browser.
 
 Memory keeps exactly what was heard, **to the word**: Fish Audio streams word
 timings with the audio (`/tts/stream/with-timestamp`), and a word counts as
 heard once it finished playing. A TTS without timings falls back to a
 proportional estimate, cut at a word.
+
+The LLM is told which voice cues the primary TTS performs (`tag_guide`, from
+`SpeechSynth::voice_tags`). Fish Audio's S2 models also follow **free-form
+cues** (`[warm and happy]`, `[whispering, a little sad]`), anywhere in a
+sentence, up to three per sentence; the tags are stripped from what is
+remembered as heard.
+
+### Your voice only (voice gate)
+
+Enroll ~10 s of your voice — the web app's **Your voice** card (record or
+upload, preview, save) or `e` on the TUI's home screen — and `vesperd` saves
+it with its voiceprint in `<data dir>/vesper/voice/` and sets `[vad]
+voiceprint`. From the next call the **voice gate** (`vad-gate`) replaces
+Silero: every 0.25 s, CAM++ (3D-Speaker, "zh_en advanced") embeds the voiced
+frames of the last 1.5 s and compares them with your voiceprint. Only steps
+that match (`gate_threshold`, 0.36) count as speech, and only they reach
+speech-to-text — the mic as it is, so your words are never distorted; other
+people's voices start nothing. Speech is reported ~0.75 s late, which the
+pre-roll covers. Forget the voice (web app or `x` on the TUI) to go back to
+Silero. CAM++ needs ONNX Runtime ≥ 1.29 (earlier versions compute its
+embeddings wrong); the build fetches 1.30, except on Intel Macs (1.23, the
+last build for them — the gate is unreliable there).
 
 ### Resilience
 
@@ -262,7 +308,12 @@ With `control` on, a client starts / ends calls and drives the `Director`:
 {"op": "insert_sound",  "pcm_base64": "<i16 LE mono>", "sample_rate": 16000}
 {"op": "cache_answer",  "question": "When does the shop open?", "answer": "At nine."}
 {"op": "clear_cache"}
+{"op": "enroll",        "pcm": "<base64 i16 LE mono, 16 kHz>"}
+{"op": "forget_voice"}
 ```
+
+The enrollment's answer is a `voice` frame (`{enrolled, seconds}`), also sent
+on connect; the saved recording is served at `/voice/enroll.wav`.
 
 The semantic cache needs `[cache] enabled = true` (embeddings over the
 OpenAI-compatible `/embeddings`); with the judge on, its model is the system 1
@@ -302,15 +353,15 @@ cargo run --release -p vesper-cli
 
 For the web app, set `[remote] listen` and open `web/index.html`.
 
-The build copies the Silero model and fetches the ONNX Runtime library it runs
-on into `~/.cache/vesper-models` (size + SHA-256 checked, never embedded in the
-binary). Nothing else is downloaded.
+The build copies the Silero model and fetches CAM++ and the ONNX Runtime
+library they run on into `~/.cache/vesper-models` (size + SHA-256 checked,
+never embedded in the binary). Nothing else is downloaded.
 
 | Env var | Effect |
 |---|---|
 | `VESPER_CONFIG` | config file path (read by `vesperd`) |
 | `VESPER_SOCKET` | the local door's socket (both `vesperd` and `vesper`) |
-| `VESPER_MODEL_CACHE_DIR` | where the build puts Silero + ONNX Runtime |
+| `VESPER_MODEL_CACHE_DIR` | where the build puts Silero, CAM++ + ONNX Runtime |
 | `VESPER_SKIP_MODEL_FETCH=1` | skip the fetch (fast `cargo check` / CI) |
 | `VESPER_MODEL_DIR` | extra runtime search dir (also `<exe dir>/models/`) |
 | `ORT_DYLIB_PATH` | use your own ONNX Runtime |
@@ -394,11 +445,12 @@ session.decommission().await;
 
 | Trait | Method | Implemented by |
 |---|---|---|
-| `VoiceActivation` | `is_speech(&[f32]) -> Result<bool>` | `vad-silero` (embedded), `EnergyVad` |
-| `SpeechDecoder` | `transcribe(&[f32]) -> Result<Option<String>>` | `openai-compat::OpenAiStt` |
-| `TurnJudge` | `judge(&history, user_said) -> Result<TurnVerdict { complete, filler }>` | `openai-compat::OpenAiJudge` |
+| `VoiceActivation` | `is_speech(&[f32]) -> Result<bool>`; `filter` (the audio Pulse uses, with verdicts), `lag_ms` | `vad-silero`, `vad-gate::VoiceGate`, `EnergyVad` |
+| `SpeechDecoder` | `transcribe(&[f32]) -> Result<Option<String>>`; `feed` / `discard` when streaming | `deepgram`, `openai-compat::OpenAiStt`, `elevenlabs` |
+| `TurnJudge` | `judge(&history, user_said) -> Result<TurnVerdict { complete, filler, nudge, repair }>` | `openai-compat` (`DecisionJudge`, `OpenAiJudge`) |
+| `AnswerCheck` | `fits` (cached answer as-is?), `resume` (go on with a paused answer?) | `openai-compat` (system 1) |
 | `ThinkingEngine` | `generate(&ChatPrompt) -> Result<TokenStream>` (stateless) | `openai-compat::OpenAiLlm` |
-| `SpeechSynth` | `synthesize(&str) -> Result<Vec<f32>>`, `sample_rate_hz()` | `openai-compat::OpenAiTts` |
+| `SpeechSynth` | `synthesize` / `synthesize_stream`, `sample_rate_hz()`, `voice_tags()`, `free_form_tags()` | `fish-audio`, `openai-compat::OpenAiTts`, `elevenlabs` |
 
 Mark retry-safe failures with `vesper::error::transient` (`http_error` does it
 for 408/429/5xx).
@@ -427,7 +479,7 @@ for 408/429/5xx).
 ## 🗺️ Roadmap
 
 - [ ] WebSocket / WebRTC transport (the session is already transport-agnostic)
-- [ ] Streaming STT (partial transcripts into the gate)
+- [ ] Voice gate: adapt the voiceprint during a call; show its score live
 - [ ] Durable store behind `Recall` / a retrieval `ContextSource` (vector / graph)
 - [ ] OpenTelemetry per-stage latency metrics
 

@@ -18,6 +18,14 @@
 //! is captured, so a streaming backend transcribes while the user talks and a
 //! segment only finalizes it; audio dropped from a segment is discarded.
 //!
+//! Segments are **padded**: speech starts with `speech_pad_before_ms` of the
+//! audio before it (plus the VAD's reporting lag), and a pause flush waits for
+//! at least `speech_pad_after_ms` of audio after it.
+//!
+//! Pulse works on what the VAD's [`filter`](crate::traits::VoiceActivation::filter)
+//! returns, a piece at a time with its verdict (the voice gate's come a hop
+//! at a time).
+//!
 //! `unsent` is `true` while the user has said something ASR hasn't been sent
 //! yet — a turn-judge ruling made before that is already stale.
 
@@ -55,8 +63,12 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
     let spec = ctx.spec.clone();
     let mut vad_rx = io.vad_rx.lock().await;
     let silence = Duration::from_millis(spec.silence_timeout_ms);
-    let pause = Duration::from_millis(spec.pause_flush_ms);
+    // A pause flush also waits for the trailing pad.
+    let pause = Duration::from_millis(spec.pause_flush_ms.max(spec.speech_pad_after_ms));
     let max_samples = spec.asr_chunk_samples();
+    // Audio from before speech starts, sent with it: the pad plus the VAD's lag.
+    let preroll_max = ((spec.speech_pad_before_ms + vad.lag_ms() as u64) * spec.input_sample_rate_hz as u64 / 1000) as usize;
+    let mut preroll: std::collections::VecDeque<f32> = std::collections::VecDeque::with_capacity(preroll_max + 1024);
 
     let mut speech: Vec<f32> = Vec::with_capacity(max_samples);
     let mut talking = false;
@@ -66,7 +78,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
     let mut vad_failures = 0u32;
 
     info!(target: "pulse", "🎧 Pulse online");
-    loop {
+    'run: loop {
         tokio::select! {
             biased;
             _ = ctx.halt.killed() => break,
@@ -98,7 +110,8 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                     break;
                 };
                 let _busy = hb.busy();
-                let is_speech = match vad.is_speech(&chunk).await {
+                // The audio Pulse works on, with the VAD's verdicts (the voice gate's a hop at a time).
+                let pieces = match vad.filter(&chunk).await {
                     Ok(v) => {
                         vad_failures = 0;
                         v
@@ -112,60 +125,72 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                             ctx.fatal(&format!("VAD failing continuously: {e:#}"));
                             break;
                         }
-                        false
+                        vec![(chunk, false)]
                     }
                 };
-                ctx.events.emit(SessionEvent::VadFrame { is_speech, rms: rms(&chunk) });
+                for (chunk, is_speech) in pieces {
+                    ctx.events.emit(SessionEvent::VadFrame { is_speech, rms: rms(&chunk) });
 
-                if is_speech {
-                    if !talking {
-                        ctx.events.phase(Phase::HearingUser);
-                    }
-                    // Sound over the agent: with `resume_after_noise`, hold
-                    // playback until Scribe hears whether it was words.
-                    if spec.resume_after_noise {
-                        if ctx.halt.hold() {
-                            info!(target: "pulse", "⏸ sound over the agent — holding playback");
-                            ctx.events.emit(SessionEvent::PlaybackHeld);
+                    if is_speech {
+                        if !talking {
                             ctx.events.phase(Phase::HearingUser);
                         }
-                    } else if ctx.halt.barge_in() {
-                        info!(target: "pulse", "⚡ barge-in");
-                        ctx.events.emit(SessionEvent::BargeIn);
-                        ctx.events.phase(Phase::HearingUser);
-                    }
-                    talking = true;
-                    io.unsent.send_if_modified(|u| !std::mem::replace(u, true));
-                    pause_since = None;
-                    deadline = Some(Instant::now() + silence);
-                    let room = max_samples - speech.len();
-                    let take = &chunk[..chunk.len().min(room)];
-                    speech.extend_from_slice(take);
-                    stt.feed(take);
-                    if speech.len() >= max_samples {
-                        // Forced flush of an over-long utterance: the turn goes on.
-                        debug!(target: "pulse", "max segment length reached — forced flush");
-                        if !send(&io, &mut speech, false).await {
-                            break;
+                        // Sound over the agent: with `resume_after_noise`, hold
+                        // playback until Scribe hears whether it was words.
+                        if spec.resume_after_noise {
+                            if ctx.halt.hold() {
+                                info!(target: "pulse", "⏸ sound over the agent — holding playback");
+                                ctx.events.emit(SessionEvent::PlaybackHeld);
+                                ctx.events.phase(Phase::HearingUser);
+                            }
+                        } else if ctx.halt.barge_in() {
+                            info!(target: "pulse", "⚡ barge-in");
+                            ctx.events.emit(SessionEvent::BargeIn);
+                            ctx.events.phase(Phase::HearingUser);
                         }
-                    }
-                } else if !talking {
-                    if !speech.is_empty() {
-                        speech.clear();
-                        stt.discard();
-                    }
-                } else {
-                    // Pauses inside an utterance stay in the segment (ASR needs
-                    // them to separate words), as in the reference assistant.
-                    let room = max_samples - speech.len();
-                    let take = &chunk[..chunk.len().min(room)];
-                    speech.extend_from_slice(take);
-                    stt.feed(take);
-                    let since = *pause_since.get_or_insert_with(Instant::now);
-                    if *io.unsent.borrow() && since.elapsed() >= pause {
-                        debug!(target: "pulse", "pause flush to ASR");
-                        if !send(&io, &mut speech, false).await {
-                            break;
+                        if !talking && !preroll.is_empty() {
+                            let room = max_samples - speech.len();
+                            let pre: Vec<f32> = preroll.drain(..).collect();
+                            let pre = &pre[pre.len().saturating_sub(room)..];
+                            speech.extend_from_slice(pre);
+                            stt.feed(pre);
+                        }
+                        talking = true;
+                        io.unsent.send_if_modified(|u| !std::mem::replace(u, true));
+                        pause_since = None;
+                        deadline = Some(Instant::now() + silence);
+                        let room = max_samples - speech.len();
+                        let take = &chunk[..chunk.len().min(room)];
+                        speech.extend_from_slice(take);
+                        stt.feed(take);
+                        if speech.len() >= max_samples {
+                            // Forced flush of an over-long utterance: the turn goes on.
+                            debug!(target: "pulse", "max segment length reached — forced flush");
+                            if !send(&io, &mut speech, false).await {
+                                break 'run;
+                            }
+                        }
+                    } else if !talking {
+                        if !speech.is_empty() {
+                            speech.clear();
+                            stt.discard();
+                        }
+                        preroll.extend(chunk.iter().copied());
+                        let extra = preroll.len().saturating_sub(preroll_max);
+                        preroll.drain(..extra);
+                    } else {
+                        // Pauses inside an utterance stay in the segment (ASR needs
+                        // them to separate words), as in the reference assistant.
+                        let room = max_samples - speech.len();
+                        let take = &chunk[..chunk.len().min(room)];
+                        speech.extend_from_slice(take);
+                        stt.feed(take);
+                        let since = *pause_since.get_or_insert_with(Instant::now);
+                        if *io.unsent.borrow() && since.elapsed() >= pause {
+                            debug!(target: "pulse", "pause flush to ASR");
+                            if !send(&io, &mut speech, false).await {
+                                break 'run;
+                            }
                         }
                     }
                 }
@@ -339,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_short_pause_sends_speech_to_asr_without_ending_the_turn() {
-        let spec = Spec { pause_flush_ms: 40, silence_timeout_ms: 2_000, ..Spec::default() };
+        let spec = Spec { pause_flush_ms: 40, speech_pad_after_ms: 0, silence_timeout_ms: 2_000, ..Spec::default() };
         let (ctx, vad_tx, mut seg_rx, io, vad) = rig(spec);
         let unsent = io.unsent.subscribe();
         let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, Arc::default())));
@@ -352,6 +377,84 @@ mod tests {
         assert!(seg.pcm.len() >= 960, "speech (and the pause so far) went to ASR");
         assert!(!seg.end_of_turn, "a pause flush must not end the turn");
         assert!(!*unsent.borrow());
+        ctx.halt.decommission();
+        h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn speech_goes_to_stt_with_the_audio_just_before_it() {
+        // 60 ms of pre-roll = two 30 ms frames at 16 kHz.
+        let spec = Spec { speech_pad_before_ms: 60, speech_pad_after_ms: 0, pause_flush_ms: 40, silence_timeout_ms: 2_000, ..Spec::default() };
+        let (ctx, vad_tx, mut seg_rx, io, vad) = rig(spec);
+        let heard = Arc::new(Heard::default());
+        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, heard.clone())));
+        for level in [0.001, 0.002, 0.003] {
+            vad_tx.send(vec![level; 480]).unwrap(); // quiet: below the energy VAD
+        }
+        vad_tx.send(vec![0.3; 480]).unwrap();
+        for _ in 0..4 {
+            vad_tx.send(vec![0.0; 480]).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seg = next(&mut seg_rx).await;
+        assert_eq!(&seg.pcm[..480], &[0.002; 480][..], "the oldest quiet frame fell out of the 60 ms pad");
+        assert_eq!(&seg.pcm[480..960], &[0.003; 480][..]);
+        assert_eq!(seg.pcm[960], 0.3, "then the speech");
+        assert_eq!(heard.0.lock().unwrap()[..960], seg.pcm[..960], "STT was fed the pad too");
+        ctx.halt.decommission();
+        h.await.unwrap();
+    }
+
+    /// A gate that keeps only the user: here, halves the mic (the "other
+    /// voice") and calls loud audio speech.
+    struct Halving;
+
+    #[async_trait::async_trait]
+    impl crate::traits::VoiceActivation for Halving {
+        async fn is_speech(&self, chunk: &[f32]) -> anyhow::Result<bool> {
+            Ok(chunk[0] > 0.1)
+        }
+        async fn filter(&self, chunk: &[f32]) -> anyhow::Result<Vec<(Vec<f32>, bool)>> {
+            Ok(vec![(chunk.iter().map(|v| v / 2.0).collect(), chunk[0] > 0.1)])
+        }
+    }
+
+    #[tokio::test]
+    async fn stt_hears_the_filtered_audio_not_the_mic() {
+        let spec = Spec { speech_pad_after_ms: 0, pause_flush_ms: 40, silence_timeout_ms: 2_000, ..Spec::default() };
+        let (ctx, vad_tx, mut seg_rx, io, _) = rig(spec);
+        let vad = Arc::new(Vad::new(Arc::new(Halving), &ctx.spec));
+        let heard = Arc::new(Heard::default());
+        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, heard.clone())));
+        vad_tx.send(vec![0.4; 480]).unwrap();
+        for _ in 0..4 {
+            vad_tx.send(vec![0.0; 480]).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seg = next(&mut seg_rx).await;
+        assert!(seg.pcm.contains(&0.2) && !seg.pcm.contains(&0.4), "the segment is the filtered audio");
+        assert!(heard.0.lock().unwrap().contains(&0.2) && !heard.0.lock().unwrap().contains(&0.4), "and so is what STT was fed");
+        ctx.halt.decommission();
+        h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pause_flush_waits_for_the_trailing_pad() {
+        let spec = Spec { speech_pad_after_ms: 200, pause_flush_ms: 40, silence_timeout_ms: 2_000, ..Spec::default() };
+        let (ctx, vad_tx, mut seg_rx, io, vad) = rig(spec);
+        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, Arc::default())));
+        vad_tx.send(vec![0.3; 480]).unwrap();
+        for _ in 0..4 {
+            vad_tx.send(vec![0.0; 480]).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seg_rx.try_recv().is_err(), "40 ms of pause is not enough: the trailing pad is 200 ms");
+        for _ in 0..10 {
+            vad_tx.send(vec![0.0; 480]).unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let seg = next(&mut seg_rx).await;
+        assert!(seg.pcm.len() >= 480 * 8, "the segment carries the trailing audio ({} samples)", seg.pcm.len());
         ctx.halt.decommission();
         h.await.unwrap();
     }

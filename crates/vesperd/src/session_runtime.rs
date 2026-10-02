@@ -92,7 +92,8 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
     let judge_armed = built.backends.turn_judge.is_some();
     // Tell the LLM which audio tags the (primary) voice performs.
     let mut context_cfg = cfg.context.clone();
-    context_cfg.system_instruction.push_str(&tag_guide(built.backends.tts[0].voice_tags()));
+    let tts = &built.backends.tts[0];
+    context_cfg.system_instruction.push_str(&tag_guide(tts.voice_tags(), tts.free_form_tags()));
     let context = ContextEngine::spawn(context_cfg, built.summarizer)?;
     let mut spec = cfg.blueprint.clone();
     // The configured value is extra device delay; add our own playback

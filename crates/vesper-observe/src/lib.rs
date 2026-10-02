@@ -76,6 +76,8 @@ enum Frame<'a> {
     Event(&'a Stamped),
     CallEnded,
     Usage { usage: &'a serde_json::Value },
+    /// The enrolled voice: `{"enrolled": bool, "seconds": f32}`.
+    Voice { voice: &'a serde_json::Value },
     Ack { op: &'a str },
     Error { message: String },
 }
@@ -98,6 +100,9 @@ pub enum Request {
     /// lifetime; dropping it tells the client the call is not its own.
     StartCall { audio: AudioLink },
     EndCall,
+    /// Enroll the user's voice from this recording (mono, 16 kHz).
+    Enroll { pcm: Vec<f32> },
+    ForgetVoice,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +110,9 @@ pub enum Request {
 enum HostOp {
     StartCall,
     EndCall,
+    /// `pcm`: base64 of i16 LE mono at 16 kHz.
+    Enroll { pcm: String },
+    ForgetVoice,
 }
 
 /// The browser's side of a call: its mic in (unbounded — never dropped or
@@ -146,8 +154,11 @@ pub struct Server {
     call: watch::Sender<Option<Call>>,
     notices: broadcast::Sender<String>,
     usage: watch::Sender<Option<serde_json::Value>>,
+    voice: watch::Sender<Option<serde_json::Value>>,
     /// Where recorded audio is served from (`GET /audio/…`).
     audio_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>,
+    /// Where the enrolled voice's recording is served from (`GET /voice/enroll.wav`).
+    voice_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>,
     requests: Option<mpsc::UnboundedReceiver<Request>>,
     addr: SocketAddr,
     accept: tokio::task::JoinHandle<()>,
@@ -165,22 +176,24 @@ impl Server {
         let call = watch::Sender::new(None);
         let (notices, _) = broadcast::channel(16);
         let usage = watch::Sender::new(None);
+        let voice = watch::Sender::new(None);
         let audio_dir: Arc<std::sync::OnceLock<std::path::PathBuf>> = Arc::default();
+        let voice_dir: Arc<std::sync::OnceLock<std::path::PathBuf>> = Arc::default();
         let (req_tx, requests) = mpsc::unbounded_channel();
-        let (calls, notes, usages, dir) = (call.clone(), notices.clone(), usage.clone(), audio_dir.clone());
+        let (calls, notes, usages, voices, dir, vdir) = (call.clone(), notices.clone(), usage.clone(), voice.clone(), audio_dir.clone(), voice_dir.clone());
         let accept = tokio::spawn(async move {
             while let Ok((stream, peer)) = listener.accept().await {
-                let client = Client { calls: calls.subscribe(), notices: notes.subscribe(), usage: usages.subscribe(), requests: req_tx.clone(), control };
-                let dir = dir.clone();
+                let client = Client { calls: calls.subscribe(), notices: notes.subscribe(), usage: usages.subscribe(), voice: voices.subscribe(), requests: req_tx.clone(), control };
+                let (dir, vdir) = (dir.clone(), vdir.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = route(stream, client, dir).await {
+                    if let Err(e) = route(stream, client, dir, vdir).await {
                         info!(target: "observe", %peer, "client left: {e:#}");
                     }
                 });
             }
         });
         info!(target: "observe", %addr, control, "🔭 observability server listening");
-        Ok(Self { call, notices, usage, audio_dir, requests: Some(requests), addr, accept })
+        Ok(Self { call, notices, usage, voice, audio_dir, voice_dir, requests: Some(requests), addr, accept })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -208,6 +221,16 @@ impl Server {
         self.usage.send_replace(Some(usage));
     }
 
+    /// Publish the enrolled voice's status to every client (and to later ones).
+    pub fn voice(&self, voice: serde_json::Value) {
+        self.voice.send_replace(Some(voice));
+    }
+
+    /// Serve `GET /voice/enroll.wav` (the enrolled voice's recording) from `dir`.
+    pub fn serve_voice(&self, dir: std::path::PathBuf) {
+        let _ = self.voice_dir.set(dir);
+    }
+
     /// Serve `GET /audio/<call>/<file>.wav` from `dir` (the trace store's audio).
     pub fn serve_audio(&self, dir: std::path::PathBuf) {
         let _ = self.audio_dir.set(dir);
@@ -231,6 +254,7 @@ struct Client {
     calls: watch::Receiver<Option<Call>>,
     notices: broadcast::Receiver<String>,
     usage: watch::Receiver<Option<serde_json::Value>>,
+    voice: watch::Receiver<Option<serde_json::Value>>,
     requests: mpsc::UnboundedSender<Request>,
     control: bool,
 }
@@ -251,6 +275,14 @@ impl Client {
                 ("start_call", Request::StartCall { audio: AudioLink { mic, speaker } })
             }
             HostOp::EndCall => ("end_call", Request::EndCall),
+            HostOp::Enroll { pcm } => {
+                use base64::Engine;
+                match base64::engine::general_purpose::STANDARD.decode(pcm) {
+                    Ok(bytes) => ("enroll", Request::Enroll { pcm: i16_bytes_to_f32(&bytes) }),
+                    Err(e) => return Some(text(Frame::Error { message: format!("enroll: bad audio: {e}") })),
+                }
+            }
+            HostOp::ForgetVoice => ("forget_voice", Request::ForgetVoice),
         };
         Some(match self.requests.send(req) {
             Ok(()) => text(Frame::Ack { op }),
@@ -282,7 +314,7 @@ async fn notice(rx: &mut broadcast::Receiver<String>) -> String {
 
 /// A WebSocket upgrade goes to [`serve`]; `GET /audio/…` gets a recorded WAV;
 /// anything else is told where the web app is.
-async fn route(mut stream: TcpStream, client: Client, audio_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>) -> anyhow::Result<()> {
+async fn route(mut stream: TcpStream, client: Client, audio_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>, voice_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>) -> anyhow::Result<()> {
     let mut head = [0u8; 4096];
     let n = stream.peek(&mut head).await?;
     let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
@@ -292,10 +324,12 @@ async fn route(mut stream: TcpStream, client: Client, audio_dir: Arc<std::sync::
     let mut discard = vec![0u8; n];
     stream.read_exact(&mut discard).await?; // the request we peeked
     let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
-    if let Some(file) = audio_file(audio_dir.get(), &path) {
+    // The enrolled voice changes in place: never cached.
+    let enrolled = (path.split('?').next() == Some("/voice/enroll.wav")).then(|| voice_dir.get().map(|d| d.join("enroll.wav"))).flatten().filter(|p| p.is_file());
+    if let Some(file) = enrolled.or_else(|| audio_file(audio_dir.get(), &path)) {
         let wav = tokio::fs::read(&file).await?;
         let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
             wav.len()
         );
         stream.write_all(header.as_bytes()).await?;
@@ -332,6 +366,10 @@ async fn serve(stream: TcpStream, mut client: Client) -> anyhow::Result<()> {
     if let Some(usage) = usage {
         tx.send(text(Frame::Usage { usage: &usage })).await?;
     }
+    let voice = client.voice.borrow_and_update().clone();
+    if let Some(voice) = voice {
+        tx.send(text(Frame::Voice { voice: &voice })).await?;
+    }
     // Our ends of the link from our last `start_call`, until a call starts.
     let mut pending: Option<Pipe> = None;
 
@@ -345,6 +383,10 @@ async fn serve(stream: TcpStream, mut client: Client) -> anyhow::Result<()> {
                     Ok(()) = client.usage.changed() => {
                         let usage = client.usage.borrow_and_update().clone().unwrap_or_default();
                         tx.send(text(Frame::Usage { usage: &usage })).await?
+                    }
+                    Ok(()) = client.voice.changed() => {
+                        let voice = client.voice.borrow_and_update().clone().unwrap_or_default();
+                        tx.send(text(Frame::Voice { voice: &voice })).await?
                     }
                     msg = rx.next() => match msg {
                         Some(Ok(Message::Text(cmd))) => {
@@ -392,6 +434,10 @@ async fn serve(stream: TcpStream, mut client: Client) -> anyhow::Result<()> {
                 Ok(()) = client.usage.changed() => {
                     let usage = client.usage.borrow_and_update().clone().unwrap_or_default();
                     tx.send(text(Frame::Usage { usage: &usage })).await?
+                }
+                Ok(()) = client.voice.changed() => {
+                    let voice = client.voice.borrow_and_update().clone().unwrap_or_default();
+                    tx.send(text(Frame::Voice { voice: &voice })).await?
                 }
                 Some(pcm) = speaker(owner.as_mut()) => tx.send(Message::binary(pcm)).await?,
                 msg = rx.next() => match msg {

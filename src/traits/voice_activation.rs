@@ -15,6 +15,19 @@ pub trait VoiceActivation: Send + Sync + 'static {
     /// # Arguments
     /// * `chunk` — normalised f32 samples in `[-1.0, 1.0]`
     async fn is_speech(&self, chunk: &[f32]) -> anyhow::Result<bool>;
+
+    /// How late speech is reported relative to the audio it describes (a VAD
+    /// that decides over windows); Pulse's pre-roll grows by this much.
+    fn lag_ms(&self) -> u32 {
+        0
+    }
+
+    /// The audio Pulse uses (and hands STT) for `chunk`, in `(audio, is_speech)`
+    /// pieces. A plain VAD passes `chunk` through; a speaker gate
+    /// may return it in bigger steps (nothing until it has a whole hop).
+    async fn filter(&self, chunk: &[f32]) -> anyhow::Result<Vec<(Vec<f32>, bool)>> {
+        Ok(vec![(chunk.to_vec(), self.is_speech(chunk).await?)])
+    }
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────

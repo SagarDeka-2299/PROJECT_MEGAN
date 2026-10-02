@@ -11,7 +11,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use vesper::trace::Tracer;
 use vesper::{Director, Observer, SessionEvent};
-use vesper_link::local::Origin;
+use vesper_link::local::{Origin, Voice};
 use vesper_link::{route, AppConfig, CallRecord, HistoryStore};
 
 use crate::audio::Meter;
@@ -26,7 +26,17 @@ pub enum Cmd {
     EndCall,
     /// End any call gracefully, then stop.
     Shutdown(oneshot::Sender<()>),
+    /// Enroll the user's voice from this recording (mono, input rate).
+    Enroll(Vec<f32>, Reply),
+    /// Record `seconds` on this machine's mic, then enroll it.
+    EnrollFromMic(u32, Reply),
+    ForgetVoice(Reply),
+    /// The voiceprint work finished (the actor's own follow-up).
+    Enrolled(anyhow::Result<(PathBuf, f32)>, Reply),
 }
+
+/// How an enrollment went.
+pub type Reply = oneshot::Sender<Result<Voice, String>>;
 
 /// What a client gets on connect.
 pub struct Hello {
@@ -34,6 +44,7 @@ pub struct Hello {
     pub config_error: Option<String>,
     /// Newest first.
     pub history: Vec<CallRecord>,
+    pub voice: Voice,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +54,8 @@ pub enum Update {
     Failed(String),
     /// The call ended, or its start was cancelled (`record: None`).
     Ended { reason: Option<String>, record: Option<CallRecord> },
+    /// The enrolled voice changed.
+    Voice(Voice),
 }
 
 /// The live call, as the doors see it.
@@ -86,7 +99,7 @@ impl Backbone {
         let (cmds, rx) = mpsc::unbounded_channel();
         let (updates, _) = broadcast::channel(64);
         let (live_tx, live) = watch::channel(None);
-        let actor = Actor { path, config, config_error, store, history, traces, updates: updates.clone(), live: live_tx, starting: None, call: None };
+        let actor = Actor { path, config, config_error, store, history, traces, updates: updates.clone(), live: live_tx, starting: None, call: None, me: cmds.clone() };
         tokio::spawn(actor.run(rx));
         Self { cmds, updates, live }
     }
@@ -133,6 +146,23 @@ struct Actor {
     live: watch::Sender<Option<Live>>,
     starting: Option<Starting>,
     call: Option<Running>,
+    /// For the actor's own follow-ups (blocking work reports back here).
+    me: mpsc::UnboundedSender<Cmd>,
+}
+
+/// Where enrollment keeps the recording and the voiceprint.
+pub fn voice_dir() -> PathBuf {
+    vesper_link::local::socket_path().parent().map(|p| p.join("voice")).unwrap_or_else(|| PathBuf::from("voice"))
+}
+
+/// The enrolled voice described by `[vad] voiceprint`.
+fn voice_of(voiceprint: &str) -> Voice {
+    let path = vesper::model_path::expand_tilde(voiceprint.trim());
+    if voiceprint.trim().is_empty() || !path.is_file() {
+        return Voice::default();
+    }
+    let seconds = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v["seconds"].as_f64()).unwrap_or(0.0) as f32;
+    Voice { enrolled: true, seconds, voiceprint: voiceprint.trim().to_string() }
 }
 
 impl Actor {
@@ -162,7 +192,7 @@ impl Actor {
     fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Hello(tx) => {
-                let _ = tx.send(Hello { config: self.config.clone(), config_error: self.config_error.clone(), history: self.history.clone() });
+                let _ = tx.send(Hello { config: self.config.clone(), config_error: self.config_error.clone(), history: self.history.clone(), voice: voice_of(&self.config.vad.voiceprint) });
             }
             Cmd::SaveConfig(config, tx) => {
                 let result = match &self.config_error {
@@ -182,7 +212,63 @@ impl Actor {
             Cmd::StartCall(origin, audio) => self.start(origin, audio),
             Cmd::EndCall => self.end(None),
             Cmd::Shutdown(_) => unreachable!("handled in run"),
+            Cmd::Enroll(pcm, reply) => self.enroll(pcm, reply),
+            Cmd::EnrollFromMic(seconds, reply) => {
+                if self.call.is_some() || self.starting.is_some() {
+                    let _ = reply.send(Err("End the call first: it is using the mic".into()));
+                    return;
+                }
+                let (me, rates) = (self.me.clone(), (self.config.blueprint.input_sample_rate_hz, self.config.blueprint.output_sample_rate_hz));
+                info!(target: "vesperd", seconds, "🎙️ recording the user's voice for enrollment");
+                tokio::task::spawn_blocking(move || match crate::audio::record(seconds, rates.0, rates.1) {
+                    Ok(pcm) => drop(me.send(Cmd::Enroll(pcm, reply))),
+                    Err(e) => drop(reply.send(Err(format!("could not record: {e:#}")))),
+                });
+            }
+            Cmd::Enrolled(result, reply) => {
+                let result = result.map_err(|e| format!("{e:#}")).and_then(|(path, _)| {
+                    let mut config = self.config.clone();
+                    config.vad.voiceprint = path.display().to_string();
+                    self.save(config)
+                });
+                if let Ok(voice) = &result {
+                    info!(target: "vesperd", seconds = voice.seconds, "✅ voice enrolled — the voice gate is the VAD from the next call");
+                    self.update(Update::Voice(voice.clone()));
+                }
+                let _ = reply.send(result);
+            }
+            Cmd::ForgetVoice(reply) => {
+                let mut config = self.config.clone();
+                config.vad.voiceprint.clear();
+                let result = self.save(config);
+                if result.is_ok() {
+                    let _ = std::fs::remove_dir_all(voice_dir());
+                    info!(target: "vesperd", "🗑 enrolled voice forgotten");
+                    self.update(Update::Voice(Voice::default()));
+                }
+                let _ = reply.send(result);
+            }
         }
+    }
+
+    /// The voiceprint from `pcm`, off the actor (models load per enrollment).
+    fn enroll(&self, pcm: Vec<f32>, reply: Reply) {
+        let me = self.me.clone();
+        tokio::task::spawn_blocking(move || {
+            let seconds = pcm.len() as f32 / 16_000.0;
+            let result = vad_gate::voiceprint::Enroller::new().and_then(|mut e| e.voiceprint(&pcm)).and_then(|v| vad_gate::voiceprint::save(&voice_dir(), &pcm, &v)).map(|path| (path, seconds));
+            let _ = me.send(Cmd::Enrolled(result, reply));
+        });
+    }
+
+    /// Save `config` (unless the file did not load) and take it; the voice it describes.
+    fn save(&mut self, config: AppConfig) -> Result<Voice, String> {
+        if let Some(e) = &self.config_error {
+            return Err(format!("not saving over a config that did not load — {e}"));
+        }
+        config.save(&self.path).map_err(|e| format!("could not save config: {e:#}"))?;
+        self.config = config;
+        Ok(voice_of(&self.config.vad.voiceprint))
     }
 
     fn start(&mut self, origin: Origin, audio: AudioSource) {

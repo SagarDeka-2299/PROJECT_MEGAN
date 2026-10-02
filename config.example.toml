@@ -60,6 +60,13 @@ backend = "silero"                  # silero (embedded model) | energy (RMS thre
 threshold = 0.5
 num_threads = 1
 energy_threshold = 0.01
+# Voice gate: enroll your voice (web app "Your voice", or `e` in the TUI) and
+# CAM++ speaker verification replaces the VAD above — only YOUR voice counts as
+# speech and reaches STT; other people don't trigger turns, barge-in or text.
+# Speech is reported ~0.75 s late (the pre-roll covers it).
+voiceprint = ""                     # set by enrollment
+gate_floor_dbfs = -45.0             # frames quieter than this are not voice
+gate_threshold = 0.36               # similarity to your voiceprint that counts as you (people nearby scored ≤ 0.35)
 
 [stt]                               # POST /audio/transcriptions
 provider = "openai"
@@ -137,8 +144,11 @@ output_lead_ms = 200
 
 silence_timeout_ms = 800            # silence that ends a turn (the judge may end it sooner)
 pause_flush_ms = 250                # a pause this long sends speech to ASR + the judge
+speech_pad_before_ms = 300          # audio before speech sent to STT with it (+ the VAD's own delay)
+speech_pad_after_ms = 300           # a segment carries at least this much audio after the speech
 judge_min_chars = 4
 nudge_after_ms = 4000              # quiet this long after the judge rules a turn unfinished → the nudge it picked
+filler_after_ms = 1200             # the backchannel ("Mm-hmm") waits this much more quiet after the ruling
 
 str_accumulator_min_len = 20
 str_accumulator_max_len = 150

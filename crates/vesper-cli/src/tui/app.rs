@@ -46,6 +46,8 @@ pub struct App {
     pub config_error: Option<String>,
     /// The daemon's remote door (web app), if open.
     pub remote: Option<String>,
+    /// The enrolled voice (`e` records and enrolls it, `x` forgets it).
+    pub voice: vesper_link::local::Voice,
     pub dirty: bool,
     pub should_quit: bool,
     pub screen: Screen,
@@ -77,10 +79,13 @@ pub struct App {
     pub loading_stack: String,
 }
 
+/// Enrollment recording length (the voiceprint needs at least 8 s).
+pub const ENROLL_SECONDS: u32 = 10;
+
 impl App {
     /// From the daemon's `hello`.
     pub fn new(daemon: Daemon, hello: FromDaemon) -> anyhow::Result<Self> {
-        let FromDaemon::Hello { config, config_error, history, remote } = hello else { anyhow::bail!("vesperd did not say hello") };
+        let FromDaemon::Hello { config, config_error, history, remote, voice } = hello else { anyhow::bail!("vesperd did not say hello") };
         let config_error = config_error.map(|e| format!("{e} — running on defaults; the file will not be overwritten"));
         Ok(Self {
             daemon,
@@ -88,6 +93,7 @@ impl App {
             config: *config,
             config_error,
             remote,
+            voice,
             dirty: false,
             should_quit: false,
             screen: Screen::Home,
@@ -160,6 +166,12 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Up | KeyCode::Char('k') => self.home_selected = self.home_selected.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.home_selected = (self.home_selected + 1).min(4),
+            KeyCode::Char('e') => {
+                self.save_config(); // the daemon saves the voiceprint into what it has
+                self.call_status_msg = format!("🎙️  Recording your voice for {ENROLL_SECONDS} s — read anything aloud in your normal voice…");
+                self.daemon.send(ToDaemon::EnrollVoice { seconds: ENROLL_SECONDS });
+            }
+            KeyCode::Char('x') if self.voice.enrolled => self.daemon.send(ToDaemon::ForgetVoice),
             KeyCode::Enter => match self.home_selected {
                 0 => self.start_call(),
                 1 => self.screen = Screen::Configure,

@@ -401,8 +401,12 @@ impl Vad {
         Self { inner, timeout: Spec::ms(spec.vad_timeout_ms) }
     }
 
-    pub async fn is_speech(&self, chunk: &[f32]) -> anyhow::Result<bool> {
-        deadline(self.timeout, "vad", self.inner.is_speech(chunk)).await
+    pub fn lag_ms(&self) -> u32 {
+        self.inner.lag_ms()
+    }
+
+    pub async fn filter(&self, chunk: &[f32]) -> anyhow::Result<Vec<(Vec<f32>, bool)>> {
+        deadline(self.timeout, "vad", self.inner.filter(chunk)).await
     }
 }
 

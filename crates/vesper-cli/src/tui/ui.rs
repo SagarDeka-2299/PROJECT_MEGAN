@@ -56,7 +56,11 @@ fn kv(key: &str, key_w: usize, value: impl Into<String>) -> Line<'static> {
 const HOME_MENU: [&str; 5] = ["start call", "configure backends", "pipeline settings", "call history", "quit"];
 
 fn draw_home(f: &mut Frame, app: &mut App) {
-    let hints = theme::keys(&[("↑↓", "move"), ("enter", "select"), ("q", "quit")]);
+    let hints = if app.voice.enrolled {
+        theme::keys(&[("↑↓", "move"), ("enter", "select"), ("e", "re-enroll voice"), ("x", "forget voice"), ("q", "quit")])
+    } else {
+        theme::keys(&[("↑↓", "move"), ("enter", "select"), ("e", "enroll voice"), ("q", "quit")])
+    };
     let body = theme::chrome(f, "", Line::default(), status(app), hints);
     let c = &app.config;
 
@@ -65,7 +69,7 @@ fn draw_home(f: &mut Frame, app: &mut App) {
         kv("judge", 10, if c.judge.enabled { route(&c.judge.provider, &c.judge.model) } else { "off · silence timer only".into() }),
         kv("llm", 10, with_fallbacks(route(&c.llm.provider, &c.llm.model), c.llm.fallbacks.len())),
         kv("tts", 10, with_fallbacks(format!("{} · {}", route(&c.tts.provider, &c.tts.model), c.tts.voice), c.tts.fallbacks.len())),
-        kv("vad", 10, format!("{} · on-device", c.vad.backend)),
+        kv("vad", 10, if app.voice.enrolled { format!("voice gate · your voice only ({:.0} s enrolled)", app.voice.seconds) } else { format!("{} · on-device", c.vad.backend) }),
     ];
     if c.cache.enabled {
         stack.push(kv("cache", 10, format!("{} · semantic", route(&c.cache.provider, &c.cache.model))));

@@ -74,9 +74,11 @@ struct Engine {
 }
 
 fn render(t: &TurnRecord) -> Vec<String> {
-    // A turn may be the assistant's alone (speech inserted by an external agent).
+    // A turn may be the assistant's alone (speech inserted by an external agent)…
+    // …or the user's alone (words over an answer that went on).
     let user = (!t.user.is_empty()).then(|| format!("user: {}", t.user));
-    user.into_iter().chain([format!("assistant: {}", t.assistant)]).collect()
+    let assistant = (!t.assistant.is_empty()).then(|| format!("assistant: {}", t.assistant));
+    user.into_iter().chain(assistant).collect()
 }
 
 impl Engine {

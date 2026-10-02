@@ -12,7 +12,8 @@
 //! ```
 //!
 //! The playback ring is kept shallow (~100 ms), so a barge-in flush silences
-//! the agent quickly and the AEC reference lines up with what actually plays.
+//! the agent quickly (fading out over [`FADE_OUT_MS`], not stopping dead) and
+//! the AEC reference lines up with what actually plays.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -30,6 +31,9 @@ const PLAYBACK_RING_MS: u32 = 100;
 /// Steady-state delay from handing audio to the feeder until it is audible
 /// (a full ring plus a typical ~10 ms device buffer).
 pub const PLAYBACK_LATENCY_MS: u32 = PLAYBACK_RING_MS + 10;
+/// A flush (barge-in, hold) fades out what is playing over this, from the
+/// audio already in the ring.
+const FADE_OUT_MS: u32 = 80;
 /// Silence held back at the start of a reply so a slow first chunk can't underrun.
 const PREBUFFER_MS: u32 = 40;
 /// Mic audio the capture ring can absorb if the worker stalls.
@@ -73,6 +77,9 @@ pub struct Renderer {
     seen_gen: u64,
     primed: bool,
     prebuffer: usize,
+    /// The fade-out after a flush (preallocated: the callback never allocates).
+    fade: Vec<f32>,
+    fade_at: usize,
 }
 
 impl Renderer {
@@ -81,6 +88,19 @@ impl Renderer {
         let gen = self.shared.flush_gen.load(Ordering::Relaxed);
         if gen != self.seen_gen {
             self.seen_gen = gen;
+            self.fade.clear();
+            self.fade_at = 0;
+            if self.primed {
+                // What would have played next, ramped down to silence.
+                if let Ok(chunk) = self.cons.read_chunk(self.cons.slots().min(self.fade.capacity())) {
+                    let (a, b) = chunk.as_slices();
+                    self.fade.extend_from_slice(a);
+                    self.fade.extend_from_slice(b);
+                    chunk.commit_all();
+                }
+                let n = self.fade.len() as f32;
+                self.fade.iter_mut().enumerate().for_each(|(i, s)| *s *= 1.0 - i as f32 / n);
+            }
             if let Ok(chunk) = self.cons.read_chunk(self.cons.slots()) {
                 chunk.commit_all();
             }
@@ -90,6 +110,11 @@ impl Renderer {
             self.primed = true;
         }
         for s in out.iter_mut() {
+            if let Some(&v) = self.fade.get(self.fade_at) {
+                self.fade_at += 1;
+                *s = v;
+                continue;
+            }
             *s = match (self.primed, self.cons.pop()) {
                 (true, Ok(v)) => v,
                 (true, Err(_)) => {
@@ -120,6 +145,8 @@ pub fn playback(
         seen_gen,
         primed: false,
         prebuffer: (device_rate * PREBUFFER_MS / 1000) as usize,
+        fade: Vec::with_capacity((device_rate * FADE_OUT_MS / 1000) as usize),
+        fade_at: 0,
     };
     let worker = thread::Builder::new()
         .name("audio-playback".into())
@@ -272,8 +299,12 @@ mod tests {
         r.fill(&mut out);
         assert!(out.iter().all(|&s| (s - 0.5).abs() < 0.01), "plays queued audio");
         shared.flush();
+        let mut fade = vec![0.0f32; (16_000 * FADE_OUT_MS / 1000) as usize];
+        r.fill(&mut fade);
+        assert!((fade[0] - 0.5).abs() < 0.01 && fade.windows(2).all(|w| w[1] <= w[0]), "fades out what was playing");
+        assert!(*fade.last().unwrap() < 0.01, "down to silence");
         r.fill(&mut out);
-        assert!(out.iter().all(|&s| s == 0.0), "silent right after a flush");
+        assert!(out.iter().all(|&s| s == 0.0), "silent right after the fade");
         shared.stop.store(true, Ordering::Relaxed);
         worker.join().unwrap();
     }

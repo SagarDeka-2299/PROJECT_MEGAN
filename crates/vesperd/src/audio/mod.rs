@@ -102,6 +102,21 @@ impl Duplex {
     }
 }
 
+/// Record `seconds` of this machine's mic (blocks; no call may hold the
+/// devices): mono f32 at `input_rate`.
+pub fn record(seconds: u32, input_rate: u32, output_rate: u32) -> anyhow::Result<Vec<f32>> {
+    let (mic_tx, mut mic_rx) = mpsc::unbounded_channel();
+    let (_speaker, spk_rx) = mpsc::channel(4);
+    let duplex = Duplex::start(input_rate, output_rate, mic_tx, spk_rx)?;
+    std::thread::sleep(std::time::Duration::from_secs(seconds as u64));
+    drop(duplex);
+    let mut pcm = Vec::new();
+    while let Ok(chunk) = mic_rx.try_recv() {
+        pcm.extend(vesper::audio::i16_bytes_to_f32(&chunk));
+    }
+    Ok(pcm)
+}
+
 impl Drop for Duplex {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);

@@ -126,6 +126,12 @@ impl SpeechSynth for FishTts {
     fn voice_tags(&self) -> &'static [(TagKind, &'static [&'static str])] {
         TAGS
     }
+
+    /// S2 models take natural-language cues too (docs.fish.audio → Emotion
+    /// Control: "not limited to a fixed set of tags"), at word level.
+    fn free_form_tags(&self) -> bool {
+        true
+    }
 }
 
 /// `data:` events out of the streamed body, and their audio as samples.

@@ -49,6 +49,10 @@ pub async fn open(backbone: &Backbone, cfg: &RemoteConfig, traces: Option<Arc<St
     if let Some(t) = &traces {
         server.serve_audio(t.audio_dir().to_path_buf());
     }
+    server.serve_voice(crate::backbone::voice_dir());
+    // The web app learns the enrolled voice (not its file path).
+    let voice_json = |v: &vesper_link::local::Voice| serde_json::json!({ "enrolled": v.enrolled, "seconds": v.seconds });
+    server.voice(voice_json(&backbone.hello().await?.voice));
     let backbone = backbone.clone();
     let task = tokio::spawn(async move {
         let mut live = backbone.live.clone();
@@ -78,15 +82,31 @@ pub async fn open(backbone: &Backbone, cfg: &RemoteConfig, traces: Option<Arc<St
                 }
                 u = updates.recv() => match u {
                     Ok(Update::Failed(message)) | Ok(Update::Ended { reason: Some(message), .. }) => server.notice(message),
+                    Ok(Update::Voice(voice)) => server.voice(voice_json(&voice)),
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
                 Some(req) = requests.recv() => match req {
                     Request::StartCall { audio } => backbone.send(Cmd::StartCall(Origin::Remote, AudioSource::Browser { mic: audio.mic, speaker: audio.speaker })),
                     Request::EndCall => backbone.send(Cmd::EndCall),
+                    Request::Enroll { pcm } => enroll(&backbone, |tx| Cmd::Enroll(pcm, tx)),
+                    Request::ForgetVoice => enroll(&backbone, Cmd::ForgetVoice),
                 },
             }
         }
     });
     Ok(Some((addr, task)))
+}
+
+/// Send an enrollment command; a failure reaches the web app as a notice
+/// (success arrives as the `voice` update).
+fn enroll(backbone: &Backbone, cmd: impl FnOnce(crate::backbone::Reply) -> Cmd) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    backbone.send(cmd(tx));
+    let updates = backbone.updates.clone();
+    tokio::spawn(async move {
+        if let Ok(Err(message)) = rx.await {
+            let _ = updates.send(Update::Failed(message));
+        }
+    });
 }

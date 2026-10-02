@@ -40,11 +40,19 @@ pub struct Spec {
     /// A pause this long sends the speech so far to ASR (and the turn judge)
     /// without ending the turn; more speech merges into the same query.
     pub pause_flush_ms: u64,
+    /// Audio kept from before speech starts and sent to STT with it (the
+    /// VAD's own reporting delay is added on top), so first syllables survive.
+    pub speech_pad_before_ms: u64,
+    /// A segment goes to STT with at least this much audio after the speech.
+    pub speech_pad_after_ms: u64,
     /// Don't ask the turn judge about utterances shorter than this (chars).
     pub judge_min_chars: usize,
     /// After the judge rules a turn unfinished, this much quiet plays the
     /// nudge it picked ("Are you there?"); the turn stays open.
     pub nudge_after_ms: u64,
+    /// The backchannel ("Mm-hmm") for an unfinished turn waits this much
+    /// further quiet after the ruling; speech in the meantime cancels it.
+    pub filler_after_ms: u64,
 
     // ── Sentence splitting + TTS coalescing ───────────────────────────────
     /// Minimum sentence length (bytes) before punctuation may split.
@@ -130,8 +138,11 @@ impl Default for Spec {
 
             silence_timeout_ms: 800,
             pause_flush_ms: 250,
+            speech_pad_before_ms: 300,
+            speech_pad_after_ms: 300,
             judge_min_chars: 4,
             nudge_after_ms: 4_000,
+            filler_after_ms: 1_200,
 
             str_accumulator_min_len: 20,
             str_accumulator_max_len: 150,
