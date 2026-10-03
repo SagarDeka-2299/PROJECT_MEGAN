@@ -36,6 +36,8 @@ use crate::control::Control;
 pub struct Halt {
     kill: CancellationToken,
     assistant_active: AtomicBool,
+    /// The active turn's audio has started playing.
+    audible: AtomicBool,
     /// The reply path's stop / resume / restart (the epoch is its run).
     control: Control,
     /// When the last barge-in (or hold) cut playback: what was heard ends here.
@@ -44,7 +46,7 @@ pub struct Halt {
 
 impl Halt {
     pub fn new() -> Self {
-        Self { kill: CancellationToken::new(), assistant_active: AtomicBool::new(false), control: Control::new(), cut: Mutex::new(None) }
+        Self { kill: CancellationToken::new(), assistant_active: AtomicBool::new(false), audible: AtomicBool::new(false), control: Control::new(), cut: Mutex::new(None) }
     }
 
     /// The reply path's control plane (pipes are made from it).
@@ -78,7 +80,19 @@ impl Halt {
 
     /// Mark an assistant turn as active (called when the gate fires).
     pub fn begin_turn(&self) {
+        self.audible.store(false, Ordering::SeqCst); // silent until its audio plays
         self.assistant_active.store(true, Ordering::SeqCst);
+    }
+
+    /// The active turn's audio started playing (Echo).
+    pub fn audible(&self) {
+        self.audible.store(true, Ordering::SeqCst);
+    }
+
+    /// The assistant is speaking: an active turn whose audio has started
+    /// (not while it is still thinking, nor after it played out).
+    pub fn is_audible(&self) -> bool {
+        self.is_turn_active() && self.audible.load(Ordering::SeqCst)
     }
 
     /// Mark the active turn as finished (its audio has played out). A hold

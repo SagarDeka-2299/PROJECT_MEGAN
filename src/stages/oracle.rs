@@ -41,7 +41,7 @@ use crate::session::{Insert, InsertKind};
 use crate::control::PipeTx;
 use crate::stages::ledger::Ledger;
 use crate::stages::scribe::{QuerySlot, OnAir};
-use crate::stages::{Ctx, Owned, Shared};
+use crate::stages::{Ctx, Owned, Shared, Trouble};
 use crate::traits::ChatPrompt;
 
 /// While an insert waits for the user to finish, re-check this often.
@@ -81,13 +81,16 @@ pub struct OracleIo {
     pub phrases: Shared<mpsc::Receiver<String>>,
     /// What the user said over a paused answer that then went on (system 1:
     /// no new reply needed): kept for the history, after that answer.
-    pub asides: Shared<mpsc::UnboundedReceiver<String>>,
+    pub asides: Shared<mpsc::UnboundedReceiver<Aside>>,
     /// Answers prepared by an external brain, looked up by meaning.
     pub cache: Option<Arc<SemanticCache>>,
     /// System 1's verdict on a cached answer: as-is or as context.
     pub check: Arc<Check>,
     /// Where the answer being delivered is published (for a paused answer's verdict).
     pub on_air: OnAir,
+    /// The voice takes the reply token by token: each LLM token goes to the
+    /// Chorus as it arrives (sentences are still cut, for the ledger).
+    pub tokens: bool,
 }
 
 /// What a live turn is delivering.
@@ -113,13 +116,23 @@ impl What {
     }
 }
 
+/// Words the user said over an answer that went on, and where: after the
+/// answer's first `heard` words (counted when they were said; `usize::MAX`:
+/// not exactly known — after the answer).
+#[derive(Debug, Clone)]
+pub struct Aside {
+    pub said: String,
+    pub heard: usize,
+}
+
 struct Live {
     what: What,
     epoch: u64,
     ledger: Arc<Ledger>,
     gen_err: Option<anyhow::Error>,
-    /// The user's asides during this answer, committed right after it.
-    asides: Vec<String>,
+    /// The user's asides during this answer: the answer is committed split
+    /// where each was said.
+    asides: Vec<Aside>,
 }
 
 enum Step {
@@ -131,7 +144,7 @@ enum Step {
     Inserted(Insert),
     InsertsClosed,
     Phrase(Option<String>),
-    Aside(Option<String>),
+    Aside(Option<Aside>),
     Recheck,
 }
 
@@ -214,15 +227,14 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
             Step::Killed => break,
             Step::Interrupted => {
                 if let Some(mut task) = producing.take() {
-                    teardown(&ctx, &mut task).await;
+                    teardown(&mut task).await;
                 }
                 // What was heard ends where playback was cut (held), not now.
                 let cut = ctx.halt.cut().unwrap_or_else(Instant::now);
                 for mut turn in live.drain(..) {
                     let (heard, unspoken) = turn.ledger.split_at(cut);
                     let said = std::mem::take(&mut turn.asides);
-                    interrupted(&ctx, &io.slot, &context, turn, heard, unspoken).await;
-                    commit_asides(&context, said).await;
+                    interrupted(&ctx, &io.slot, &context, turn, heard, unspoken, said).await;
                 }
                 if matches!(ctx.events.current_phase(), Phase::Thinking | Phase::Speaking) {
                     ctx.events.phase(Phase::Listening);
@@ -239,8 +251,9 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
                 if let Some(mut turn) = live.pop_front() {
                     let (heard, unspoken) = turn.ledger.split_at(Instant::now());
                     let said = std::mem::take(&mut turn.asides);
-                    completed(&ctx, &context, turn, heard, unspoken).await;
-                    commit_asides(&context, said).await;
+                    if let Some(t) = completed(&ctx, &context, turn, heard, unspoken, said).await {
+                        phrase = Some(t.phrase().to_string()); // said once nothing else is live
+                    }
                 }
                 if live.is_empty() {
                     ctx.halt.end_turn();
@@ -253,7 +266,7 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
             // Stale if VESPER is already busy (a reply on its way or playing).
             Step::Phrase(Some(p)) => phrase = (live.is_empty() && producing.is_none()).then_some(p),
             Step::Phrase(None) => phrases_open = false,
-            // It belongs after the answer it was said over (the one on air); with
+            // It belongs inside the answer it was said over (the one on air); with
             // none left, it goes in now.
             Step::Aside(Some(said)) => match live.iter_mut().find(|l| !matches!(l.what, What::Phrase)) {
                 Some(turn) => turn.asides.push(said),
@@ -294,7 +307,7 @@ async fn start(
     let ledger = Arc::new(Ledger::default());
     let (sentence_tx, sentences) = mpsc::channel(ctx.spec.text_queue_capacity);
     let llm_turn = |query: String, note: Option<String>, cache: Option<Arc<SemanticCache>>| {
-        let brain = Brain { ctx: ctx.clone(), llm: llm.clone(), context: context.clone(), cache, check: io.check.clone() };
+        let brain = Brain { ctx: ctx.clone(), llm: llm.clone(), context: context.clone(), cache, check: io.check.clone(), tokens: io.tokens };
         Owned(tokio::spawn(think(brain, query, note, sentence_tx.clone(), ledger.clone())))
     };
     let (what, body, task) = match next {
@@ -336,7 +349,7 @@ async fn start(
 }
 
 /// A live turn was cut off by a barge-in.
-async fn interrupted(ctx: &Ctx, slot: &QuerySlot, context: &ContextEngine, turn: Live, heard: String, unspoken: String) {
+async fn interrupted(ctx: &Ctx, slot: &QuerySlot, context: &ContextEngine, turn: Live, heard: String, unspoken: String, asides: Vec<Aside>) {
     if let Some(kind) = turn.what.insert_kind() {
         ctx.events.emit(SessionEvent::InsertDropped { kind });
     }
@@ -345,73 +358,111 @@ async fn interrupted(ctx: &Ctx, slot: &QuerySlot, context: &ContextEngine, turn:
             // False start: nothing reached the user — give the query back so
             // what they say next is merged with it into one turn.
             info!(target: "oracle", "↩️ interrupted before any audio — query restored");
-            let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
-            *slot = Some(match slot.take() {
-                Some(newer) => format!("{query} {newer}"),
-                None => query,
-            });
-            return;
+            {
+                let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+                *slot = Some(match slot.take() {
+                    Some(newer) => format!("{query} {newer}"),
+                    None => query,
+                });
+            }
+            return commit_asides(context, asides).await;
         }
         What::User(query) | What::Event(query) => query,
         What::Speech => String::new(),
-        What::Sound | What::Phrase => return,
+        What::Sound | What::Phrase => return commit_asides(context, asides).await,
     };
     if heard.is_empty() {
-        return;
+        return commit_asides(context, asides).await;
     }
     info!(target: "oracle", %heard, "⚡ turn interrupted");
     ctx.turn_ok();
-    context.commit(TurnRecord { user, assistant: heard, unspoken, interrupted: true }).await;
+    commit_split(context, user, heard, unspoken, true, asides).await;
 }
 
-/// A live turn was produced and played out in full.
-async fn completed(ctx: &Ctx, context: &ContextEngine, turn: Live, heard: String, unspoken: String) {
+/// A live turn was produced and played out in full. Returns the broken
+/// part to say aloud, when the brain failed it (the Chorus says its own).
+async fn completed(ctx: &Ctx, context: &ContextEngine, turn: Live, heard: String, unspoken: String, asides: Vec<Aside>) -> Option<Trouble> {
     if let Some(kind) = turn.what.insert_kind() {
         ctx.events.emit(SessionEvent::InsertDelivered { kind });
     }
+    let brain = Trouble::Brain.phrase();
+    let mut trouble = None;
     let user = match turn.what {
         What::User(query) | What::Event(query) => {
             match (&turn.gen_err, heard.is_empty()) {
-                (Some(e), true) => ctx.turn_failed(&format!("LLM: {e:#}")),
-                (Some(e), false) => ctx.events.emit(SessionEvent::Error(format!("LLM reply cut short: {e:#}"))),
-                (None, true) if turn.ledger.full_text().is_empty() => ctx.turn_failed("LLM returned an empty reply"),
-                (None, true) => ctx.turn_failed("TTS produced no audio for the reply"),
+                (Some(e), true) => {
+                    ctx.turn_failed(&format!("{brain} (LLM: {e:#})"));
+                    trouble = Some(Trouble::Brain);
+                }
+                (Some(e), false) => {
+                    ctx.events.emit(SessionEvent::Error(format!("{brain} (LLM reply cut short: {e:#})")));
+                    trouble = Some(Trouble::Brain);
+                }
+                (None, true) if turn.ledger.full_text().is_empty() => {
+                    ctx.turn_failed(&format!("{brain} (LLM returned an empty reply)"));
+                    trouble = Some(Trouble::Brain);
+                }
+                (None, true) => ctx.turn_failed(&format!("{} (TTS produced no audio for the reply)", Trouble::VocalCord.phrase())),
                 (None, false) => ctx.turn_ok(),
             }
             query
         }
         What::Speech if heard.is_empty() => {
             ctx.events.emit(SessionEvent::Warn("TTS produced no audio for the inserted speech".into()));
-            return;
+            commit_asides(context, asides).await;
+            return None;
         }
         What::Speech => String::new(),
-        What::Sound | What::Phrase => return,
+        What::Sound | What::Phrase => {
+            commit_asides(context, asides).await;
+            return None;
+        }
     };
     if !unspoken.is_empty() {
         warn!(target: "oracle", %heard, %unspoken, "turn settled with words never played");
     }
     info!(target: "oracle", "✅ turn complete");
-    context.commit(TurnRecord { user, assistant: heard, unspoken, interrupted: false }).await;
+    commit_split(context, user, heard, unspoken, false, asides).await;
+    trouble
 }
 
-/// The user's words over an answer that went on: in the history after it,
-/// marked so the LLM does not take them for a question still to answer.
-async fn commit_asides(context: &ContextEngine, said: Vec<String>) {
-    for said in said {
-        info!(target: "oracle", %said, "📝 aside kept in the conversation");
-        let user = format!("{said} [said while you were still answering; you went on with that answer]");
-        context.commit(TurnRecord { user, assistant: String::new(), unspoken: String::new(), interrupted: false }).await;
+/// How an aside reads in the history: marked so the LLM does not take it for
+/// a question still to answer.
+fn aside_text(said: &str) -> String {
+    format!("{said} [said while you were still answering; you went on with that answer]")
+}
+
+/// The turn, split where each aside was said: the answer up to the first
+/// aside, the aside, the answer from there to the next, …, the rest (with
+/// what was never heard, and whether it was cut off).
+async fn commit_split(context: &ContextEngine, mut user: String, heard: String, unspoken: String, interrupted: bool, mut asides: Vec<Aside>) {
+    asides.sort_by_key(|a| a.heard);
+    let words: Vec<&str> = heard.split_whitespace().collect();
+    let mut done = 0; // words of `heard` committed
+    for aside in asides {
+        // The answer heard when it was said (never past what was heard in the end).
+        let upto = aside.heard.clamp(done, words.len());
+        context.commit(TurnRecord { user: std::mem::take(&mut user), assistant: words[done..upto].join(" "), unspoken: String::new(), interrupted: false }).await;
+        info!(target: "oracle", said = %aside.said, after_words = upto, "📝 aside kept where it was said");
+        user = aside_text(&aside.said);
+        done = upto;
+    }
+    context.commit(TurnRecord { user, assistant: words[done..].join(" "), unspoken, interrupted }).await;
+}
+
+/// Asides with no answer to sit in: in the history as they are.
+async fn commit_asides(context: &ContextEngine, asides: Vec<Aside>) {
+    for aside in asides {
+        info!(target: "oracle", said = %aside.said, "📝 aside kept in the conversation");
+        context.commit(TurnRecord { user: aside_text(&aside.said), assistant: String::new(), unspoken: String::new(), interrupted: false }).await;
     }
 }
 
-/// Barge-in teardown watchdog: abort the turn and make sure it is really gone.
-async fn teardown(ctx: &Ctx, gen: &mut Owned<anyhow::Result<()>>) {
+
+/// Barge-in teardown: abort the turn and wait until it is really gone.
+async fn teardown(gen: &mut Owned<anyhow::Result<()>>) {
     gen.0.abort();
-    let limit = Duration::from_millis(ctx.spec.bargein_teardown_timeout_ms);
-    if tokio::time::timeout(limit, &mut gen.0).await.is_err() {
-        warn!(target: "oracle", "turn did not tear down within {limit:?}");
-        ctx.events.emit(SessionEvent::Warn(format!("barge-in teardown exceeded {limit:?}")));
-    }
+    let _ = (&mut gen.0).await;
 }
 
 async fn sleep_until(t: Option<Instant>) {
@@ -421,10 +472,15 @@ async fn sleep_until(t: Option<Instant>) {
     }
 }
 
+/// Record and announce one sentence.
+fn record(ctx: &Ctx, ledger: &Ledger, s: &str) {
+    ledger.generated(s);
+    ctx.events.emit(SessionEvent::AssistantSentence(s.to_string()));
+}
+
 /// Record, announce and queue one sentence; `false` once the Chorus let go.
 async fn send(ctx: &Ctx, tx: &mpsc::Sender<String>, ledger: &Ledger, s: String) -> bool {
-    ledger.generated(&s);
-    ctx.events.emit(SessionEvent::AssistantSentence(s.clone()));
+    record(ctx, ledger, &s);
     tx.send(s).await.is_ok()
 }
 
@@ -446,6 +502,7 @@ struct Brain {
     context: ContextEngine,
     cache: Option<Arc<SemanticCache>>,
     check: Arc<Check>,
+    tokens: bool,
 }
 
 /// The brain's turn: context engine → semantic cache → system 1 → brain.
@@ -459,7 +516,7 @@ struct Brain {
 /// The cache lookup (an embedding call) runs *while* the plain LLM stream
 /// opens, so a miss — the usual case — adds no wait; a hit discards it.
 async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: mpsc::Sender<String>, ledger: Arc<Ledger>) -> anyhow::Result<()> {
-    let Brain { ctx, llm, context, cache, check } = brain;
+    let Brain { ctx, llm, context, cache, check, tokens: by_token } = brain;
     // 1. Context engine: this turn's prompt.
     let mut prompt = context.compose(&query).await;
     if let Some(note) = note {
@@ -529,15 +586,26 @@ async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: m
         if tokens.is_multiple_of(8) {
             ctx.events.emit(SessionEvent::LlmTokenCount(tokens));
         }
+        // A voice that takes tokens gets each one now; the sentences are cut
+        // all the same, for the ledger and the transcript.
+        if by_token && sentence_tx.send(token.clone()).await.is_err() {
+            break 'stream; // Chorus dropped the turn
+        }
         for sentence in clause.push(&token) {
-            if !send(&ctx, &sentence_tx, &ledger, sentence).await {
+            if by_token {
+                record(&ctx, &ledger, &sentence);
+            } else if !send(&ctx, &sentence_tx, &ledger, sentence).await {
                 break 'stream; // Chorus dropped the turn
             }
         }
     }
     // Speak whatever was generated, even if the stream broke afterwards.
     if let Some(rest) = clause.flush() {
-        send(&ctx, &sentence_tx, &ledger, rest).await;
+        if by_token {
+            record(&ctx, &ledger, &rest);
+        } else {
+            send(&ctx, &sentence_tx, &ledger, rest).await;
+        }
     }
     ctx.events.emit(SessionEvent::LlmStreaming(false));
     ctx.events.emit(SessionEvent::LlmTokenCount(tokens));

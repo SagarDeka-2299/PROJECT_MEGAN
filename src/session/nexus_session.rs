@@ -40,7 +40,7 @@ use crate::stages::{
     shared, Ctx, Heartbeat, Shared,
 };
 use crate::context::SemanticCache;
-use crate::traits::{AnswerCheck, Embedder, SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
+use crate::traits::{AnswerCheck, Embedder, FillerBank, MemoryStore, SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VectorStore, VoiceActivation};
 
 /// Every injected backend. Multi-provider slots are in priority order: the
 /// first is primary, the rest are runtime fallbacks.
@@ -58,6 +58,13 @@ pub struct Backends {
     /// Optional system-1 check of a cached answer: as-is or as context.
     /// Without one, cached answers only ever reach the LLM as context.
     pub answer_check: Option<Arc<dyn AnswerCheck>>,
+    /// Optional vector store owned by the application (shared by every call):
+    /// where the semantic cache keeps its answers. Without one, a per-session
+    /// in-memory store.
+    pub store: Option<Arc<dyn VectorStore>>,
+    /// Optional filler bank: a sound over the assistant that matches one of
+    /// the user's fillers keeps it talking (no pause, no barge-in).
+    pub fillers: Option<Arc<dyn FillerBank>>,
 }
 
 /// The consumer's side of a running session.
@@ -100,8 +107,12 @@ impl NexusSession {
 
         let (bus, output_rx) = Bus::new(&ctx, backends, context);
         let prewarm = {
-            // Voice the judge's fillers now, so the phrase cache plays them instantly.
-            let (tts, phrases, halt) = (bus.tts.clone(), bus.judge.fillers(), halt.clone());
+            // Voice the judge's fillers now, so the phrase cache plays them
+            // instantly — and the trouble phrases, so they play even when the
+            // TTS is what broke.
+            let mut phrases = bus.judge.fillers();
+            phrases.extend(crate::stages::Trouble::ALL.map(|t| t.phrase().to_string()));
+            let (tts, halt) = (bus.tts.clone(), halt.clone());
             async move {
                 let voice = async {
                     for p in phrases {
@@ -162,6 +173,7 @@ struct Bus {
     tts: Arc<Tts>,
     context: ContextEngine,
     cache: Option<Arc<SemanticCache>>,
+    fillers: Option<Arc<dyn FillerBank>>,
     check: Arc<Check>,
     on_air: crate::stages::scribe::OnAir,
     // Queues, in pipeline order.
@@ -180,8 +192,8 @@ struct Bus {
     insert_rx: Shared<mpsc::Receiver<Insert>>,
     phrase_tx: mpsc::Sender<String>,
     phrase_rx: Shared<mpsc::Receiver<String>>,
-    aside_tx: mpsc::UnboundedSender<String>,
-    aside_rx: Shared<mpsc::UnboundedReceiver<String>>,
+    aside_tx: mpsc::UnboundedSender<crate::stages::oracle::Aside>,
+    aside_rx: Shared<mpsc::UnboundedReceiver<crate::stages::oracle::Aside>>,
     // Signals.
     unsent: Arc<watch::Sender<bool>>,
     slot: QuerySlot,
@@ -209,14 +221,15 @@ impl Bus {
         let (aside_tx, aside_rx) = mpsc::unbounded_channel();
         let (audio_tx, audio_rx) = ctx.halt.control().pipe(spec.audio_out_queue_capacity);
         let bus = Self {
-            vad: Arc::new(Vad::new(backends.vad, spec)),
+            vad: Arc::new(Vad::new(backends.vad)),
             stt: Arc::new(Stt::new(backends.stt, spec, events.clone())),
-            judge: Judge::new(backends.turn_judge, spec),
+            judge: Judge::new(backends.turn_judge),
             llm: Arc::new(Llm::new(backends.llm, spec, events.clone())),
             tts,
             context,
-            cache: backends.embedder.map(|e| Arc::new(SemanticCache::new(e, spec))),
-            check: Arc::new(Check::new(backends.answer_check, spec)),
+            cache: backends.embedder.map(|e| Arc::new(SemanticCache::new(e, backends.store.clone().unwrap_or_else(|| Arc::new(MemoryStore::default())), spec))),
+            fillers: backends.fillers.clone(),
+            check: Arc::new(Check::new(backends.answer_check)),
             on_air: Arc::default(),
             input_tx,
             input_rx: shared(input_rx),
@@ -244,7 +257,7 @@ impl Bus {
     }
 
     fn pulse(&self) -> PulseIo {
-        PulseIo { vad_rx: self.vad_rx.clone(), seg_tx: self.seg_tx.clone(), unsent: self.unsent.clone() }
+        PulseIo { vad_rx: self.vad_rx.clone(), seg_tx: self.seg_tx.clone(), unsent: self.unsent.clone(), fillers: self.fillers.clone() }
     }
 
     fn scribe(&self) -> ScribeIo {
@@ -257,6 +270,7 @@ impl Bus {
             asides: self.aside_tx.clone(),
             on_air: self.on_air.clone(),
             check: self.check.clone(),
+            fillers: self.fillers.clone(),
         }
     }
 
@@ -271,11 +285,12 @@ impl Bus {
             cache: self.cache.clone(),
             check: self.check.clone(),
             on_air: self.on_air.clone(),
+            tokens: self.tts.streams_text(),
         }
     }
 
     fn chorus(&self) -> ChorusIo {
-        ChorusIo { turn_rx: self.turn_rx.clone(), seg_tx: self.audio_tx.clone() }
+        ChorusIo { turn_rx: self.turn_rx.clone(), seg_tx: self.audio_tx.clone(), tokens: self.tts.streams_text() }
     }
 
     fn echo(&self) -> EchoIo {

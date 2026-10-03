@@ -2,6 +2,8 @@
 //! audio — this machine's devices or the web app's browser — wired to its PCM
 //! channels. Pipeline logic stays in the core; this file only composes.
 
+use std::sync::Arc;
+
 use tokio::sync::{broadcast, mpsc};
 use vesper::context::ContextEngine;
 use vesper::traits::tag_guide;
@@ -10,6 +12,7 @@ use vesper_link::AppConfig;
 
 use crate::audio::{BrowserAudio, Duplex, FileAudio, Meter, BROWSER_LATENCY_MS, PLAYBACK_LATENCY_MS};
 use crate::factory;
+use crate::recorder::{self, Recorder};
 
 /// Where a call's audio comes from and goes to.
 pub enum AudioSource {
@@ -34,6 +37,8 @@ pub struct SessionHandle {
     // Field order = drop order: the session stops before the devices close.
     session: Option<NexusSession>,
     audio: Audio,
+    /// The whole call as one recording.
+    recorder: Option<Arc<Recorder>>,
 }
 
 enum Audio {
@@ -47,6 +52,9 @@ impl SessionHandle {
     /// queued playback (on resume the session resends from the cut).
     pub fn flush_on(&self, ev: &SessionEvent) {
         if matches!(ev, SessionEvent::BargeIn | SessionEvent::PlaybackHeld) {
+            if let Some(r) = &self.recorder {
+                r.cut();
+            }
             match &self.audio {
                 Audio::Devices(d) => d.flush(),
                 Audio::File(f) => f.flush(),
@@ -87,8 +95,10 @@ impl SessionHandle {
 
 /// Validate, load every backend, start the session and connect its audio.
 /// `tracer`: where this call's provider calls are recorded.
-pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper::trace::Tracer) -> anyhow::Result<SessionHandle> {
-    let built = factory::build(cfg, &vesper_http::Http::new(tracer)?)?;
+/// `vectors`: the store every call shares. `recording`: where the whole call
+/// is recorded (`None`: nowhere).
+pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper::trace::Tracer, vectors: Option<Arc<vesper_store::Store>>, recording: Option<std::path::PathBuf>) -> anyhow::Result<SessionHandle> {
+    let built = factory::build(cfg, &vesper_http::Http::new(tracer)?, vectors.as_ref())?;
     let judge_armed = built.backends.turn_judge.is_some();
     // Tell the LLM which audio tags the (primary) voice performs.
     let mut context_cfg = cfg.context.clone();
@@ -104,16 +114,25 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
     };
     spec.output_latency_ms = spec.output_latency_ms.saturating_add(buffering);
     let rates = (spec.input_sample_rate_hz, spec.output_sample_rate_hz);
+    let heard_after = std::time::Duration::from_millis(u64::from(spec.output_lead_ms) + u64::from(spec.output_latency_ms));
+    let capacity = spec.output_queue_capacity;
     let (session, io) = NexusSession::awaken(spec, built.backends, context)?;
+    let recorder = recording.and_then(|path| {
+        Recorder::create(&path, rates.0, rates.1, heard_after).map_err(|e| tracing::warn!(target: "vesperd", "call not recorded: {e:#}")).ok()
+    });
+    let (input_tx, output_rx) = match &recorder {
+        Some(r) => recorder::tap(r.clone(), io.input_tx, io.output_rx, capacity),
+        None => (io.input_tx, io.output_rx),
+    };
     let audio = match source {
-        AudioSource::Browser { mic, speaker } => Audio::Browser(BrowserAudio::start(mic, speaker, io.input_tx, io.output_rx)),
+        AudioSource::Browser { mic, speaker } => Audio::Browser(BrowserAudio::start(mic, speaker, input_tx, output_rx)),
         AudioSource::Device => match std::env::var("VESPER_MIC_FILE") {
-            Ok(files) if !files.is_empty() => Audio::File(FileAudio::start(&files, rates.0, rates.1, io.input_tx, io.output_rx)?),
-            _ => Audio::Devices(Duplex::start(rates.0, rates.1, io.input_tx, io.output_rx)?),
+            Ok(files) if !files.is_empty() => Audio::File(FileAudio::start(&files, rates.0, rates.1, input_tx, output_rx)?),
+            _ => Audio::Devices(Duplex::start(rates.0, rates.1, input_tx, output_rx)?),
         },
     };
     let observer = Observer::spawn(io.events_rx);
-    Ok(SessionHandle { events: observer.events(), observer, director: io.director, judge_armed, rates, session: Some(session), audio })
+    Ok(SessionHandle { events: observer.events(), observer, director: io.director, judge_armed, rates, session: Some(session), audio, recorder })
 }
 
 async fn next_event(events: &mut broadcast::Receiver<Stamped>) -> SessionEvent {

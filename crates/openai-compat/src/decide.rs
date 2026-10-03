@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use vesper::error::transient;
-use vesper::traits::{AnswerCheck, ChatPrompt, TurnJudge, TurnVerdict};
+use vesper::traits::{AnswerCheck, ChatPrompt, Resume, TurnJudge, TurnVerdict};
 
 use crate::endpoint::{transcript, Endpoint};
 use crate::judge::{phrases, JudgeConfig};
@@ -161,22 +161,43 @@ impl AnswerCheck for DecisionJudge {
         Ok(self.decide("answer check", state(history, &rest), questions).await?.get("use").is_some_and(|c| c == "yes"))
     }
 
-    async fn resume(&self, history: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str) -> anyhow::Result<bool> {
-        let questions = json!({ "continue": choice(
-            "A sound paused the assistant mid-answer. Should it continue that answer where it stopped?",
-            json!({
-                "yes": "nothing needs a new reply (noise, a cough, music, a backchannel like uh-huh, okay, yeah, go on, laughter, or talk not meant for the assistant), or the user asked something the not-yet-spoken part already answers, so going on is exactly the reply",
-                "no": "the user asked something the not-yet-spoken part does not answer, corrected or stopped the assistant (wait, stop, no), or changed the subject",
-            }),
-        )});
-        let rest = format!("The paused answer, already spoken: \"{heard}\"\nNot yet spoken: \"{unspoken}\"\nThe user said during the pause: \"{user_said}\"");
-        Ok(self.decide("resume check", state(history, &rest), questions).await?.get("continue").is_some_and(|c| c == "yes"))
+    async fn resume(&self, history: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str, fillers: &[String]) -> anyhow::Result<Resume> {
+        let mut criteria: serde_json::Map<String, Value> =
+            fillers.iter().enumerate().map(|(i, f)| ((i + 1).to_string(), json!(format!("it is the filler \"{f}\" (however it was written down)")))).collect();
+        criteria.insert("new".into(), json!("it is a filler not in this list: the user only acknowledged (like those), with no question or request of its own"));
+        criteria.insert("continue".into(), json!("no filler, but nothing needs a new reply: noise, a cough, laughter, talk not meant for the assistant, or a question the not-yet-spoken part already answers"));
+        criteria.insert("answer".into(), json!("no filler: the user asked something the not-yet-spoken part does not answer, corrected or stopped the assistant (wait, stop, no), or changed the subject"));
+        let questions = json!({ "said": choice("A sound paused the assistant mid-answer. What did the user say?", Value::Object(criteria)) });
+        let rest = format!("The paused answer, already spoken: \"{heard}\"\nNot yet spoken: \"{unspoken}\"\nThe user said during the pause (as transcribed, spelling may differ): \"{user_said}\"");
+        let answers = self.decide("resume check", state(history, &rest), questions).await?;
+        Ok(resume_choice(answers.get("said").map(String::as_str).unwrap_or(""), fillers.len()))
+    }
+}
+
+/// System 1's pick: a listed filler (`"1"`…), `new`, `continue`, else answer.
+pub(crate) fn resume_choice(choice: &str, fillers: usize) -> Resume {
+    match choice.trim() {
+        "new" => Resume::Filler(None),
+        "continue" => Resume::Continue,
+        c => match c.parse::<usize>() {
+            Ok(i) if (1..=fillers).contains(&i) => Resume::Filler(Some(i - 1)),
+            _ => Resume::Answer,
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pick_names_the_filler_new_or_no_filler() {
+        assert_eq!(resume_choice("2", 3), Resume::Filler(Some(1)));
+        assert_eq!(resume_choice("new", 3), Resume::Filler(None));
+        assert_eq!(resume_choice("continue", 3), Resume::Continue);
+        assert_eq!(resume_choice("answer", 3), Resume::Answer);
+        assert_eq!(resume_choice("9", 3), Resume::Answer, "no such filler");
+    }
 
     #[test]
     fn choices_map_to_a_verdict() {

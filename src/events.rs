@@ -73,6 +73,9 @@ pub enum SessionEvent {
     /// The sound that paused the agent had no words: the reply goes on from
     /// where it stopped (resent audio follows; nothing is synthesised twice).
     PlaybackResumed,
+    /// A sound over the agent matched one of the user's fillers: it keeps
+    /// talking (nothing was paused).
+    FillerHeard { text: String, score: f32 },
     /// A recoverable failure (after retries/fallbacks). The session continues.
     Error(String),
     /// A non-fatal notice worth surfacing (e.g. TTS returned no audio).
@@ -127,6 +130,14 @@ pub enum SessionEvent {
     TtsSynthesized { sentence_idx: usize, samples: usize, cached: bool },
     /// `level`: RMS of the chunk (for level meters and waveforms).
     PlaybackQueued { bytes: usize, total_so_far: u64, level: f32 },
+    /// The user said `said` over the answer, which went on, `ago_ms` before
+    /// this event. `heard`: the answer up to that moment, where the
+    /// conversation splits around it — `None` when that point is not exactly
+    /// known (no word timings): the aside then goes after the answer.
+    Aside { said: String, heard: Option<String>, ago_ms: u64 },
+    /// `count` telemetry events were dropped just before this (the consumer
+    /// fell behind): a recording shows exactly where it has a gap.
+    EventsShed { count: u64 },
 }
 
 impl SessionEvent {
@@ -200,6 +211,8 @@ pub struct Events {
     tx: mpsc::Sender<SessionEvent>,
     reserve: usize,
     phase: Arc<Mutex<Phase>>,
+    /// Events dropped since the last one sent (reported as [`SessionEvent::EventsShed`]).
+    shed: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Receiver side, handed to the consumer in `SessionIo`.
@@ -212,6 +225,7 @@ impl Events {
             tx,
             reserve: capacity / 4,
             phase: Arc::new(Mutex::new(Phase::Listening)),
+            shed: Arc::default(),
         };
         (events, rx)
     }
@@ -219,10 +233,18 @@ impl Events {
     /// Send without blocking. Telemetry is shed when less than a quarter of
     /// the buffer is free; lifecycle events use the reserved quarter.
     pub fn emit(&self, ev: SessionEvent) {
+        use std::sync::atomic::Ordering::Relaxed;
         if ev.sheddable() && self.tx.capacity() <= self.reserve {
+            self.shed.fetch_add(1, Relaxed);
             return;
         }
-        let _ = self.tx.try_send(ev);
+        let count = self.shed.swap(0, Relaxed);
+        if count > 0 && self.tx.try_send(SessionEvent::EventsShed { count }).is_err() {
+            self.shed.fetch_add(count, Relaxed);
+        }
+        if self.tx.try_send(ev).is_err() {
+            self.shed.fetch_add(1, Relaxed);
+        }
     }
 
     /// Move to `next` if it is a legal, different phase; emit it once.

@@ -64,6 +64,20 @@ pub fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
+/// Level above which a 30 ms frame counts as voiced (-40 dBFS).
+pub const VOICED_RMS: f32 = 0.01;
+
+/// How long the sound in `pcm` lasts: first to last voiced 30 ms frame, in ms
+/// (quiet before and after does not count; short gaps inside it do).
+pub fn voiced_ms(pcm: &[f32], rate: u32) -> u32 {
+    let frame = (rate as usize * 30 / 1000).max(1);
+    let loud: Vec<usize> = pcm.chunks(frame).enumerate().filter(|(_, f)| rms(f) > VOICED_RMS).map(|(i, _)| i).collect();
+    match (loud.first(), loud.last()) {
+        (Some(a), Some(b)) => ((b - a + 1) * 30) as u32,
+        _ => 0,
+    }
+}
+
 /// Bring a short phrase up to speech loudness: scale it until its RMS is
 /// `target_dbfs`, by at most `max_gain_db` and never past a −1 dBFS peak.
 /// Never makes it quieter. (A TTS may render a hum like "Mm-hmm" 30 dB below

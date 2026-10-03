@@ -26,7 +26,7 @@ pub mod scribe;
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -80,8 +80,31 @@ impl Ctx {
     }
 }
 
+/// A part of VESPER that broke: said aloud ([`Trouble::phrase`], voiced at
+/// session start so it plays even when the TTS is the broken part) and logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trouble {
+    /// STT.
+    Hearing,
+    /// LLM.
+    Brain,
+    /// TTS.
+    VocalCord,
+}
+
+impl Trouble {
+    pub const ALL: [Trouble; 3] = [Trouble::Hearing, Trouble::Brain, Trouble::VocalCord];
+
+    pub fn phrase(self) -> &'static str {
+        match self {
+            Trouble::Hearing => "There is something wrong with my hearing.",
+            Trouble::Brain => "There is something wrong with my brain.",
+            Trouble::VocalCord => "There is something wrong with my vocal cord.",
+        }
+    }
+}
+
 /// Liveness beacon: a stage marks itself busy while it processes one item.
-/// The watchdog restarts a stage that stays busy past `stage_stall_timeout_ms`.
 #[derive(Debug)]
 pub struct Heartbeat {
     origin: Instant,
@@ -101,14 +124,6 @@ impl Heartbeat {
         let now = self.origin.elapsed().as_millis() as u64;
         self.busy_since.store(now.max(1), Ordering::Relaxed);
         Busy(self)
-    }
-
-    /// How long the current item has been running (`None` when idle).
-    pub fn busy_for(&self) -> Option<Duration> {
-        match self.busy_since.load(Ordering::Relaxed) {
-            0 => None,
-            t => Some(self.origin.elapsed().saturating_sub(Duration::from_millis(t))),
-        }
     }
 
     pub fn reset(&self) {

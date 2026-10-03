@@ -19,7 +19,28 @@ pub trait AnswerCheck: Send + Sync + 'static {
 
     /// The assistant's answer was paused mid-way (`heard`: spoken so far,
     /// `unspoken`: the rest) by a sound in which the user said `user_said`
-    /// (empty: no words). `true`: continue the answer where it stopped;
-    /// `false`: drop it and answer what the user said.
-    async fn resume(&self, history: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str) -> anyhow::Result<bool>;
+    /// (empty: no words, and transcribed: spelling may differ): which of the
+    /// user's `fillers` it was, a filler not among them, or no filler (go
+    /// on anyway, or answer anew).
+    async fn resume(&self, history: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str, fillers: &[String]) -> anyhow::Result<Resume>;
+}
+
+/// System 1 on a paused answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resume {
+    /// Go on: the user only acknowledged — filler `fillers[i]` (`Some(i)`,
+    /// however it was transcribed) or one not in the list (`None`). The
+    /// filler bank learns the sound.
+    Filler(Option<usize>),
+    /// Go on, but it was no filler: noise, talk not meant for the assistant,
+    /// or a question the rest of the answer already answers.
+    Continue,
+    /// Drop the answer and answer what the user said.
+    Answer,
+}
+
+impl Resume {
+    pub fn goes_on(self) -> bool {
+        self != Resume::Answer
+    }
 }

@@ -11,6 +11,7 @@ members = [
     "crates/vesper-http",
     "crates/vesper-link",
     "crates/vesper-observe",
+    "crates/vesper-store",
     "crates/vesper-trace",
     "crates/vesperd",
 ]
@@ -84,6 +85,7 @@ rubato = { workspace = true }
 
 # Config (de)serialization — Spec is loadable from TOML
 serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

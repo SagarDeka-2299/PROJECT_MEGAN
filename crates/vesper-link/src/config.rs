@@ -33,8 +33,30 @@ pub struct AppConfig {
     pub llm: LlmTask,
     pub tts: TtsTask,
     pub cache: CacheTask,
+    pub fillers: FillersConfig,
     #[serde(alias = "observe")]
     pub remote: RemoteConfig,
+}
+
+/// The user's fillers ("mm-hmm", "okay"): a sound over the assistant that
+/// sounds like one keeps it talking. The bank starts from `presets`, spoken
+/// in the user's cloned voice when they enroll (needs Fish Audio as the TTS),
+/// and learns the backchannels system 1 lets an answer go on over.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FillersConfig {
+    pub enabled: bool,
+    pub presets: Vec<String>,
+    /// A new filler's starting bar: how close (cosine) a sound must be to its
+    /// center, 0.70–0.90; each filler then learns its own.
+    pub threshold: f32,
+}
+
+impl Default for FillersConfig {
+    fn default() -> Self {
+        let presets = ["Mm-hmm.", "Uh-huh.", "Yeah.", "Okay.", "Right.", "Sure.", "Hmm.", "I see.", "Got it.", "Go on.", "Yes.", "Oh, okay.", "Alright.", "Haan.", "Theek hai."];
+        Self { enabled: true, presets: presets.map(String::from).to_vec(), threshold: 0.80 }
+    }
 }
 
 /// The brain's semantic cache: answers an external agent prepares, looked
@@ -94,6 +116,7 @@ impl Default for AppConfig {
             llm: LlmTask::default(),
             tts: TtsTask::default(),
             cache: CacheTask::default(),
+            fillers: FillersConfig::default(),
             remote: RemoteConfig::default(),
         }
     }
@@ -286,12 +309,16 @@ pub struct TtsTask {
     pub speed: f32,
     /// Rate of the raw PCM the provider returns (OpenAI: 24000).
     pub sample_rate: u32,
+    /// Voice a whole reply over one live session where the provider has one
+    /// (no wait between sentences); `false`, or if it fails: one request per
+    /// sentence.
+    pub live: bool,
     pub fallbacks: Vec<Route>,
 }
 
 impl Default for TtsTask {
     fn default() -> Self {
-        Self { provider: "openai".into(), model: "gpt-4o-mini-tts".into(), voice: "alloy".into(), speed: 1.0, sample_rate: 24_000, fallbacks: vec![] }
+        Self { provider: "openai".into(), model: "gpt-4o-mini-tts".into(), voice: "alloy".into(), speed: 1.0, sample_rate: 24_000, live: true, fallbacks: vec![] }
     }
 }
 

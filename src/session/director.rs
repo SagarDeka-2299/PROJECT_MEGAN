@@ -84,8 +84,8 @@ impl Director {
     }
 
     /// Forget every cached answer.
-    pub fn clear_cache(&self) -> VesperResult<()> {
-        self.cache()?.clear();
+    pub async fn clear_cache(&self) -> VesperResult<()> {
+        self.cache()?.clear().await.map_err(|e| Fault::Session(format!("could not clear the cache: {e:#}")))?;
         self.events.emit(SessionEvent::CacheUpdated { entries: 0 });
         Ok(())
     }

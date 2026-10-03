@@ -63,6 +63,10 @@ use tracing::{info, warn};
 use vesper::audio::i16_bytes_to_f32;
 use vesper::{Director, Observer, Snapshot, Stamped};
 
+/// Answers `GET /api/…` (the path, query included) with JSON; `None`: 404.
+/// Runs off the async threads.
+pub type Api = Arc<dyn Fn(&str) -> Option<serde_json::Value> + Send + Sync>;
+
 /// Fastest snapshot rate per client.
 const SNAPSHOT_EVERY: Duration = Duration::from_millis(100);
 
@@ -76,7 +80,7 @@ enum Frame<'a> {
     Event(&'a Stamped),
     CallEnded,
     Usage { usage: &'a serde_json::Value },
-    /// The enrolled voice: `{"enrolled": bool, "seconds": f32}`.
+    /// The enrolled voice: `{"enrolled": bool, "seconds": f32, "fillers": [...]}`.
     Voice { voice: &'a serde_json::Value },
     Ack { op: &'a str },
     Error { message: String },
@@ -103,6 +107,9 @@ pub enum Request {
     /// Enroll the user's voice from this recording (mono, 16 kHz).
     Enroll { pcm: Vec<f32> },
     ForgetVoice,
+    /// Speak `text` in the user's cloned voice and keep it as a filler.
+    AddFiller { text: String },
+    RemoveFiller { id: u64 },
 }
 
 #[derive(Deserialize)]
@@ -113,6 +120,8 @@ enum HostOp {
     /// `pcm`: base64 of i16 LE mono at 16 kHz.
     Enroll { pcm: String },
     ForgetVoice,
+    AddFiller { text: String },
+    RemoveFiller { id: u64 },
 }
 
 /// The browser's side of a call: its mic in (unbounded — never dropped or
@@ -159,6 +168,7 @@ pub struct Server {
     audio_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>,
     /// Where the enrolled voice's recording is served from (`GET /voice/enroll.wav`).
     voice_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>,
+    api: Arc<std::sync::OnceLock<Api>>,
     requests: Option<mpsc::UnboundedReceiver<Request>>,
     addr: SocketAddr,
     accept: tokio::task::JoinHandle<()>,
@@ -179,21 +189,22 @@ impl Server {
         let voice = watch::Sender::new(None);
         let audio_dir: Arc<std::sync::OnceLock<std::path::PathBuf>> = Arc::default();
         let voice_dir: Arc<std::sync::OnceLock<std::path::PathBuf>> = Arc::default();
+        let api: Arc<std::sync::OnceLock<Api>> = Arc::default();
         let (req_tx, requests) = mpsc::unbounded_channel();
-        let (calls, notes, usages, voices, dir, vdir) = (call.clone(), notices.clone(), usage.clone(), voice.clone(), audio_dir.clone(), voice_dir.clone());
+        let (calls, notes, usages, voices, dir, vdir, apis) = (call.clone(), notices.clone(), usage.clone(), voice.clone(), audio_dir.clone(), voice_dir.clone(), api.clone());
         let accept = tokio::spawn(async move {
             while let Ok((stream, peer)) = listener.accept().await {
                 let client = Client { calls: calls.subscribe(), notices: notes.subscribe(), usage: usages.subscribe(), voice: voices.subscribe(), requests: req_tx.clone(), control };
-                let (dir, vdir) = (dir.clone(), vdir.clone());
+                let (dir, vdir, apis) = (dir.clone(), vdir.clone(), apis.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = route(stream, client, dir, vdir).await {
+                    if let Err(e) = route(stream, client, dir, vdir, apis).await {
                         info!(target: "observe", %peer, "client left: {e:#}");
                     }
                 });
             }
         });
         info!(target: "observe", %addr, control, "🔭 observability server listening");
-        Ok(Self { call, notices, usage, voice, audio_dir, voice_dir, requests: Some(requests), addr, accept })
+        Ok(Self { call, notices, usage, voice, audio_dir, voice_dir, api, requests: Some(requests), addr, accept })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -229,6 +240,11 @@ impl Server {
     /// Serve `GET /voice/enroll.wav` (the enrolled voice's recording) from `dir`.
     pub fn serve_voice(&self, dir: std::path::PathBuf) {
         let _ = self.voice_dir.set(dir);
+    }
+
+    /// Answer `GET /api/…` with `api`.
+    pub fn serve_api(&self, api: Api) {
+        let _ = self.api.set(api);
     }
 
     /// Serve `GET /audio/<call>/<file>.wav` from `dir` (the trace store's audio).
@@ -283,6 +299,8 @@ impl Client {
                 }
             }
             HostOp::ForgetVoice => ("forget_voice", Request::ForgetVoice),
+            HostOp::AddFiller { text } => ("add_filler", Request::AddFiller { text }),
+            HostOp::RemoveFiller { id } => ("remove_filler", Request::RemoveFiller { id }),
         };
         Some(match self.requests.send(req) {
             Ok(()) => text(Frame::Ack { op }),
@@ -314,7 +332,13 @@ async fn notice(rx: &mut broadcast::Receiver<String>) -> String {
 
 /// A WebSocket upgrade goes to [`serve`]; `GET /audio/…` gets a recorded WAV;
 /// anything else is told where the web app is.
-async fn route(mut stream: TcpStream, client: Client, audio_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>, voice_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>) -> anyhow::Result<()> {
+async fn route(
+    mut stream: TcpStream,
+    client: Client,
+    audio_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>,
+    voice_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>,
+    api: Arc<std::sync::OnceLock<Api>>,
+) -> anyhow::Result<()> {
     let mut head = [0u8; 4096];
     let n = stream.peek(&mut head).await?;
     let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
@@ -323,10 +347,22 @@ async fn route(mut stream: TcpStream, client: Client, audio_dir: Arc<std::sync::
     }
     let mut discard = vec![0u8; n];
     stream.read_exact(&mut discard).await?; // the request we peeked
-    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
-    // The enrolled voice changes in place: never cached.
-    let enrolled = (path.split('?').next() == Some("/voice/enroll.wav")).then(|| voice_dir.get().map(|d| d.join("enroll.wav"))).flatten().filter(|p| p.is_file());
-    if let Some(file) = enrolled.or_else(|| audio_file(audio_dir.get(), &path)) {
+    // The request line keeps its case (ids, query); only the headers were lowered.
+    let path = String::from_utf8_lossy(&discard).split_whitespace().nth(1).unwrap_or("/").to_string();
+    if let (true, Some(api)) = (path.starts_with("/api/"), api.get().cloned()) {
+        let (status, body) = match tokio::task::spawn_blocking({ let path = path.clone(); move || api(&path) }).await? {
+            Some(json) => ("200 OK", json.to_string()),
+            None => ("404 Not Found", "null".into()),
+        };
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(reply.as_bytes()).await?;
+        return Ok(stream.shutdown().await?);
+    }
+    // The enrolled voice and its fillers change in place: never cached.
+    if let Some(file) = voice_file(voice_dir.get(), &path).or_else(|| audio_file(audio_dir.get(), &path)) {
         let wav = tokio::fs::read(&file).await?;
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -347,6 +383,19 @@ async fn route(mut stream: TcpStream, client: Client, audio_dir: Arc<std::sync::
 
 fn text(frame: Frame) -> Message {
     Message::text(serde_json::to_string(&frame).unwrap_or_default())
+}
+
+/// `/voice/enroll.wav` or `/voice/fillers/<id>.wav` under `dir`, if that file exists.
+fn voice_file(dir: Option<&std::path::PathBuf>, path: &str) -> Option<std::path::PathBuf> {
+    let path = path.split('?').next()?;
+    let file = match path.strip_prefix("/voice/")? {
+        "enroll.wav" => "enroll.wav".to_string(),
+        rest => {
+            let id = rest.strip_prefix("fillers/")?.strip_suffix(".wav")?;
+            (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit())).then(|| format!("fillers/{id}.wav"))?
+        }
+    };
+    dir.map(|d| d.join(file)).filter(|p| p.is_file())
 }
 
 /// `/audio/<call>/<id>.wav` under `dir`, if that file exists (no escaping it).
@@ -483,7 +532,7 @@ async fn command(director: &Director, control: bool, json: &str) -> Message {
             ("insert_sound", result)
         }
         Command::CacheAnswer { question, answer } => ("cache_answer", director.cache_answer(question, answer).await.map_err(|e| e.to_string())),
-        Command::ClearCache => ("clear_cache", director.clear_cache().map_err(|e| e.to_string())),
+        Command::ClearCache => ("clear_cache", director.clear_cache().await.map_err(|e| e.to_string())),
     };
     match result {
         Ok(()) => text(Frame::Ack { op }),

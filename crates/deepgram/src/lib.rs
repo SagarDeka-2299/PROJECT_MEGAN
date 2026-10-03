@@ -31,8 +31,6 @@ use vesper::traits::SpeechDecoder;
 
 pub const BASE_URL: &str = "https://api.deepgram.com/v1";
 
-/// Longest wait for the live finals after `Finalize` before falling back.
-const FINALIZE_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// Deepgram closes an idle stream after ~10 s without audio or a KeepAlive.
 const KEEPALIVE: Duration = Duration::from_secs(4);
 
@@ -153,8 +151,9 @@ impl DeepgramStt {
         let session = self.session(std::mem::take(&mut *live.fed.lock().unwrap_or_else(|p| p.into_inner())));
         let (tx, rx) = oneshot::channel();
         live.cmd.send(Cmd::Finalize(Some(tx))).ok()?;
-        match tokio::time::timeout(FINALIZE_TIMEOUT, rx).await {
-            Ok(Ok((text, raw))) => {
+        // No deadline: the finals come, or the stream breaks (and drops `tx`).
+        match rx.await {
+            Ok((text, raw)) => {
                 let mut session = session;
                 for msg in &raw {
                     session.message(msg.as_bytes());
@@ -163,8 +162,8 @@ impl DeepgramStt {
                 Some(text)
             }
             _ => {
-                warn!(target: "deepgram", "live stream did not finalize in time — using the pre-recorded API");
-                session.finish(Err(&anyhow::anyhow!("live stream did not finalize in time")));
+                warn!(target: "deepgram", "live stream broke before it finalized — using the pre-recorded API");
+                session.finish(Err(&anyhow::anyhow!("live stream broke before it finalized")));
                 None
             }
         }

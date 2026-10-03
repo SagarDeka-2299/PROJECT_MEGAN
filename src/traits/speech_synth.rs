@@ -1,6 +1,10 @@
 //! # `traits::speech_synth` — SpeechSynth (TTS interface)
 //!
-//! **SpeechSynth** converts one sentence of text into spoken audio.
+//! **SpeechSynth** converts one sentence of text into spoken audio — and,
+//! when the provider can, voices a whole reply live ([`LiveSpeech`]): text in
+//! sentence by sentence as the LLM writes it, one continuous audio stream out
+//! (no wait between sentences). Without a live mode, or when it fails, the
+//! pipeline voices the reply one request per sentence.
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -45,6 +49,34 @@ pub trait SpeechSynth: Send + Sync + 'static {
     fn free_form_tags(&self) -> bool {
         false
     }
+
+    /// Open a live session for one reply: its audio goes to `out` as it is
+    /// made (without word timings), and `out` closes when the session ends.
+    /// `None` (the default): no live mode — one request per sentence.
+    async fn live(&self, out: mpsc::Sender<Voiced>) -> anyhow::Result<Option<Box<dyn LiveSpeech>>> {
+        drop(out);
+        Ok(None)
+    }
+
+    /// Its live mode takes text token by token: the reply goes to it as the
+    /// LLM writes it, not sentence by sentence (it is told to speak at each
+    /// sentence's end).
+    fn streams_text(&self) -> bool {
+        false
+    }
+}
+
+/// A reply being voiced live (see [`SpeechSynth::live`]).
+#[async_trait]
+pub trait LiveSpeech: Send {
+    /// More text, exactly as written (a token, or a sentence), after what was
+    /// sent before; the provider may wait for more before it speaks.
+    async fn say(&mut self, text: &str) -> anyhow::Result<()>;
+    /// Speak what was sent so far now (e.g. at the end of a sentence).
+    async fn flush(&mut self) -> anyhow::Result<()>;
+    /// No more text: the rest of the audio follows, then the stream closes.
+    /// An error: the session failed (some of the text may be unvoiced).
+    async fn finish(self: Box<Self>) -> anyhow::Result<()>;
 }
 
 /// One streamed piece of a sentence's speech.

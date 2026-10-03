@@ -33,6 +33,9 @@ pub enum Cmd {
     ForgetVoice(Reply),
     /// The voiceprint work finished (the actor's own follow-up).
     Enrolled(anyhow::Result<(PathBuf, f32)>, Reply),
+    /// Speak this in the user's cloned voice and keep it as a filler.
+    AddFiller(String),
+    RemoveFiller(u64),
 }
 
 /// How an enrollment went.
@@ -80,13 +83,16 @@ pub struct Backbone {
     cmds: mpsc::UnboundedSender<Cmd>,
     pub updates: broadcast::Sender<Update>,
     pub live: watch::Receiver<Option<Live>>,
+    /// The user's fillers (see [`crate::fillers::list`]).
+    pub fillers: watch::Receiver<serde_json::Value>,
 }
 
 impl Backbone {
     /// Load the config at `path` (defaults if it fails, and never save over it)
     /// and the history, and start the actor. `traces`: where every provider
     /// call of every call is recorded (`None`: nowhere).
-    pub fn spawn(path: PathBuf, traces: Option<Arc<vesper_trace::Store>>) -> Self {
+    /// `vectors`: the vector store every call shares.
+    pub fn spawn(path: PathBuf, traces: Option<Arc<vesper_trace::Store>>, vectors: Option<Arc<vesper_store::Store>>) -> Self {
         let (config, config_error) = match AppConfig::load(&path) {
             Ok(c) => (c, None),
             Err(e) => {
@@ -99,9 +105,17 @@ impl Backbone {
         let (cmds, rx) = mpsc::unbounded_channel();
         let (updates, _) = broadcast::channel(64);
         let (live_tx, live) = watch::channel(None);
-        let actor = Actor { path, config, config_error, store, history, traces, updates: updates.clone(), live: live_tx, starting: None, call: None, me: cmds.clone() };
+        let (fillers_tx, fillers) = watch::channel(serde_json::json!([]));
+        refresh_fillers(&vectors, &fillers_tx);
+        // An enrolled voice whose bank has no presets yet (enrolled before fillers existed).
+        if let Some(v) = &vectors {
+            if !config.vad.voiceprint.trim().is_empty() && config_error.is_none() {
+                presets(config.clone(), v.clone(), true, fillers_tx.clone());
+            }
+        }
+        let actor = Actor { path, config, config_error, store, history, traces, vectors, fillers: fillers_tx, updates: updates.clone(), live: live_tx, starting: None, call: None, me: cmds.clone() };
         tokio::spawn(actor.run(rx));
-        Self { cmds, updates, live }
+        Self { cmds, updates, live, fillers }
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -133,6 +147,11 @@ struct Running {
     handle: SessionHandle,
     record: Arc<Mutex<CallRecord>>,
     tracer: Tracer,
+    /// The call's clock, its events so far (each is traced, in order), and
+    /// the state after the last one (JSON, what the next diff is against).
+    started: std::time::Instant,
+    events: u64,
+    state: serde_json::Value,
 }
 
 struct Actor {
@@ -142,12 +161,40 @@ struct Actor {
     store: Option<HistoryStore>,
     history: Vec<CallRecord>,
     traces: Option<Arc<vesper_trace::Store>>,
+    vectors: Option<Arc<vesper_store::Store>>,
+    fillers: watch::Sender<serde_json::Value>,
     updates: broadcast::Sender<Update>,
     live: watch::Sender<Option<Live>>,
     starting: Option<Starting>,
     call: Option<Running>,
     /// For the actor's own follow-ups (blocking work reports back here).
     me: mpsc::UnboundedSender<Cmd>,
+}
+
+/// Speak the preset fillers in the user's cloned voice, in the background
+/// (`only_if_missing`: unless the bank has them already).
+fn presets(config: AppConfig, vectors: Arc<vesper_store::Store>, only_if_missing: bool, list: watch::Sender<serde_json::Value>) {
+    tokio::spawn(async move {
+        let store = vectors.scoped(crate::factory::USER);
+        if only_if_missing && crate::fillers::has_presets(&store).await {
+            return;
+        }
+        if let Err(e) = crate::fillers::make_presets(&config, store).await {
+            warn!(target: "vesperd", "preset fillers not made: {e:#}");
+        }
+        refresh_fillers(&Some(vectors), &list);
+    });
+}
+
+/// Re-read the user's fillers into `list` (in the background).
+fn refresh_fillers(vectors: &Option<Arc<vesper_store::Store>>, list: &watch::Sender<serde_json::Value>) {
+    let (Some(vectors), list) = (vectors.clone(), list.clone()) else { return };
+    tokio::spawn(async move {
+        match crate::fillers::list(&vectors.scoped(crate::factory::USER)).await {
+            Ok(fillers) => drop(list.send_replace(fillers)),
+            Err(e) => warn!(target: "vesperd", "could not list the fillers: {e:#}"),
+        }
+    });
 }
 
 /// Where enrollment keeps the recording and the voiceprint.
@@ -213,6 +260,8 @@ impl Actor {
             Cmd::EndCall => self.end(None),
             Cmd::Shutdown(_) => unreachable!("handled in run"),
             Cmd::Enroll(pcm, reply) => self.enroll(pcm, reply),
+            Cmd::AddFiller(text) => self.filler(Some(text), None),
+            Cmd::RemoveFiller(id) => self.filler(None, Some(id)),
             Cmd::EnrollFromMic(seconds, reply) => {
                 if self.call.is_some() || self.starting.is_some() {
                     let _ = reply.send(Err("End the call first: it is using the mic".into()));
@@ -234,6 +283,9 @@ impl Actor {
                 if let Ok(voice) = &result {
                     info!(target: "vesperd", seconds = voice.seconds, "✅ voice enrolled — the voice gate is the VAD from the next call");
                     self.update(Update::Voice(voice.clone()));
+                    if let Some(v) = &self.vectors {
+                        presets(self.config.clone(), v.clone(), false, self.fillers.clone()); // a new voice: new presets
+                    }
                 }
                 let _ = reply.send(result);
             }
@@ -289,8 +341,11 @@ impl Actor {
         // Loading backends and opening devices block: keep them off the actor.
         let rt = tokio::runtime::Handle::current();
         let session_tracer = tracer.clone();
+        let vectors = self.vectors.clone();
+        // The whole call as one recording, next to its provider audio (served at /audio/<call>/call.wav).
+        let recording = self.traces.is_some().then(|| vesper_link::local::socket_path().with_file_name("trace-audio").join(call_id.to_string()).join("call.wav"));
         tokio::task::spawn_blocking(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(session_runtime::build_session(&cfg, audio, session_tracer))));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(session_runtime::build_session(&cfg, audio, session_tracer, vectors, recording))));
             let result = outcome.unwrap_or_else(|p| {
                 let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-string panic".into());
                 Err(anyhow::anyhow!("panic during backend init: {msg}"))
@@ -336,14 +391,27 @@ impl Actor {
             call_id,
         };
         info!(target: "vesperd", ?origin, %call_id, "📞 call live");
-        self.call = Some(Running { handle, record, tracer });
+        self.call = Some(Running { handle, record, tracer, started: std::time::Instant::now(), events: 0, state: serde_json::Value::Null });
         self.live.send_replace(Some(live));
     }
 
     fn on_event(&mut self, ev: SessionEvent) {
-        let Some(run) = &self.call else { return };
+        let Some(run) = &mut self.call else { return };
         run.handle.flush_on(&ev);
-        run.record.lock().unwrap_or_else(|p| p.into_inner()).apply(&ev);
+        {
+            let mut record = run.record.lock().unwrap_or_else(|p| p.into_inner());
+            record.apply(&ev);
+            // Every event, in order, with what it changed; the whole state at the
+            // first event and every phase change (any moment rebuilds from those).
+            run.events += 1;
+            let snap = record.snapshot();
+            let state = serde_json::to_value(snap).unwrap_or_default();
+            let changed = vesper_trace::diff(&run.state, &state);
+            let keyframe = run.events == 1 || matches!(ev, SessionEvent::State(_));
+            let stage = serde_json::to_value(snap.phase).ok().and_then(|p| p.as_str().map(str::to_string)).unwrap_or_default();
+            run.tracer.event(run.events, run.started.elapsed().as_millis() as u64, snap.counters.turns, &stage, &ev, changed.as_ref(), keyframe.then_some(&state));
+            run.state = state;
+        }
         if let SessionEvent::Fatal(e) = ev {
             self.end(Some(format!("Call ended: {e}")));
         }
@@ -351,8 +419,33 @@ impl Actor {
 
     fn end(&mut self, reason: Option<String>) {
         if let Some(run) = self.finish(reason) {
-            tokio::spawn(run.handle.end()); // graceful teardown off the actor
+            let (vectors, list) = (self.vectors.clone(), self.fillers.clone());
+            tokio::spawn(async move {
+                run.handle.end().await; // graceful teardown off the actor
+                refresh_fillers(&vectors, &list); // what the call learned
+            });
         }
+    }
+
+    /// Add (`text`, spoken in the user's cloned voice) or remove (`id`) a
+    /// filler in the background; a failure reaches the doors as a notice.
+    fn filler(&self, text: Option<String>, id: Option<u64>) {
+        let Some(vectors) = self.vectors.clone() else {
+            return self.update(Update::Failed("No vector store: fillers are off".into()));
+        };
+        let (config, list, updates) = (self.config.clone(), self.fillers.clone(), self.updates.clone());
+        tokio::spawn(async move {
+            let store = vectors.scoped(crate::factory::USER);
+            let done = match (&text, id) {
+                (Some(text), _) => crate::fillers::add_spoken(&config, store, text).await.map_err(|e| format!("Filler “{text}” not added: {e:#}")),
+                (None, Some(id)) => crate::fillers::remove(&store, id).await.map_err(|e| format!("Filler not removed: {e:#}")),
+                (None, None) => Ok(()),
+            };
+            if let Err(message) = done {
+                let _ = updates.send(Update::Failed(message));
+            }
+            refresh_fillers(&Some(vectors), &list);
+        });
     }
 
     /// Stop the call (or cancel its start), save it and tell everyone; the

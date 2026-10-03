@@ -69,6 +69,12 @@ gate_floor_dbfs = -45.0             # frames quieter than this are not voice
 gate_threshold = 0.36               # similarity to your voiceprint that counts as you (people nearby scored ≤ 0.35)
 gate_threshold_over_assistant = 0.2 # …while VESPER speaks: your voice mixed with its own scores lower (0.21–0.35)
 
+[fillers]                           # your fillers keep VESPER talking (no pause, no barge-in)
+enabled = true
+presets = ["Mm-hmm.", "Uh-huh.", "Yeah.", "Okay.", "Right.", "Sure.", "Hmm.", "I see.", "Got it.", "Go on.", "Yes.", "Oh, okay.", "Alright.", "Haan.", "Theek hai."]
+                                    # spoken in your cloned voice when you enroll (Fish Audio TTS); learned ones are added
+threshold = 0.80                    # a new filler's starting bar: how close (cosine, 0.70–0.90) a sound must be to its center
+
 [stt]                               # POST /audio/transcriptions
 provider = "openai"
 model = "whisper-1"                 # groq: whisper-large-v3-turbo
@@ -113,6 +119,7 @@ model = "gpt-4o-mini-tts"
 voice = "alloy"
 speed = 1.0
 sample_rate = 24000                 # rate of the PCM the provider returns
+live = true                         # one live session per reply where the provider has one (Fish); else per sentence
 fallbacks = []                      # entries may set their own `voice`
 
 [cache]                             # the brain's semantic cache (POST /embeddings)
@@ -130,7 +137,6 @@ head_compact_turns = 8
 compose_budget_tokens = 3000
 recall_top_k = 3
 summary_target_chars = 600
-summary_timeout_ms = 60000
 channel_capacity = 128
 
 # ── Pipeline (vesper::Spec) ──────────────────────────────────────────────────
@@ -160,12 +166,6 @@ audio_out_queue_capacity = 16
 output_queue_capacity = 64
 event_queue_capacity = 4096
 
-vad_timeout_ms = 250
-stt_timeout_ms = 10000
-llm_first_token_timeout_ms = 10000
-llm_stall_timeout_ms = 5000
-tts_timeout_ms = 10000
-judge_timeout_ms = 1500
 embed_timeout_ms = 1000             # semantic cache lookup; slower = a miss
 semantic_cache_threshold = 0.5      # cosine for a cached answer to reach system 1 (as-is or as context)
 retry_attempts = 1
@@ -173,11 +173,7 @@ retry_backoff_ms = 150
 provider_cooldown_ms = 30000
 
 resume_after_noise = true           # sound over the agent pauses it; no words in it → resume where it stopped
-barge_in_hold_ms = 2500             # longest pause awaiting that verdict before it counts as a barge-in
 resume_rewind_ms = 1000            # a resumed reply restarts this far before the cut (0: exactly at the cut)
-bargein_teardown_timeout_ms = 2000
-stage_stall_timeout_ms = 60000
-watchdog_interval_ms = 1000
 max_stage_restarts = 3
 stage_restart_window_ms = 60000
 max_consecutive_failures = 3

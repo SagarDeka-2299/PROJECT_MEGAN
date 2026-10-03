@@ -28,8 +28,8 @@
 //! against what the user said — continue it (release the hold; a backchannel
 //! like "uh-huh" is not a new query) or drop it for a new answer (confirm the
 //! barge-in). Without system 1, or if it fails: no words → continue, words →
-//! new answer. An STT failure, or no verdict within `barge_in_hold_ms`,
-//! counts as a barge-in.
+//! new answer. The pause waits for that verdict however long it takes; an STT
+//! failure counts as a barge-in (and VESPER says its hearing is broken).
 
 use std::sync::{Arc, Mutex};
 
@@ -41,9 +41,10 @@ use crate::context::ContextEngine;
 use crate::events::{GatePath, SessionEvent};
 use crate::resilience::{Check, Judge, Stt};
 use crate::stages::ledger::Ledger;
+use crate::stages::oracle::Aside;
 use crate::stages::pulse::Speech;
-use crate::stages::{Ctx, Heartbeat, Shared};
-use crate::traits::TurnVerdict;
+use crate::stages::{Ctx, Heartbeat, Shared, Trouble};
+use crate::traits::{FillerBank, Resume, TurnVerdict};
 
 /// The shared single-slot user query.
 pub type QuerySlot = Arc<Mutex<Option<String>>>;
@@ -62,7 +63,9 @@ pub struct ScribeIo {
     /// System 1's phrases (filler, nudge, repair), for the Oracle to say.
     pub phrases: mpsc::Sender<String>,
     /// Words over a paused answer that goes on: the Oracle keeps them for the history.
-    pub asides: mpsc::UnboundedSender<String>,
+    pub asides: mpsc::UnboundedSender<Aside>,
+    /// The user's fillers: a short backchannel that let the answer go on is learned.
+    pub fillers: Option<Arc<dyn FillerBank>>,
     /// The answer being delivered, and system 1 to weigh it when paused.
     pub on_air: OnAir,
     pub check: Arc<Check>,
@@ -83,7 +86,6 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
         }
     };
 
-    let hold_max = std::time::Duration::from_millis(spec.barge_in_hold_ms);
     let confirm = |why: &str| {
         if ctx.halt.confirm() {
             info!(target: "scribe", "⚡ barge-in ({why})");
@@ -132,10 +134,6 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
                 }
                 Err(_) => hearing = None, // the provider is gone
             },
-
-            _ = tokio::time::sleep_until(ctx.halt.held_at().unwrap_or_else(tokio::time::Instant::now) + hold_max), if ctx.halt.is_held() => {
-                confirm("no verdict in time");
-            }
 
             _ = tokio::time::sleep_until(filler_at.as_ref().map_or_else(tokio::time::Instant::now, |f| f.0)), if filler_at.is_some() => {
                 let Some((_, phrase, query)) = filler_at.take() else { continue };
@@ -207,22 +205,64 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
             },
 
             seg = seg_rx.recv() => {
-                let Some(Speech { pcm, end_of_turn }) = seg else { break };
+                let Some(Speech { pcm, end_of_turn, filler, checked }) = seg else { break };
+                // What the filler bank learns from: the cut it checked.
+                let clip = checked.unwrap_or_else(|| pcm.clone());
+                // A filler the bank matched over the agent: it goes on talking,
+                // and what was said is kept in the conversation — once the words
+                // confirm it was a filler.
+                let mut heard = None;
+                if let Some(m) = filler {
+                    let said = stt.transcribe(&pcm).await.ok().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                    let known = match (&said, &io.fillers) {
+                        (Some(s), Some(bank)) => bank.confirm(&m, &clip, s).await.unwrap_or_else(|e| {
+                            warn!(target: "scribe", "filler check failed: {e:#}");
+                            true
+                        }),
+                        _ => true, // no words: nothing to correct
+                    };
+                    if known {
+                        let said = said.unwrap_or(m.text);
+                        info!(target: "scribe", %said, "🫧 filler kept in the conversation");
+                        // Said when the sound began.
+                        let dur = std::time::Duration::from_secs_f64(pcm.len() as f64 / spec.input_sample_rate_hz.max(1) as f64);
+                        let at = tokio::time::Instant::now().checked_sub(dur).unwrap_or_else(tokio::time::Instant::now);
+                        aside(&ctx, &io, said, at);
+                        continue;
+                    }
+                    // Words, not a filler: pause now, and system 1 decides as for any sound over the agent.
+                    warn!(target: "scribe", said = said.as_deref().unwrap_or(""), matched = %m.text, "🫧 sounded like a filler, but the words are not — pausing");
+                    if ctx.halt.hold() {
+                        ctx.events.emit(SessionEvent::PlaybackHeld);
+                    }
+                    heard = Some(Ok(said));
+                }
                 if !pcm.is_empty() {
                     let _busy = hb.busy();
-                    ctx.events.emit(SessionEvent::AsrBusy(true));
-                    let result = stt.transcribe(&pcm).await;
-                    ctx.events.emit(SessionEvent::AsrBusy(false));
+                    let result = match heard {
+                        Some(said) => said,
+                        None => {
+                            ctx.events.emit(SessionEvent::AsrBusy(true));
+                            let result = stt.transcribe(&pcm).await;
+                            ctx.events.emit(SessionEvent::AsrBusy(false));
+                            result
+                        }
+                    };
 
                     // Paused mid-answer: system 1 says whether to go on with it.
                     if let (true, Ok(said)) = (ctx.halt.is_held(), &result) {
                         let said = said.as_deref().unwrap_or("").trim().to_string();
-                        if go_on(&ctx, &io, &context, &said).await {
+                        let (verdict, phrase) = go_on(&ctx, &io, &context, &said).await;
+                        let at = ctx.halt.held_at().unwrap_or_else(tokio::time::Instant::now);
+                        if verdict.goes_on() {
                             if ctx.halt.release() {
                                 info!(target: "scribe", %said, "▶️ system 1: continue the paused answer");
                             }
                             if !said.is_empty() {
-                                let _ = io.asides.send(said); // not a new query, but it was said
+                                if matches!(verdict, Resume::Filler(_)) {
+                                    learn_filler(&io, &clip, &said, phrase);
+                                }
+                                aside(&ctx, &io, said, at); // not a new query, but it was said
                             }
                             if end_of_turn {
                                 fire(GatePath::Slow);
@@ -260,7 +300,8 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
                         }
                         Err(e) => {
                             confirm("STT failed");
-                            ctx.turn_failed(&format!("STT: {e:#}"));
+                            ctx.turn_failed(&format!("{} (STT: {e:#})", Trouble::Hearing.phrase()));
+                            let _ = io.phrases.try_send(Trouble::Hearing.phrase().to_string());
                         }
                     }
                 }
@@ -300,20 +341,59 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
 }
 
 /// Should the paused answer go on, given what the user said during the pause?
-/// System 1 decides from the conversation and the answer's heard / unspoken
-/// parts; without a verdict, only a sound without words lets it go on.
-async fn go_on(ctx: &Ctx, io: &ScribeIo, context: &ContextEngine, said: &str) -> bool {
+/// System 1 decides from the conversation, the answer's heard / unspoken
+/// parts and the user's fillers (which one it was: its id); without a
+/// verdict, only a sound without words lets it go on.
+async fn go_on(ctx: &Ctx, io: &ScribeIo, context: &ContextEngine, said: &str) -> (Resume, Option<u64>) {
+    // No system 1 to ask: go on over a sound without words, never learning it.
+    let fallback = if said.is_empty() { Resume::Continue } else { Resume::Answer };
     let ledger = io.on_air.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    let (Some(ledger), Some(cut)) = (ledger, ctx.halt.held_at()) else { return said.is_empty() };
+    let (Some(ledger), Some(cut)) = (ledger, ctx.halt.held_at()) else { return (fallback, None) };
     let (heard, unspoken) = ledger.split_at(cut);
     let history = context.history().await;
-    match io.check.resume(&history, &heard, &unspoken, said).await {
+    let phrases = match &io.fillers {
+        Some(bank) => bank.phrases().await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let names: Vec<String> = phrases.iter().map(|(_, text)| text.clone()).collect();
+    match io.check.resume(&history, &heard, &unspoken, said, &names).await {
         Some(verdict) => {
-            info!(target: "scribe", %said, go_on = verdict, "🧭 system 1 on the paused answer");
-            verdict
+            let phrase = match verdict {
+                Resume::Filler(Some(i)) => phrases.get(i).map(|(id, _)| *id),
+                _ => None,
+            };
+            let filler = phrase.and_then(|id| phrases.iter().find(|(p, _)| *p == id)).map(|(_, t)| t.as_str()).unwrap_or("");
+            info!(target: "scribe", %said, ?verdict, filler, "🧭 system 1 on the paused answer");
+            (verdict, phrase)
         }
-        None => said.is_empty(),
+        None => (fallback, None),
     }
+}
+
+/// The user said `said` at `at` over the answer, which went on: the
+/// conversation splits after what had been heard by then (the history, and
+/// the transcript by the event) — when that is exactly known; otherwise the
+/// aside goes after the answer, and the event keeps when it was said.
+/// Counted now: later resumes move the timings.
+fn aside(ctx: &Ctx, io: &ScribeIo, said: String, at: tokio::time::Instant) {
+    let ledger = io.on_air.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let heard = ledger.filter(|l| l.exact_at(at)).map(|l| l.split_at(at).0);
+    let words = heard.as_ref().map_or(usize::MAX, |h| h.split_whitespace().count());
+    let ago_ms = at.elapsed().as_millis() as u64;
+    ctx.events.emit(SessionEvent::Aside { said: said.clone(), heard, ago_ms });
+    let _ = io.asides.send(Aside { said, heard: words });
+}
+
+/// A filler system 1 named (`phrase`, or a new one) the answer went on over:
+/// the bank learns the sound.
+fn learn_filler(io: &ScribeIo, pcm: &[f32], said: &str, phrase: Option<u64>) {
+    let Some(bank) = io.fillers.clone() else { return };
+    let (pcm, said) = (pcm.to_vec(), said.to_string());
+    tokio::spawn(async move {
+        if let Err(e) = bank.learn(&pcm, &said, phrase).await {
+            warn!(target: "scribe", %said, "could not learn the filler: {e:#}");
+        }
+    });
 }
 
 /// The words made no sense: drop them (they are not a query) and ask the
@@ -436,15 +516,16 @@ mod tests {
             brain: brain.clone(),
             phrases: text_tx,
             asides: mpsc::unbounded_channel().0,
+            fillers: None,
             on_air: Arc::default(),
-            check: Arc::new(crate::resilience::Check::new(None, &spec)),
+            check: Arc::new(crate::resilience::Check::new(None)),
         };
         let slot = io.slot.clone();
         let stt = Arc::new(Stt::new(vec![Arc::new(asr)], &spec, events));
         let context = ContextEngine::spawn(ContextConfig::default(), Arc::new(EchoLlm)).unwrap();
-        let h = tokio::spawn(scribe_loop(ctx.clone(), Arc::default(), io, stt, Judge::new(judge, &spec), context));
+        let h = tokio::spawn(scribe_loop(ctx.clone(), Arc::default(), io, stt, Judge::new(judge), context));
         for &end_of_turn in segments {
-            seg_tx.send(Speech { pcm: vec![0.1; 160], end_of_turn }).unwrap();
+            seg_tx.send(Speech { pcm: vec![0.1; 160], end_of_turn, filler: None, checked: None }).unwrap();
         }
         let fired = tokio::time::timeout(watch, brain.notified()).await.is_ok();
         let mut said = Vec::new();
@@ -565,19 +646,102 @@ mod tests {
             brain: brain.clone(),
             phrases: mpsc::channel(8).0,
             asides: mpsc::unbounded_channel().0,
+            fillers: None,
             on_air: Arc::default(),
-            check: Arc::new(crate::resilience::Check::new(None, &spec)),
+            check: Arc::new(crate::resilience::Check::new(None)),
         };
         let slot = io.slot.clone();
         let stt = Arc::new(Stt::new(vec![Arc::new(Fixed(Some("tell me what you need, done")))], &spec, events));
         let context = ContextEngine::spawn(ContextConfig::default(), Arc::new(EchoLlm)).unwrap();
-        let h = tokio::spawn(scribe_loop(ctx.clone(), Arc::default(), io, stt, Judge::new(Some(Arc::new(SlowDone)), &spec), context));
-        seg_tx.send(Speech { pcm: vec![0.1; 160], end_of_turn: true }).unwrap();
+        let h = tokio::spawn(scribe_loop(ctx.clone(), Arc::default(), io, stt, Judge::new(Some(Arc::new(SlowDone))), context));
+        seg_tx.send(Speech { pcm: vec![0.1; 160], end_of_turn: true, filler: None, checked: None }).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await; // transcribed, the ruling on its way
         let mut q = slot.lock().unwrap();
         *q = Some(format!("I am your maker. {}", q.take().unwrap())); // the Oracle restores the false start
         drop(q);
         assert!(tokio::time::timeout(Duration::from_millis(500), brain.notified()).await.is_ok(), "the merged query ends the turn");
+        ctx.halt.decommission();
+        h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_matched_filler_is_kept_in_the_conversation_not_asked() {
+        let spec = Arc::new(Spec::default());
+        let (events, _rx) = Events::channel(256);
+        let ctx = Ctx::new(spec.clone(), Arc::new(Halt::new()), events.clone());
+        ctx.halt.begin_turn();
+        let (seg_tx, seg_rx) = mpsc::unbounded_channel();
+        let (aside_tx, mut aside_rx) = mpsc::unbounded_channel();
+        let io = ScribeIo {
+            seg_rx: shared(seg_rx),
+            slot: Arc::default(),
+            unsent: watch::channel(false).1,
+            brain: Arc::new(Notify::new()),
+            phrases: mpsc::channel(8).0,
+            asides: aside_tx,
+            fillers: None,
+            on_air: Arc::default(),
+            check: Arc::new(crate::resilience::Check::new(None)),
+        };
+        let slot = io.slot.clone();
+        let stt = Arc::new(Stt::new(vec![Arc::new(Fixed(Some("okay")))], &spec, events));
+        let context = ContextEngine::spawn(ContextConfig::default(), Arc::new(EchoLlm)).unwrap();
+        let h = tokio::spawn(scribe_loop(ctx.clone(), Arc::default(), io, stt, Judge::new(None), context));
+        seg_tx.send(Speech { pcm: vec![0.1; 160], end_of_turn: false, filler: Some(crate::traits::FillerMatch { id: 1, text: "Okay.".into(), score: 0.8 }), checked: None }).unwrap();
+        let said = tokio::time::timeout(Duration::from_millis(500), aside_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(said.said, "okay", "what was said is kept, as an aside");
+        assert!(slot.lock().unwrap().is_none(), "never a new query");
+        assert!(ctx.halt.is_turn_active() && !ctx.halt.is_held(), "the agent goes on");
+        ctx.halt.decommission();
+        h.await.unwrap();
+    }
+
+    /// A bank whose every match turns out, by its words, to be no filler.
+    struct NoFiller;
+    #[async_trait::async_trait]
+    impl FillerBank for NoFiller {
+        async fn matches(&self, _: &[f32]) -> anyhow::Result<Option<crate::traits::FillerMatch>> {
+            Ok(None)
+        }
+        async fn phrases(&self) -> anyhow::Result<Vec<(u64, String)>> {
+            Ok(vec![(1, "okay".into())])
+        }
+        async fn learn(&self, _: &[f32], _: &str, _: Option<u64>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn confirm(&self, _: &crate::traits::FillerMatch, _: &[f32], _: &str) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_match_whose_words_are_no_filler_is_a_barge_in_after_all() {
+        let spec = Arc::new(Spec::default());
+        let (events, _rx) = Events::channel(256);
+        let ctx = Ctx::new(spec.clone(), Arc::new(Halt::new()), events.clone());
+        ctx.halt.begin_turn();
+        let (seg_tx, seg_rx) = mpsc::unbounded_channel();
+        let (aside_tx, mut aside_rx) = mpsc::unbounded_channel();
+        let io = ScribeIo {
+            seg_rx: shared(seg_rx),
+            slot: Arc::default(),
+            unsent: watch::channel(false).1,
+            brain: Arc::new(Notify::new()),
+            phrases: mpsc::channel(8).0,
+            asides: aside_tx,
+            fillers: Some(Arc::new(NoFiller)),
+            on_air: Arc::default(),
+            check: Arc::new(crate::resilience::Check::new(None)),
+        };
+        let slot = io.slot.clone();
+        let stt = Arc::new(Stt::new(vec![Arc::new(Fixed(Some("what time is it")))], &spec, events));
+        let context = ContextEngine::spawn(ContextConfig::default(), Arc::new(EchoLlm)).unwrap();
+        let h = tokio::spawn(scribe_loop(ctx.clone(), Arc::default(), io, stt, Judge::new(None), context));
+        seg_tx.send(Speech { pcm: vec![0.1; 160], end_of_turn: false, filler: Some(crate::traits::FillerMatch { id: 1, text: "Okay.".into(), score: 0.8 }), checked: None }).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(aside_rx.try_recv().is_err(), "not kept as a filler");
+        assert!(!ctx.halt.is_turn_active(), "words over the agent, no system 1 to say go on: a barge-in");
+        assert_eq!(slot.lock().unwrap().as_deref(), Some("what time is it"), "and the next query");
         ctx.halt.decommission();
         h.await.unwrap();
     }

@@ -73,19 +73,7 @@ pub struct Spec {
     /// is shed first when the consumer falls behind; lifecycle events are kept.
     pub event_queue_capacity: usize,
 
-    // ── Resilience (per-call deadlines, retries, failover) ────────────────
-    /// Deadline for one VAD call.
-    pub vad_timeout_ms: u64,
-    /// Deadline for one ASR call.
-    pub stt_timeout_ms: u64,
-    /// Deadline from request to first LLM token.
-    pub llm_first_token_timeout_ms: u64,
-    /// Longest silence between two LLM tokens before the stream is failed.
-    pub llm_stall_timeout_ms: u64,
-    /// Deadline for one TTS call.
-    pub tts_timeout_ms: u64,
-    /// Deadline for one turn-judge call.
-    pub judge_timeout_ms: u64,
+    // ── Resilience (retries, failover; no deadlines but the cache's) ──────
     /// Embedding call deadline (semantic cache); a slow lookup is a miss.
     pub embed_timeout_ms: u64,
     /// Cosine similarity at which a cached answer becomes a candidate for
@@ -103,20 +91,11 @@ pub struct Spec {
     /// words → the barge-in stands; nothing (a cough, a door, music) → the
     /// reply resumes where it stopped. `false`: any sound cancels at once.
     pub resume_after_noise: bool,
-    /// Longest a pause may wait for that verdict before it counts as a real
-    /// barge-in.
-    pub barge_in_hold_ms: u64,
     /// A resumed reply starts this far before the cut, so the listener
     /// catches the thread again (0: exactly at the cut).
     pub resume_rewind_ms: u64,
 
     // ── Supervision ───────────────────────────────────────────────────────
-    /// Longest a cancelled turn may take to tear down after a barge-in.
-    pub bargein_teardown_timeout_ms: u64,
-    /// Longest a stage may stay busy on one item before the watchdog restarts it.
-    pub stage_stall_timeout_ms: u64,
-    /// Watchdog scan interval.
-    pub watchdog_interval_ms: u64,
     /// Restarts allowed per stage within `stage_restart_window_ms`.
     pub max_stage_restarts: u32,
     pub stage_restart_window_ms: u64,
@@ -153,12 +132,6 @@ impl Default for Spec {
             output_queue_capacity: 64,
             event_queue_capacity: 4_096,
 
-            vad_timeout_ms: 250,
-            stt_timeout_ms: 10_000,
-            llm_first_token_timeout_ms: 10_000,
-            llm_stall_timeout_ms: 5_000,
-            tts_timeout_ms: 10_000,
-            judge_timeout_ms: 1_500,
             embed_timeout_ms: 1_000,
             semantic_cache_threshold: 0.5,
             retry_attempts: 1,
@@ -166,11 +139,7 @@ impl Default for Spec {
             provider_cooldown_ms: 30_000,
 
             resume_after_noise: true,
-            barge_in_hold_ms: 2_500,
             resume_rewind_ms: 1_000,
-            bargein_teardown_timeout_ms: 2_000,
-            stage_stall_timeout_ms: 60_000,
-            watchdog_interval_ms: 1_000,
             max_stage_restarts: 3,
             stage_restart_window_ms: 60_000,
             max_consecutive_failures: 3,
@@ -235,43 +204,16 @@ impl Spec {
         {
             return bad("queue capacities must be > 0 (event_queue_capacity >= 64)");
         }
-        let deadlines = [
-            self.vad_timeout_ms,
-            self.stt_timeout_ms,
-            self.llm_first_token_timeout_ms,
-            self.llm_stall_timeout_ms,
-            self.tts_timeout_ms,
-            self.judge_timeout_ms,
-            self.embed_timeout_ms,
-            self.bargein_teardown_timeout_ms,
-            self.watchdog_interval_ms,
-            self.stage_restart_window_ms,
-        ];
-        if deadlines.contains(&0) {
-            return bad("timeouts and intervals must be > 0");
+        if self.embed_timeout_ms == 0 || self.stage_restart_window_ms == 0 {
+            return bad("embed_timeout_ms and stage_restart_window_ms must be > 0");
         }
         if !(self.semantic_cache_threshold > 0.0 && self.semantic_cache_threshold <= 1.0) {
             return bad("semantic_cache_threshold must be in (0, 1]");
-        }
-        if self.stage_stall_timeout_ms <= self.longest_call_ms() {
-            return bad(
-                "stage_stall_timeout_ms must exceed the longest guarded call \
-                 ((retry_attempts+1) × the largest per-call timeout)",
-            );
         }
         if self.max_consecutive_failures == 0 {
             return bad("max_consecutive_failures must be > 0");
         }
         Ok(())
-    }
-
-    /// Worst-case time one provider call may legitimately take, retries included.
-    fn longest_call_ms(&self) -> u64 {
-        let per_call = [self.stt_timeout_ms, self.tts_timeout_ms, self.llm_first_token_timeout_ms]
-            .into_iter()
-            .max()
-            .unwrap_or(0);
-        (per_call + self.retry_backoff_ms) * (self.retry_attempts as u64 + 1)
     }
 }
 
@@ -291,8 +233,7 @@ mod tests {
             Spec { text_queue_capacity: 0, ..Spec::default() },
             Spec { output_queue_capacity: 0, ..Spec::default() },
             Spec { str_accumulator_min_len: 200, ..Spec::default() },
-            Spec { stt_timeout_ms: 0, ..Spec::default() },
-            Spec { stage_stall_timeout_ms: 1_000, ..Spec::default() },
+            Spec { embed_timeout_ms: 0, ..Spec::default() },
         ] {
             assert!(broken.validate().is_err(), "{broken:?}");
         }

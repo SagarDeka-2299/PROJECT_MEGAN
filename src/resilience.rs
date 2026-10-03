@@ -1,10 +1,12 @@
-//! # `resilience` — deadlines, retries and provider failover
+//! # `resilience` — retries and provider failover
 //!
 //! Every backend call the cascade makes goes through this module, so the
-//! stages stay free of timeout/retry plumbing:
+//! stages stay free of retry plumbing:
 //!
-//! - **Deadline** — each call is bounded by its `Spec` timeout; an expiry is a
-//!   transient failure. Nothing can hang a stage.
+//! - **No deadlines** — a call takes as long as it takes (local models and
+//!   providers alike); stages are joined by queues, so a slow one only makes
+//!   its queue longer. The one deadline left is the semantic cache lookup
+//!   ([`deadline`]): a slow lookup is just a miss.
 //! - **Retry** — transient failures ([`crate::error::is_transient`]) are retried
 //!   `retry_attempts` times with a constant short backoff (fine for real time).
 //!   Permanent failures are never retried.
@@ -28,14 +30,13 @@ use crate::config::Spec;
 use crate::error::{is_transient, transient};
 use crate::events::{Events, SessionEvent};
 use crate::traits::{
-    AnswerCheck, ChatPrompt, SpeechDecoder, SpeechSynth, ThinkingEngine, TokenStream, TurnJudge, TurnVerdict,
+    AnswerCheck, ChatPrompt, LiveSpeech, SpeechDecoder, SpeechSynth, ThinkingEngine, TokenStream, TurnJudge, TurnVerdict,
     VoiceActivation, Voiced, Word,
 };
 
-/// Deadline + retry budget for one kind of call.
+/// Retry budget for one kind of call.
 #[derive(Debug, Clone, Copy)]
 pub struct CallPolicy {
-    pub timeout: Duration,
     pub retries: u32,
     pub backoff: Duration,
 }
@@ -52,7 +53,7 @@ pub async fn deadline<T>(
     }
 }
 
-/// Run `call` with the policy's deadline, retrying transient failures.
+/// Run `call`, retrying transient failures.
 pub async fn attempt<T, F, Fut>(policy: CallPolicy, what: &str, mut call: F) -> anyhow::Result<T>
 where
     F: FnMut() -> Fut,
@@ -60,7 +61,7 @@ where
 {
     let mut tries = 0;
     loop {
-        match deadline(policy.timeout, what, call()).await {
+        match call().await {
             Ok(v) => return Ok(v),
             Err(e) if is_transient(&e) && tries < policy.retries => {
                 tries += 1;
@@ -154,7 +155,7 @@ pub struct Stt {
 
 impl Stt {
     pub fn new(providers: Vec<Arc<dyn SpeechDecoder>>, spec: &Spec, events: Events) -> Self {
-        Self { chain: Chain::new("stt", providers, Spec::ms(spec.provider_cooldown_ms), events), policy: policy(spec, spec.stt_timeout_ms) }
+        Self { chain: Chain::new("stt", providers, Spec::ms(spec.provider_cooldown_ms), events), policy: policy(spec) }
     }
 
     pub async fn transcribe(&self, pcm: &[f32]) -> anyhow::Result<Option<String>> {
@@ -237,7 +238,7 @@ impl Tts {
     pub fn new(providers: Vec<Arc<dyn SpeechSynth>>, spec: &Spec, events: Events) -> Self {
         Self {
             chain: Chain::new("tts", providers, Spec::ms(spec.provider_cooldown_ms), events),
-            policy: policy(spec, spec.tts_timeout_ms),
+            policy: policy(spec),
             phrases: Mutex::default(),
         }
     }
@@ -283,8 +284,7 @@ impl Tts {
         Ok(())
     }
 
-    /// One provider's stream of `text` to `out`; every piece must arrive
-    /// within the call deadline (a stall guard). Returns the whole audio and
+    /// One provider's stream of `text` to `out`. Returns the whole audio and
     /// its last word timings.
     async fn stream_once(&self, p: &Arc<dyn SpeechSynth>, text: &str, out: &mpsc::Sender<Speech>, sent: &std::sync::atomic::AtomicBool) -> anyhow::Result<(Vec<f32>, Vec<Word>)> {
         let rate = p.sample_rate_hz();
@@ -304,10 +304,9 @@ impl Tts {
                     }
                     return r.map(|()| (whole, timings));
                 }
-                piece = tokio::time::timeout(self.policy.timeout, rx.recv()) => match piece {
-                    Ok(Some(piece)) => piece,
-                    Ok(None) => unreachable!("the sender lives in this frame"),
-                    Err(_) => return Err(transient(anyhow::anyhow!("tts: no audio for {:?}", self.policy.timeout))),
+                piece = rx.recv() => match piece {
+                    Some(piece) => piece,
+                    None => unreachable!("the sender lives in this frame"),
                 },
             };
             sent.store(true, Ordering::Relaxed);
@@ -319,6 +318,32 @@ impl Tts {
                 return Ok((whole, timings)); // the listener is gone (barge-in)
             }
         }
+    }
+
+    /// A live session for one reply on the first provider that has one,
+    /// with its audio rate; its audio goes to `out`. `None`: no provider has
+    /// one, or opening failed — the reply is voiced sentence by sentence.
+    pub async fn live(&self, out: &mpsc::Sender<Voiced>) -> Option<(Box<dyn LiveSpeech>, u32)> {
+        for p in &self.chain.providers {
+            match p.live(out.clone()).await {
+                Ok(Some(session)) => return Some((session, p.sample_rate_hz())),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(target: "chorus", "live TTS did not open — voicing sentence by sentence: {e:#}"),
+            }
+        }
+        None
+    }
+
+    /// The primary voice takes a reply token by token (see
+    /// [`SpeechSynth::streams_text`]).
+    pub fn streams_text(&self) -> bool {
+        self.chain.providers.first().is_some_and(|p| p.streams_text())
+    }
+
+    /// `text` from the phrase cache only (no provider call), if it is there.
+    pub fn cached(&self, text: &str) -> Option<Speech> {
+        let (pcm, rate, words) = self.phrases.lock().unwrap_or_else(|p| p.into_inner()).get(text.trim())?;
+        Some(Speech { pcm: pcm.to_vec(), rate, cached: true, words: words.to_vec() })
     }
 
     /// Speech for `text`: from the phrase cache when this exact text was
@@ -342,20 +367,17 @@ impl Tts {
     }
 }
 
-/// LLM with a first-token deadline, retries and failover before the first
-/// token, and an inter-token stall deadline afterwards.
+/// LLM with retries and failover before the first token.
 pub struct Llm {
     chain: Chain<dyn ThinkingEngine>,
     policy: CallPolicy,
-    stall: Duration,
 }
 
 impl Llm {
     pub fn new(providers: Vec<Arc<dyn ThinkingEngine>>, spec: &Spec, events: Events) -> Self {
         Self {
             chain: Chain::new("llm", providers, Spec::ms(spec.provider_cooldown_ms), events),
-            policy: policy(spec, spec.llm_first_token_timeout_ms),
-            stall: Spec::ms(spec.llm_stall_timeout_ms),
+            policy: policy(spec),
         }
     }
 
@@ -377,28 +399,19 @@ impl Llm {
                 .await
             })
             .await?;
-        let stall = self.stall;
-        let tail = futures::stream::unfold(Some(rest), move |state| async move {
-            let mut s = state?;
-            match tokio::time::timeout(stall, s.next()).await {
-                Ok(Some(item)) => Some((item, Some(s))),
-                Ok(None) => None,
-                Err(_) => Some((Err(transient(anyhow::anyhow!("llm stream stalled for {stall:?}"))), None)),
-            }
-        });
-        Ok(Box::pin(futures::stream::iter(first.map(Ok)).chain(tail)))
+        Ok(Box::pin(futures::stream::iter(first.map(Ok)).chain(rest)))
     }
 }
 
-/// VAD with a per-call deadline (single provider; a VAD must be local).
+/// The VAD (single provider; a VAD must be local: no deadline, the mic
+/// queues before it).
 pub struct Vad {
     inner: Arc<dyn VoiceActivation>,
-    timeout: Duration,
 }
 
 impl Vad {
-    pub fn new(inner: Arc<dyn VoiceActivation>, spec: &Spec) -> Self {
-        Self { inner, timeout: Spec::ms(spec.vad_timeout_ms) }
+    pub fn new(inner: Arc<dyn VoiceActivation>) -> Self {
+        Self { inner }
     }
 
     pub fn lag_ms(&self) -> u32 {
@@ -410,21 +423,42 @@ impl Vad {
     }
 
     pub async fn filter(&self, chunk: &[f32]) -> anyhow::Result<Vec<(Vec<f32>, bool)>> {
-        deadline(self.timeout, "vad", self.inner.filter(chunk)).await
+        self.inner.filter(chunk).await
     }
 }
 
-/// The optional turn judge with a per-call deadline. A slow or failing judge
-/// can never wedge a turn: the silence timer always remains.
+/// Attempts per system 1 call. System 1 has no time limit (the turn waits
+/// for its verdict); only temporary errors (network, 408/429/5xx, a garbled
+/// reply) are asked again. A permanent one (bad key, bad request, a choice
+/// it does not offer) or the last failure: the caller does what it does
+/// without a system 1.
+const SYSTEM1_TRIES: u32 = 3;
+
+async fn system1<T, Fut>(what: &str, mut call: impl FnMut() -> Fut) -> anyhow::Result<T>
+where
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let mut attempt = 1;
+    loop {
+        match call().await {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt < SYSTEM1_TRIES && is_transient(&e) => tracing::warn!(target: "system1", attempt, "{what} failed, asking again: {e:#}"),
+            Err(e) => return Err(e.context(format!("{what} failed (try {attempt})"))),
+        }
+        attempt += 1;
+    }
+}
+
+/// The optional turn judge (system 1). Failing it is the same as not having
+/// it: the silence timer ends the turn.
 #[derive(Clone)]
 pub struct Judge {
     inner: Option<Arc<dyn TurnJudge>>,
-    timeout: Duration,
 }
 
 impl Judge {
-    pub fn new(inner: Option<Arc<dyn TurnJudge>>, spec: &Spec) -> Self {
-        Self { inner, timeout: Spec::ms(spec.judge_timeout_ms) }
+    pub fn new(inner: Option<Arc<dyn TurnJudge>>) -> Self {
+        Self { inner }
     }
 
     pub fn armed(&self) -> bool {
@@ -437,38 +471,37 @@ impl Judge {
 
     pub async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict> {
         let judge = self.inner.as_ref().ok_or_else(|| anyhow::anyhow!("no turn judge"))?;
-        deadline(self.timeout, "turn judge", judge.judge(history, user_said)).await
+        system1("turn judge", || judge.judge(history, user_said)).await
     }
 }
 
-fn policy(spec: &Spec, timeout_ms: u64) -> CallPolicy {
+fn policy(spec: &Spec) -> CallPolicy {
     CallPolicy {
-        timeout: Spec::ms(timeout_ms),
         retries: spec.retry_attempts,
         backoff: Spec::ms(spec.retry_backoff_ms),
     }
 }
 
-/// System 1's verdict on a cached answer, bounded by `judge_timeout_ms`.
-/// No checker, a failure or a timeout all mean "as context" (the safe way).
+/// System 1's checks on a cached answer and on a paused one. Failing them
+/// is the same as not having them: a cached answer is only context, and a
+/// paused answer goes on only over a sound without words.
 pub struct Check {
     inner: Option<Arc<dyn AnswerCheck>>,
-    timeout: Duration,
 }
 
 impl Check {
-    pub fn new(inner: Option<Arc<dyn AnswerCheck>>, spec: &Spec) -> Self {
-        Self { inner, timeout: Spec::ms(spec.judge_timeout_ms) }
+    pub fn new(inner: Option<Arc<dyn AnswerCheck>>) -> Self {
+        Self { inner }
     }
 
-    /// System 1 on a paused answer: `Some(continue?)`, or `None` without a
-    /// system 1 or when it failed / was too slow (the caller decides then).
-    pub async fn resume(&self, history: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str) -> Option<bool> {
+    /// System 1 on a paused answer, or `None` without one or when it failed
+    /// (the caller decides then).
+    pub async fn resume(&self, history: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str, fillers: &[String]) -> Option<crate::traits::Resume> {
         let check = self.inner.as_ref()?;
-        match deadline(self.timeout, "resume check", check.resume(history, heard, unspoken, user_said)).await {
+        match system1("resume check", || check.resume(history, heard, unspoken, user_said, fillers)).await {
             Ok(go_on) => Some(go_on),
             Err(e) => {
-                tracing::warn!(target: "scribe", "resume check failed: {e:#}");
+                tracing::warn!(target: "scribe", "resume check gave up: {e:#}");
                 None
             }
         }
@@ -476,7 +509,7 @@ impl Check {
 
     pub async fn fits(&self, history: &ChatPrompt, user_said: &str, question: &str, answer: &str) -> bool {
         let Some(check) = &self.inner else { return false };
-        match deadline(self.timeout, "answer check", check.fits(history, user_said, question, answer)).await {
+        match system1("answer check", || check.fits(history, user_said, question, answer)).await {
             Ok(fits) => fits,
             Err(e) => {
                 tracing::warn!(target: "oracle", "answer check failed: {e:#}");
@@ -493,7 +526,7 @@ mod tests {
     use std::sync::atomic::AtomicU32;
 
     fn spec() -> Spec {
-        Spec { stt_timeout_ms: 50, retry_backoff_ms: 1, llm_first_token_timeout_ms: 50, llm_stall_timeout_ms: 50, ..Spec::default() }
+        Spec { retry_backoff_ms: 1, ..Spec::default() }
     }
 
     struct Flaky {
@@ -511,14 +544,6 @@ mod tests {
                 return Err(if self.permanent { e } else { transient(e) });
             }
             Ok(Some("ok".into()))
-        }
-    }
-
-    struct Hang;
-    #[async_trait]
-    impl SpeechDecoder for Hang {
-        async fn transcribe(&self, _: &[f32]) -> anyhow::Result<Option<String>> {
-            std::future::pending().await
         }
     }
 
@@ -547,33 +572,6 @@ mod tests {
         // The failed primary is now cooling down → the secondary is tried first.
         stt.transcribe(&[]).await.unwrap();
         assert_eq!(a.calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn hung_provider_times_out_then_fails_over() {
-        let (ev, _rx) = Events::channel(64);
-        let stt = Stt::new(vec![Arc::new(Hang), flaky(0, false)], &spec(), ev);
-        let r = tokio::time::timeout(Duration::from_secs(2), stt.transcribe(&[])).await;
-        assert_eq!(r.expect("deadline not enforced").unwrap().as_deref(), Some("ok"));
-    }
-
-    struct StallingLlm;
-    #[async_trait]
-    impl ThinkingEngine for StallingLlm {
-        async fn generate(&self, _: &ChatPrompt) -> anyhow::Result<TokenStream> {
-            let s = futures::stream::iter([Ok("hi ".to_string())]).chain(futures::stream::pending());
-            Ok(Box::pin(s))
-        }
-    }
-
-    #[tokio::test]
-    async fn llm_stall_ends_stream_with_error() {
-        let (ev, _rx) = Events::channel(64);
-        let llm = Llm::new(vec![Arc::new(StallingLlm)], &spec(), ev);
-        let items: Vec<_> = llm.generate(&ChatPrompt::default()).await.unwrap().collect().await;
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].as_deref().unwrap(), "hi ");
-        assert!(items[1].as_ref().is_err_and(is_transient));
     }
 
     struct Counting(AtomicU32);
@@ -608,5 +606,20 @@ mod tests {
         c.put("b", &minute, 1_000, &[]);
         c.put("c", &minute, 1_000, &[]); // 180 s > 120 s budget: "a" goes
         assert!(c.get("a").is_none() && c.get("b").is_some() && c.get("c").is_some());
+    }
+
+    #[tokio::test]
+    async fn system1_is_asked_again_only_after_a_temporary_error() {
+        let calls = AtomicU32::new(0);
+        let flaky = || async { if calls.fetch_add(1, Ordering::SeqCst) < 2 { Err(transient(anyhow::anyhow!("503"))) } else { Ok(7) } };
+        assert_eq!(system1("t", flaky).await.unwrap(), 7, "the third try answers");
+        let calls = AtomicU32::new(0);
+        let down = || async { calls.fetch_add(1, Ordering::SeqCst); Err::<u8, _>(transient(anyhow::anyhow!("503"))) };
+        assert!(system1("t", down).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), SYSTEM1_TRIES);
+        let calls = AtomicU32::new(0);
+        let bad_key = || async { calls.fetch_add(1, Ordering::SeqCst); Err::<u8, _>(anyhow::anyhow!("401")) };
+        assert!(system1("t", bad_key).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a permanent error is not asked again");
     }
 }

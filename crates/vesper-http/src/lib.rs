@@ -35,7 +35,7 @@ pub struct Http {
 impl Http {
     /// Calls are recorded into `tracer` (use `Tracer::off()` to record nothing).
     pub fn new(tracer: Tracer) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()?;
+        let client = reqwest::Client::builder().build()?;
         Ok(Self { client, tracer })
     }
 
@@ -329,6 +329,16 @@ impl Session {
     /// One message received, as it arrived.
     pub fn message(&mut self, bytes: &[u8]) {
         self.span.chunk(bytes);
+    }
+
+    /// Audio received (i16 LE mono); pieces append.
+    pub fn audio_out(&mut self, pcm: &[u8], rate: u32) {
+        self.span.audio_out(pcm, rate);
+    }
+
+    /// Usage known for the exchange (e.g. characters synthesised).
+    pub fn usage(&mut self, usage: Usage) {
+        self.span.usage(usage);
     }
 
     /// The exchange's result; the session is recorded.

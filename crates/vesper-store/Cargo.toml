@@ -1,0 +1,19 @@
+[package]
+name        = "vesper-store"
+version     = "0.1.0"
+edition     = "2021"
+rust-version.workspace = true
+description = "VESPER's application vector store: turbovec (TurboQuant) indexes over SQLite"
+license     = "MIT"
+
+[dependencies]
+vesper      = { path = "../.." }
+turbovec    = "1.0"
+rusqlite    = { version = "0.32", features = ["bundled"] }
+serde_json  = { workspace = true }
+async-trait = { workspace = true }
+anyhow      = { workspace = true }
+tracing     = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

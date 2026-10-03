@@ -9,7 +9,7 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use vesper::{InsertKind, SessionEvent};
+use vesper::{InsertKind, Phase, SessionEvent};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,6 +28,24 @@ pub struct TranscriptEntry {
     /// The user barged in on this reply (the text is what was generated).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
+    /// Said over a reply that went on (the reply continues after it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aside: bool,
+    /// An aside whose place in the reply is not exactly known: shown after
+    /// the reply (its time, `from_ms`, says when it was said).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub floating: bool,
+    /// When it was heard, in ms from the call's start (and its recording's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_ms: Option<u64>,
+}
+
+impl TranscriptEntry {
+    fn new(speaker: Speaker, text: String) -> Self {
+        Self { at: Utc::now(), speaker, text, interrupted: false, aside: false, floating: false, from_ms: None, to_ms: None }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,7 +58,17 @@ pub struct CallRecord {
     pub llm_backend: String,
     pub vad_backend: String,
     pub transcript: Vec<TranscriptEntry>,
+    /// Each answered turn's latency (ms), in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub latencies: Vec<vesper::observe::Latency>,
+    /// The call as the web app sees it, for [`Self::latencies`].
+    #[serde(skip)]
+    seen: vesper::Snapshot,
+    /// When the user began speaking (the next user line starts there).
+    #[serde(skip)]
+    hearing_from: Option<u64>,
 }
+
 
 impl CallRecord {
     pub fn new(stt: String, tts: String, llm: String, vad: String) -> Self {
@@ -58,30 +86,80 @@ impl CallRecord {
             llm_backend: llm,
             vad_backend: vad,
             transcript: Vec::new(),
+            latencies: Vec::new(),
+            seen: vesper::Snapshot::default(),
+            hearing_from: None,
         }
     }
 
     pub fn push(&mut self, speaker: Speaker, text: String) {
-        self.transcript.push(TranscriptEntry { at: Utc::now(), speaker, text, interrupted: false });
+        self.transcript.push(TranscriptEntry::new(speaker, text));
     }
 
-    /// Append one transcribed speech segment: segments of one turn (split at
-    /// pauses) read as one line.
-    pub fn push_user_segment(&mut self, text: &str) {
+    /// The reply being delivered: the last line that is not a floating aside,
+    /// if it is the assistant's.
+    fn reply(&mut self) -> Option<&mut TranscriptEntry> {
+        self.transcript.iter_mut().rev().find(|e| !e.floating).filter(|e| matches!(e.speaker, Speaker::Assistant))
+    }
+
+    /// Append one transcribed speech segment (`t_ms` into the call): segments
+    /// of one turn (split at pauses) read as one line.
+    pub fn push_user_segment(&mut self, text: &str, t_ms: u64) {
+        let from = self.hearing_from.take().unwrap_or(t_ms);
         match self.transcript.last_mut() {
-            Some(last) if matches!(last.speaker, Speaker::User) => {
+            Some(last) if matches!(last.speaker, Speaker::User) && !last.aside => {
                 last.text.push(' ');
                 last.text.push_str(text.trim());
+                last.to_ms = Some(t_ms);
             }
-            _ => self.push(Speaker::User, text.trim().to_string()),
+            _ => self.transcript.push(TranscriptEntry { from_ms: Some(from), to_ms: Some(t_ms), ..TranscriptEntry::new(Speaker::User, text.trim().to_string()) }),
         }
     }
 
     /// The user barged in: mark the reply in progress (if any) as cut off.
     pub fn mark_interrupted(&mut self) {
-        if let Some(last) = self.transcript.last_mut().filter(|e| matches!(e.speaker, Speaker::Assistant)) {
+        if let Some(last) = self.reply() {
             last.interrupted = true;
         }
+    }
+
+    /// The user said `said` over the reply, which went on, at `t_ms` into the
+    /// call: the reply splits after the words heard by then (`heard`) — or,
+    /// not exactly known (`None`), the aside floats after the reply.
+    pub fn aside(&mut self, said: &str, heard: Option<&str>, t_ms: u64) {
+        let entry = TranscriptEntry { aside: true, from_ms: Some(t_ms), to_ms: Some(t_ms), ..TranscriptEntry::new(Speaker::User, said.to_string()) };
+        let Some(heard) = heard else {
+            self.transcript.push(TranscriptEntry { floating: true, ..entry });
+            return;
+        };
+        let at = self.transcript.len();
+        // `heard` counts from the reply's start: the reply's earlier pieces (split
+        // off by earlier asides) are behind the last one.
+        let start = self.transcript.iter().rposition(|e| matches!(e.speaker, Speaker::User) && !e.aside).map_or(0, |i| i + 1);
+        let before: usize = self.transcript[start..at.saturating_sub(1)].iter().filter(|e| matches!(e.speaker, Speaker::Assistant)).map(|e| e.text.split_whitespace().count()).sum();
+        let n = heard.split_whitespace().count().saturating_sub(before);
+        if let Some(last) = self.transcript.last_mut().filter(|e| matches!(e.speaker, Speaker::Assistant)) {
+            let words: Vec<&str> = last.text.split_whitespace().collect();
+            if n == 0 {
+                // Before any of this piece was heard: the aside comes first.
+                self.transcript.insert(at - 1, entry);
+                return;
+            }
+            if n <= words.len() {
+                let rest = words[n..].join(" ");
+                last.text = words[..n].join(" ");
+                let was_to = last.to_ms.take();
+                if last.from_ms.is_some() {
+                    last.to_ms = Some(t_ms);
+                }
+                self.transcript.push(entry);
+                if !rest.is_empty() {
+                    self.transcript.push(TranscriptEntry { from_ms: Some(t_ms), to_ms: was_to, ..TranscriptEntry::new(Speaker::Assistant, rest) });
+                }
+                return;
+            }
+        }
+        self.transcript.push(entry);
     }
 
     /// Append one assistant sentence to the current reply. The LLM is streamed
@@ -94,24 +172,56 @@ impl CallRecord {
         if sentence.is_empty() {
             return;
         }
-        match self.transcript.last_mut() {
-            Some(last) if matches!(last.speaker, Speaker::Assistant) => {
+        match self.reply() {
+            Some(last) => {
                 if !last.text.is_empty() {
                     last.text.push(' ');
                 }
                 last.text.push_str(sentence);
             }
-            _ => self.push(Speaker::Assistant, sentence.to_string()),
+            None => self.push(Speaker::Assistant, sentence.to_string()),
         }
     }
 
     /// Fold one session event into the transcript (the daemon to save it,
     /// the TUI to show it).
     pub fn apply(&mut self, ev: &SessionEvent) {
+        let t_ms = (Utc::now() - self.started_at).num_milliseconds().max(0);
+        // A turn's latency is complete at its first reply audio.
+        let answered = self.seen.latency.response.is_some();
+        self.seen.apply(t_ms as u64, ev);
+        if !answered && self.seen.latency.response.is_some() {
+            self.latencies.push(self.seen.latency.clone());
+        }
+        let t_ms = t_ms as u64;
         match ev {
-            SessionEvent::UserTranscript(t) => self.push_user_segment(t),
+            // When each line was heard, for the recording's timeline.
+            SessionEvent::State(Phase::HearingUser) => {
+                self.hearing_from.get_or_insert(t_ms);
+            }
+            SessionEvent::State(Phase::Speaking) => {
+                self.hearing_from = None; // a sound that was no line of its own
+                if let Some(r) = self.reply().filter(|r| r.from_ms.is_none()) {
+                    r.from_ms = Some(t_ms);
+                }
+            }
+            SessionEvent::State(Phase::Listening) => {
+                if let Some(r) = self.reply().filter(|r| r.from_ms.is_some() && r.to_ms.is_none()) {
+                    r.to_ms = Some(t_ms);
+                }
+            }
+            SessionEvent::UserTranscript(t) => self.push_user_segment(t, t_ms),
             SessionEvent::AssistantSentence(s) => self.push_assistant_sentence(s),
-            SessionEvent::BargeIn => self.mark_interrupted(),
+            SessionEvent::BargeIn => {
+                if let Some(r) = self.reply().filter(|r| r.from_ms.is_some() && r.to_ms.is_none()) {
+                    r.to_ms = Some(t_ms);
+                }
+                self.mark_interrupted();
+            }
+            SessionEvent::Aside { said, heard, ago_ms } => {
+                self.hearing_from = None;
+                self.aside(said, heard.as_deref(), t_ms.saturating_sub(*ago_ms));
+            }
             // The external agent's moves read as lines of their own.
             SessionEvent::InsertStarted { kind, text } => self.push(Speaker::Agent, match kind {
                 InsertKind::Event => format!("event · {text}"),
@@ -121,6 +231,11 @@ impl CallRecord {
             SessionEvent::AgentInterrupt => self.push(Speaker::Agent, "interrupt".into()),
             _ => {}
         }
+    }
+
+    /// The session state after the events applied so far.
+    pub fn snapshot(&self) -> &vesper::Snapshot {
+        &self.seen
     }
 
     pub fn duration_secs(&self) -> i64 {
@@ -188,6 +303,11 @@ impl HistoryStore {
         Ok(out)
     }
 
+    /// Call `id`'s record, if it was saved.
+    pub fn get(&self, id: Uuid) -> Option<CallRecord> {
+        serde_json::from_slice(&fs::read(self.root.join(format!("{id}.json"))).ok()?).ok()
+    }
+
     pub fn delete(&self, id: Uuid) -> anyhow::Result<()> {
         let path = self.root.join(format!("{id}.json"));
         if path.exists() { fs::remove_file(&path)?; }
@@ -198,6 +318,60 @@ impl HistoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vesper::{GatePath, Phase};
+
+    #[test]
+    fn an_aside_splits_the_reply_where_it_was_said() {
+        let mut rec = CallRecord::new("stt".into(), "tts".into(), "llm".into(), "vad".into());
+        rec.apply(&SessionEvent::UserTranscript("tell me about cats".into()));
+        rec.apply(&SessionEvent::AssistantSentence("Cats are small carnivores.".into()));
+        rec.apply(&SessionEvent::AssistantSentence("They sleep a lot.".into()));
+        rec.apply(&SessionEvent::Aside { said: "Okay.".into(), heard: Some("Cats are small".into()), ago_ms: 0 });
+        rec.apply(&SessionEvent::Aside { said: "Haan.".into(), heard: Some("Cats are small carnivores. They sleep".into()), ago_ms: 0 });
+        rec.apply(&SessionEvent::AssistantSentence("And purr.".into()));
+        let lines: Vec<(&str, &str)> = rec.transcript.iter().map(|e| (match e.speaker { Speaker::User => "user", _ => "vesper" }, e.text.as_str())).collect();
+        assert_eq!(lines, [("user", "tell me about cats"), ("vesper", "Cats are small"), ("user", "Okay."), ("vesper", "carnivores. They sleep"), ("user", "Haan."), ("vesper", "a lot. And purr.")]);
+    }
+
+    #[test]
+    fn an_aside_without_an_exact_place_floats_after_the_reply_with_its_time() {
+        let mut rec = CallRecord::new("stt".into(), "tts".into(), "llm".into(), "vad".into());
+        rec.apply(&SessionEvent::UserTranscript("tell me about cats".into()));
+        rec.apply(&SessionEvent::AssistantSentence("Cats are small carnivores.".into()));
+        rec.apply(&SessionEvent::State(Phase::Speaking));
+        rec.apply(&SessionEvent::Aside { said: "Okay.".into(), heard: None, ago_ms: 0 });
+        rec.apply(&SessionEvent::AssistantSentence("They sleep a lot.".into()));
+        rec.apply(&SessionEvent::State(Phase::Listening));
+        let lines: Vec<(&str, bool)> = rec.transcript.iter().map(|e| (e.text.as_str(), e.floating)).collect();
+        assert_eq!(lines, [("tell me about cats", false), ("Cats are small carnivores. They sleep a lot.", false), ("Okay.", true)], "the reply stays whole");
+        let reply = &rec.transcript[1];
+        assert!(reply.from_ms.is_some() && reply.to_ms.is_some(), "the reply knows when it was heard");
+        assert!(rec.transcript[2].from_ms.is_some(), "the aside knows when it was said");
+    }
+
+    #[test]
+    fn a_call_keeps_each_turns_latency() {
+        let mut rec = CallRecord::new("stt".into(), "tts".into(), "llm".into(), "vad".into());
+        let queued = || SessionEvent::PlaybackQueued { bytes: 2, total_so_far: 2, level: 0.1 };
+        for _ in 0..2 {
+            for ev in [
+                SessionEvent::VadFrame { is_speech: true, rms: 0.2 },
+                SessionEvent::VadFrame { is_speech: false, rms: 0.0 },
+                SessionEvent::UserTranscript("hello".into()),
+                SessionEvent::GateFired { path: GatePath::Fast },
+                SessionEvent::State(Phase::Speaking),
+                queued(),
+                queued(),
+            ] {
+                rec.apply(&ev);
+            }
+        }
+        assert_eq!(rec.latencies.len(), 2, "one latency per answered turn");
+        assert!(rec.latencies.iter().all(|l| l.response.is_some() && l.first_audio.is_some()));
+        assert_eq!(rec.snapshot().counters.turns, 2);
+        let back: CallRecord = serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+        assert_eq!(back.latencies.len(), 2);
+    }
 
     /// A reply streamed as several sentences must collapse into ONE assistant
     /// line, and a new user turn must start a fresh assistant line next time.

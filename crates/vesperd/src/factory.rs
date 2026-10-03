@@ -21,7 +21,10 @@ pub struct Built {
 /// Build every backend (no network I/O happens here).
 /// `http` is the transport every provider call of this session goes through
 /// (it records them); each backend gets a clone.
-pub fn build(cfg: &AppConfig, http: &Http) -> anyhow::Result<Built> {
+/// Whose view of the shared store a call gets (one user for now).
+pub const USER: &str = "default";
+
+pub fn build(cfg: &AppConfig, http: &Http, vectors: Option<&Arc<vesper_store::Store>>) -> anyhow::Result<Built> {
     cfg.validate()?;
     let stt = routes(&cfg.stt.provider, &cfg.stt.model, &cfg.stt.fallbacks)
         .map(|(p, m, _)| build_stt(http, cfg, p, m))
@@ -44,7 +47,15 @@ pub fn build(cfg: &AppConfig, http: &Http) -> anyhow::Result<Built> {
         Some((judge, check)) => (Some(judge), Some(check)),
         None => (None, None),
     };
-    Ok(Built { summarizer, backends: Backends { vad: build_vad(cfg)?, stt, llm, tts, turn_judge, embedder, answer_check } })
+    let store = vectors.map(|s| s.scoped(USER));
+    let fillers: Option<Arc<dyn vesper::traits::FillerBank>> = match &store {
+        Some(store) if cfg.fillers.enabled => crate::fillers::Fillers::new(store.clone(), cfg.fillers.threshold)
+            .map(|f| Arc::new(f) as _)
+            .map_err(|e| tracing::warn!(target: "vesperd", "no filler bank this call: {e:#}"))
+            .ok(),
+        _ => None,
+    };
+    Ok(Built { summarizer, backends: Backends { vad: build_vad(cfg)?, stt, llm, tts, turn_judge, embedder, answer_check, store, fillers } })
 }
 
 /// Primary then fallbacks as `(provider, model, voice override)`.
@@ -52,18 +63,24 @@ fn routes<'a>(provider: &'a str, model: &'a str, fallbacks: &'a [Route]) -> impl
     std::iter::once((provider, model, "")).chain(fallbacks.iter().map(|f| (f.provider.as_str(), f.model.as_str(), f.voice.as_str())))
 }
 
+/// The voice gate's settings, with an enrolled user.
+fn gate(cfg: &AppConfig) -> Option<vad_gate::GateConfig> {
+    let v = &cfg.vad;
+    (!v.voiceprint.trim().is_empty()).then(|| vad_gate::GateConfig {
+        voiceprint: v.voiceprint.clone(),
+        model: v.gate_model.clone(),
+        floor_dbfs: v.gate_floor_dbfs,
+        threshold: v.gate_threshold,
+        threshold_over_assistant: v.gate_threshold_over_assistant,
+        num_threads: v.num_threads.max(2),
+    })
+}
+
 fn build_vad(cfg: &AppConfig) -> anyhow::Result<Arc<dyn VoiceActivation>> {
     let v = &cfg.vad;
-    if !v.voiceprint.trim().is_empty() {
+    if let Some(g) = gate(cfg) {
         // An enrolled user: only their voice (CAM++) counts as speech.
-        return Ok(Arc::new(vad_gate::VoiceGate::new(&vad_gate::GateConfig {
-            voiceprint: v.voiceprint.clone(),
-            model: v.gate_model.clone(),
-            floor_dbfs: v.gate_floor_dbfs,
-            threshold: v.gate_threshold,
-            threshold_over_assistant: v.gate_threshold_over_assistant,
-            num_threads: v.num_threads.max(2),
-        })?));
+        return Ok(Arc::new(vad_gate::VoiceGate::new(&g)?));
     }
     Ok(match v.backend.as_str() {
         "energy" => Arc::new(EnergyVad { threshold: v.energy_threshold }),
@@ -75,7 +92,7 @@ fn build_vad(cfg: &AppConfig) -> anyhow::Result<Arc<dyn VoiceActivation>> {
     })
 }
 
-fn build_stt(http: &Http, cfg: &AppConfig, provider: &str, model: &str) -> anyhow::Result<Arc<dyn SpeechDecoder>> {
+pub(crate) fn build_stt(http: &Http, cfg: &AppConfig, provider: &str, model: &str) -> anyhow::Result<Arc<dyn SpeechDecoder>> {
     let p = cfg.provider(provider)?;
     let rate = cfg.blueprint.input_sample_rate_hz;
     match p.api() {
@@ -99,7 +116,7 @@ fn build_tts(http: &Http, cfg: &AppConfig, provider: &str, model: &str, voice: &
     let voice = if voice.is_empty() { t.voice.clone() } else { voice.into() };
     match p.api() {
         "elevenlabs" => return Ok(Arc::new(elevenlabs::ElevenTts::new(&p.base_url, &p.api_key, model, &voice, t.sample_rate, t.speed, http.clone())?)),
-        "fish" => return Ok(Arc::new(fish_audio::FishTts::new(&p.base_url, &p.api_key, model, &voice, t.sample_rate, t.speed, http.clone())?)),
+        "fish" => return Ok(Arc::new(fish_audio::FishTts::new(&p.base_url, &p.api_key, model, &voice, t.sample_rate, t.speed, http.clone())?.with_live(t.live))),
         _ => {}
     }
     let c = TtsConfig {
@@ -131,4 +148,35 @@ fn build_embedder(http: &Http, cfg: &AppConfig) -> anyhow::Result<Arc<dyn Embedd
     let p = cfg.provider(&cfg.cache.provider)?;
     let c = EmbedConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: cfg.cache.model.clone() };
     Ok(Arc::new(OpenAiEmbedder::new(&c, http.clone())?))
+}
+
+#[cfg(test)]
+mod tests {
+    use vesper::traits::{ChatPrompt, Resume};
+
+    /// The live system 1 (config.toml) tells a backchannel from other reasons to go on.
+    /// `cargo test -p vesperd -- --ignored system_one_tells`
+    #[tokio::test]
+    #[ignore = "calls the live system 1 of config.toml"]
+    async fn system_one_tells_a_backchannel_from_a_question() {
+        let cfg = vesper_link::AppConfig::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.toml"))).unwrap();
+        let (_, check) = super::build_judge(&vesper_http::Http::untraced().unwrap(), &cfg).unwrap();
+        let (heard, unspoken) = ("The Pixel 9 has a great camera and a bright screen.", "It costs 799 dollars and ships next week.");
+        let mut wrong = Vec::new();
+        let fillers = ["Mm-hmm.".to_string(), "Okay.".into(), "Haan.".into()];
+        for (said, want) in [
+            ("ok", Resume::Filler(Some(1))),
+            ("haan", Resume::Filler(Some(2))),
+            ("yep, sure", Resume::Filler(None)),
+            ("and the price?", Resume::Continue),
+            ("what's the weather today?", Resume::Answer),
+        ] {
+            let got = check.resume(&ChatPrompt::default(), heard, unspoken, said, &fillers).await.unwrap();
+            println!("{said:?} → {got:?}");
+            if got != want {
+                wrong.push((said, got, want));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
 }

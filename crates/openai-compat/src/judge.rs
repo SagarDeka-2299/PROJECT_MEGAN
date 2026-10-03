@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use vesper::error::transient;
-use vesper::traits::{AnswerCheck, ChatPrompt, TurnJudge, TurnVerdict};
+use vesper::traits::{AnswerCheck, ChatPrompt, Resume, TurnJudge, TurnVerdict};
 
 use crate::endpoint::{transcript, Endpoint, OPENAI_BASE_URL};
 use crate::llm::{Extra, Msg};
@@ -145,9 +145,12 @@ spoken and the part not yet spoken) and what the user said during the pause — 
 music) or talk not meant for the assistant. Continue the answer (true) when nothing needs a new reply: noise, a \
 backchannel such as \"uh-huh\", \"okay\", \"yeah\", \"go on\", \"right\", laughter, background talk — or a \
 question or request that the part not yet spoken already answers, so going on is exactly the reply (e.g. \"and the \
-price?\" when the rest is about the price). Drop it and answer anew (false) when the user asks something the rest \
-does not answer, corrects or stops the assistant (\"wait\", \"stop\", \"no\"), or changes the subject. Reply with \
-JSON only: {\"continue\": true|false}.";
+price?\" when the rest is about the price). Drop it and answer anew when the user asks something the rest \
+does not answer, corrects or stops the assistant (\"wait\", \"stop\", \"no\"), or changes the subject. You also get the \
+user's fillers, numbered; the words were transcribed, so their spelling may differ. Reply with JSON only: \
+{\"said\": \"<the number of the filler it was>\" | \"new\" (a filler not in the list: the user only acknowledged, with no \
+question or request of its own) | \"continue\" (no filler, but go on: noise, background talk, a question the rest \
+answers) | \"answer\" (no filler: answer anew)}.";
 
 impl OpenAiJudge {
     /// One small, deterministic chat call; the reply's text.
@@ -200,19 +203,22 @@ impl AnswerCheck for OpenAiJudge {
         Ok(serde_json::from_str::<Use>(json).map_err(|e| anyhow::anyhow!("answer check returned bad JSON ({e}): {json}"))?.ok)
     }
 
-    async fn resume(&self, history: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str) -> anyhow::Result<bool> {
+    async fn resume(&self, history: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str, fillers: &[String]) -> anyhow::Result<Resume> {
+        let list: String = fillers.iter().enumerate().map(|(i, f)| format!("{}. {f}\n", i + 1)).collect();
         let ask = format!(
-            "Conversation so far:\n{}\n\nThe paused answer — already spoken: \"{heard}\"\nNot yet spoken: \"{unspoken}\"\nThe user said during the pause: \"{user_said}\"",
-            conversation(history)
+            "Conversation so far:\n{}\n\nThe paused answer — already spoken: \"{heard}\"\nNot yet spoken: \"{unspoken}\"\nThe user's fillers:\n{}\nThe user said during the pause: \"{user_said}\"",
+            conversation(history),
+            if list.is_empty() { "(none yet)\n".into() } else { list }
         );
         let text = self.ask("resume check", RESUME_INSTRUCTIONS, &ask).await?;
         let json = json_object(&text).ok_or_else(|| anyhow::anyhow!("resume check returned no JSON: {text:?}"))?;
         #[derive(Deserialize)]
-        struct Go {
-            #[serde(rename = "continue")]
-            on: bool,
+        struct Said {
+            said: serde_json::Value,
         }
-        Ok(serde_json::from_str::<Go>(json).map_err(|e| anyhow::anyhow!("resume check returned bad JSON ({e}): {json}"))?.on)
+        let said = serde_json::from_str::<Said>(json).map_err(|e| anyhow::anyhow!("resume check returned bad JSON ({e}): {json}"))?.said;
+        let choice = said.as_str().map(str::to_string).unwrap_or_else(|| said.to_string());
+        Ok(crate::decide::resume_choice(&choice, fillers.len()))
     }
 }
 

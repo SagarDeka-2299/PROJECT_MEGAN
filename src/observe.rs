@@ -54,7 +54,9 @@ pub struct Snapshot {
     pub counters: Counters,
     /// The latest warning or error.
     pub notice: Option<Notice>,
-    #[serde(skip)]
+    /// Instants the latencies are measured from (internal, but state: a
+    /// replay needs them).
+    #[serde(default)]
     marks: Marks,
 }
 
@@ -185,7 +187,7 @@ pub struct Notice {
 }
 
 /// Instants the latencies are measured from.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Marks {
     asr_started: Option<u64>,
     /// The user's reply is still the one being generated (an insert ends it).
@@ -278,6 +280,9 @@ impl Snapshot {
             }
             SessionEvent::PlaybackHeld => self.notice(t_ms, false, "paused — checking whether that was speech".into()),
             SessionEvent::PlaybackResumed => self.notice(t_ms, false, "not speech — resumed where it stopped".into()),
+            SessionEvent::FillerHeard { text, score } => self.notice(t_ms, false, format!("filler “{text}” ({score:.2}) — kept talking")),
+            SessionEvent::Aside { .. } => {}
+            SessionEvent::EventsShed { count } => self.notice(t_ms, false, format!("{count} telemetry events dropped (the observer fell behind)")),
             SessionEvent::BargeIn => {
                 self.counters.barge_ins += 1;
                 self.marks.end_of_turn = None;

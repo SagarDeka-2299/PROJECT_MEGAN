@@ -1,0 +1,180 @@
+# The event log in plain words. Each event is shown as the state fields it
+# changed: one line per field, from the template for that field (MiniJinja,
+# Jinja2 syntax). A field without one uses its parent's ("marks" for
+# "marks.user_stopped"), else "*". An event that changed nothing uses
+# "event.<type>", else "event.*". A line that renders empty is left out.
+#
+# The call's first event (no state before it) uses "call.start".
+#
+# Context: from, to (the field before and after), path, type and data (the
+# event), snap (the whole state after it), turn, stage.
+# quiet = true: hidden unless "every frame" is on.
+
+# ── the conversation ───────────────────────────────────────────────────────
+# The first event: everything is new, so one line for it.
+["call.start"]
+text = "The call started"
+
+[phase]
+text = "{% if to == 'speaking' %}VESPER started speaking{% elif to == 'thinking' %}VESPER is thinking{% elif to == 'hearing_user' %}Hearing you{% else %}VESPER is listening{% endif %}"
+
+["counters.turns"]
+text = "Turn {{ to }} begins"
+
+["user.speaking"]
+text = "{% if to %}You started talking{% else %}You stopped talking{% endif %}"
+
+["user.said"]
+text = "{% if to %}You said: “{{ to }}”{% endif %}"
+
+["user.hearing"]
+text = "{% if to %}Hearing “{{ to }}”{% endif %}"
+quiet = true
+
+["user.level"]
+text = "Mic level {{ to|round(3) }}"
+quiet = true
+
+["user.silence_left_ms"]
+text = "{% if to is not none %}Turn ends after {{ to }} ms more silence{% endif %}"
+quiet = true
+
+["asr.busy"]
+text = "{% if to %}Transcribing your words{% else %}Transcription done{% endif %}"
+
+[judge]
+text = "{% if to %}System 1: {% if to.outcome == 'complete' %}your turn is complete{% elif to.outcome == 'not_done' %}you are not done yet{% if to.filler %}, said “{{ to.filler }}”{% endif %}{% elif to.outcome == 'garbled' %}the words made no sense, asked you to repeat{% else %}the turn judge failed ({{ to.reason }}), the silence decides{% endif %}{% endif %}"
+
+[end_of_turn]
+text = "{% if to %}End of turn, decided by {{ 'System 1' if to.path == 'fast' else 'the silence' }}{% endif %}"
+
+["counters.barge_ins"]
+text = "You interrupted VESPER (barge-in {{ to }})"
+
+["counters.fillers"]
+text = "VESPER played a filler while you went on ({{ to }} so far)"
+
+# ── the brain ──────────────────────────────────────────────────────────────
+["llm.streaming"]
+text = "{% if to %}The LLM started answering{% else %}The LLM finished{% endif %}"
+
+["llm.tokens"]
+text = "{% if to %}{{ to }} tokens so far{% endif %}"
+quiet = true
+
+[reply]
+text = "{% if to %}Reply so far: “{{ to[-80:] }}”{% endif %}"
+quiet = true
+
+["cache.last"]
+text = "{% if to %}Semantic cache: {% if to.route == 'as_is' %}answered from the cache{% elif to.route == 'as_context' %}a cached answer given to the LLM as context{% else %}nothing close enough{% endif %} (score {{ to.score|round(2) }}{% if to.question %}, “{{ to.question }}”{% endif %}){% endif %}"
+
+["cache.entries"]
+text = "The cache holds {{ to }} answer{{ '' if to == 1 else 's' }}"
+
+["cache.as_is"]
+text = ""
+quiet = true
+
+["cache.as_context"]
+text = ""
+quiet = true
+
+["cache.misses"]
+text = ""
+quiet = true
+
+# ── the voice ──────────────────────────────────────────────────────────────
+["tts.busy"]
+text = "{% if to %}Speaking sentence {{ snap.tts.sentence }} into audio{% else %}Sentence {{ snap.tts.sentence }} is audio{% endif %}"
+quiet = true
+
+["tts.sentence"]
+text = ""
+quiet = true
+
+# ── how long it took ───────────────────────────────────────────────────────
+["latency.response"]
+text = "{% if to is not none %}You waited {{ to }} ms for VESPER's first sound{% endif %}"
+
+["latency.turn_detect"]
+text = "{% if to is not none %}Deciding your turn was over took {{ to }} ms{% endif %}"
+
+["latency.asr"]
+text = "{% if to is not none %}Transcription took {{ to }} ms{% endif %}"
+quiet = true
+
+["latency.llm_first_token"]
+text = "{% if to is not none %}The LLM's first word came {{ to }} ms after the end of turn{% endif %}"
+
+["latency.first_audio"]
+text = "{% if to is not none %}First audio {{ to }} ms after the end of turn{% endif %}"
+quiet = true
+
+# ── the external agent ─────────────────────────────────────────────────────
+["agent.queued"]
+text = "{{ to }} insert{{ '' if to == 1 else 's' }} waiting"
+quiet = true
+
+["agent.active"]
+text = "{% if to %}The external agent's {{ to }} is being delivered{% endif %}"
+
+["agent.delivered"]
+text = "The external agent's insert was delivered"
+
+["agent.dropped"]
+text = "The external agent's insert was cut off"
+
+["agent.interrupts"]
+text = "The external agent interrupted VESPER"
+
+# ── problems ───────────────────────────────────────────────────────────────
+[notice]
+text = "{% if to %}{{ 'Error' if to.error else 'Note' }}: {{ to.text or 'the same again' }}{% endif %}"
+
+["counters.warnings"]
+text = ""
+quiet = true
+
+["counters.errors"]
+text = ""
+quiet = true
+
+["counters.judge_failures"]
+text = ""
+quiet = true
+
+# ── bookkeeping ────────────────────────────────────────────────────────────
+[t_ms]
+text = ""
+quiet = true
+
+[marks]
+text = ""
+quiet = true
+
+["*"]
+text = "{{ path }}: {{ from }} → {{ to }}"
+
+# ── events that changed nothing ────────────────────────────────────────────
+["event.assistant_sentence"]
+text = "VESPER says: “{{ data|trim }}”"
+
+["event.aside"]
+text = "You said “{{ data.said }}” over VESPER, which went on"
+
+["event.assistant_token"]
+text = "Token “{{ data }}”"
+quiet = true
+
+["event.playback_queued"]
+text = "Audio sent to your speaker ({{ data.bytes }} bytes)"
+quiet = true
+
+["event.vad_frame"]
+text = "{{ 'Speech' if data.is_speech else 'Quiet' }}, level {{ data.rms|round(3) }}"
+quiet = true
+
+["event.*"]
+text = "{{ type|replace('_', ' ') }}"
+quiet = true

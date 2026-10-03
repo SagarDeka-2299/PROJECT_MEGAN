@@ -39,6 +39,7 @@ vesper      = { path = "../.." }
 vesper-link = { path = "../vesper-link" }
 vesper-http = { path = "../vesper-http" }
 vesper-trace = { path = "../vesper-trace" }
+vesper-store = { path = "../vesper-store" }
 
 # Backends: the embedded VAD and every API task over the OpenAI-compatible standard.
 vad-silero    = { path = "../vad-silero" }
@@ -55,6 +56,10 @@ anyhow             = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 serde_json         = { workspace = true }
+serde              = { workspace = true }
+minijinja          = "2"
+toml               = "0.8"
+async-trait        = { workspace = true }
 chrono             = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid               = { version = "1" }
 

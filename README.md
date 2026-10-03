@@ -140,9 +140,10 @@ mic PCM ─► frame ─► pulse ──────► scribe ─────�
    unspoken rest as a note. If nothing was heard yet, the query goes back to
    the slot and merges with what the user says next.
 
-Every stage runs under the **supervisor**, which restarts a stage that panics
-or stays busy past `stage_stall_timeout_ms`. Budgets end the session cleanly
-with `SessionEvent::Fatal` instead of crash-looping.
+Every stage runs under the **supervisor**, which restarts a stage that panics.
+A slow stage is never cut short: stages are joined by queues, so it only makes
+its queue longer. Budgets end the session cleanly with `SessionEvent::Fatal`
+instead of crash-looping.
 
 ### Half sentences and mumbling
 
@@ -175,8 +176,8 @@ reply's start: audio already synthesised is resent (never synthesised twice)
 and the ledger shifts the rest of the reply. Whatever the user said is not
 dropped: it goes into the history **right after that reply** as an aside
 (marked as said mid-answer, so the LLM does not answer it again). Otherwise it
-is a real barge-in. `resume_after_noise = false` restores cancel-on-sound;
-`barge_in_hold_ms` bounds the wait for the verdict.
+is a real barge-in. `resume_after_noise = false` restores cancel-on-sound.
+The pause waits for the verdict however long it takes.
 
 Cutting the voice — a hold or a barge-in — **fades it out over 80 ms**
 instead of stopping dead, on the device and in the browser.
@@ -212,13 +213,14 @@ last build for them — the gate is unreliable there).
 
 | Mechanism | Where | Config |
 |---|---|---|
-| Per-call deadline (STT, TTS, VAD, turn judge, LLM first token + inter-token stall) | `resilience.rs` | `*_timeout_ms` |
-| Retry of transient failures (timeouts, 408/429/5xx, network) | `resilience.rs` | `retry_attempts`, `retry_backoff_ms` |
+| No deadlines (local models and providers alike): only the silence that ends a turn and the semantic cache lookup are timed | `resilience.rs` | `silence_timeout_ms`, `embed_timeout_ms` |
+| Retry of transient failures (408/429/5xx, network) | `resilience.rs` | `retry_attempts`, `retry_backoff_ms` |
 | Provider failover with cooldown (LLM only before the first token, so nothing is spoken twice) | `resilience.rs` | `[stt\|llm\|tts] fallbacks`, `provider_cooldown_ms` |
-| A slow or failing turn judge never blocks a turn (the silence timer remains) | `resilience.rs`, `stages/scribe.rs` | `judge_timeout_ms` |
+| System 1 (turn judge, answer checks) has no time limit; an error is asked again (3 tries), then VESPER does what it does without System 1 | `resilience.rs` | — |
+| Live TTS: a whole reply over one session where the provider has one (`SpeechSynth::live`; Fish's WebSocket) — no wait between sentences, no word timings (the heard point is estimated); a voice that takes tokens (`streams_text`) gets each LLM token as it arrives, told to speak at each sentence's end; if it does not open or fails, the rest goes one request per sentence | `stages/chorus.rs`, `traits/speech_synth.rs` | `[tts] live` |
+| A broken STT / LLM / TTS is said aloud: "There is something wrong with my hearing / brain / vocal cord." (voiced at start, so it plays even when the TTS broke) | `stages/{scribe,oracle,chorus}.rs` | — |
 | Error budget: repeated failed turns end the call | `stages/mod.rs` | `max_consecutive_failures` |
-| Stage restart + stall watchdog | `session/supervisor.rs` | `stage_stall_timeout_ms`, `max_stage_restarts` |
-| Barge-in teardown deadline | `stages/oracle.rs` | `bargein_teardown_timeout_ms` |
+| Stage restart on a panic | `session/supervisor.rs` | `max_stage_restarts` |
 | Bounded queues everywhere; telemetry is shed before lifecycle events | `events.rs`, `session/` | `*_queue_capacity` |
 
 ### Context engine
@@ -434,6 +436,8 @@ let backends = Backends {
     turn_judge: None,                              // Some(..) enables early end of turn + fillers
     embedder: None,                                // Some(..) enables the semantic answer cache
     answer_check: None,                            // Some(..): system 1 may deliver cached answers as-is
+    store: None,                                   // Some(..): where cached answers live (default: in memory, per call)
+    fillers: None,                                 // Some(..): the user\'s fillers keep the assistant talking
 };
 let (session, mut io) = NexusSession::awaken(Spec::default(), backends, context)?;
 // io.input_tx  ← i16 LE mono mic PCM      io.output_rx → speaker PCM

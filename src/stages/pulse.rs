@@ -34,16 +34,22 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::audio::rms;
+use crate::audio::wave::voiced_ms;
 use crate::events::{Phase, SessionEvent};
 use crate::resilience::{Stt, Vad};
 use crate::stages::{Ctx, Heartbeat, Shared};
+use crate::traits::{FillerBank, FillerMatch};
 
 /// Consecutive VAD failures (~3 s at 30 ms frames) before the session gives up
 /// rather than sit deaf.
 const MAX_VAD_FAILURES: u32 = 100;
+
+/// Margin over the longest filler before a sound over the agent counts as
+/// longer than any (the same filler is not said at the same length twice).
+const LONGER_THAN_FILLERS_MS: u32 = 200;
 
 /// One piece of the user's utterance on its way to ASR.
 #[derive(Debug)]
@@ -51,12 +57,22 @@ pub struct Speech {
     pub pcm: Vec<f32>,
     /// The silence timeout ended the turn with this segment.
     pub end_of_turn: bool,
+    /// The filler bank matched this sound over the agent: it is kept in the
+    /// conversation (once its words confirm it), never a new query.
+    pub filler: Option<FillerMatch>,
+    /// The clip of a sound over the agent the filler bank checked (or would
+    /// have, had it not been longer than any filler): what the bank learns
+    /// from, so it learns the same cut it matches.
+    pub checked: Option<Vec<f32>>,
 }
 
 pub struct PulseIo {
     pub vad_rx: Shared<mpsc::UnboundedReceiver<Vec<f32>>>,
     pub seg_tx: mpsc::UnboundedSender<Speech>,
     pub unsent: Arc<watch::Sender<bool>>,
+    /// The user's fillers: a short sound over the assistant that matches one
+    /// keeps it talking.
+    pub fillers: Option<Arc<dyn FillerBank>>,
 }
 
 pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>, stt: Arc<Stt>) {
@@ -76,6 +92,10 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
     let mut pause_since: Option<Instant> = None;
     let mut deadline: Option<Instant> = None;
     let mut vad_failures = 0u32;
+    // A sound over the assistant being checked against the fillers before it
+    // is paused: where it starts in `speech`.
+    let mut probe: Option<usize> = None;
+    let mut checked: Option<Vec<f32>> = None;
 
     info!(target: "pulse", "🎧 Pulse online");
     'run: loop {
@@ -86,6 +106,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
             // Silence timeout → the turn is over.
             _ = sleep_until(deadline), if talking => {
                 deadline = None;
+                probe = None;
                 talking = false;
                 pause_since = None;
                 // Only if the user's turn was still open: the judge may have
@@ -97,7 +118,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                     speech.clear(); // only trailing silence since the last flush
                     stt.discard();
                 }
-                if !send(&io, &mut speech, true).await {
+                if !send(&io, &mut speech, true, &mut checked).await {
                     break;
                 }
             }
@@ -105,7 +126,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
             chunk = vad_rx.recv() => {
                 let Some(chunk) = chunk else {
                     if *io.unsent.borrow() {
-                        send(&io, &mut speech, true).await;
+                        send(&io, &mut speech, true, &mut checked).await;
                     }
                     break;
                 };
@@ -137,12 +158,15 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                             ctx.events.phase(Phase::HearingUser);
                         }
                         // Sound over the agent: with `resume_after_noise`, hold
-                        // playback until Scribe hears whether it was words.
+                        // playback until Scribe hears whether it was words — unless,
+                        // with a filler bank and the agent speaking, it may still
+                        // turn out to be a filler.
                         if spec.resume_after_noise {
-                            if ctx.halt.hold() {
-                                info!(target: "pulse", "⏸ sound over the agent — holding playback");
-                                ctx.events.emit(SessionEvent::PlaybackHeld);
-                                ctx.events.phase(Phase::HearingUser);
+                            if probe.is_none() && io.fillers.is_some() && ctx.halt.is_audible() && !ctx.halt.is_held() {
+                                probe = Some(speech.len());
+                            }
+                            if probe.is_none() {
+                                hold(&ctx);
                             }
                         } else if ctx.halt.barge_in() {
                             info!(target: "pulse", "⚡ barge-in");
@@ -164,10 +188,20 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         let take = &chunk[..chunk.len().min(room)];
                         speech.extend_from_slice(take);
                         stt.feed(take);
+                        // Longer than any filler: no filler, pause at once.
+                        if let (Some(from), Some(longest)) = (probe, io.fillers.as_ref().and_then(|b| b.longest_ms())) {
+                            let ms = voiced_ms(&speech[from.min(speech.len())..], spec.input_sample_rate_hz);
+                            if ms > longest + LONGER_THAN_FILLERS_MS {
+                                probe = None;
+                                checked = Some(speech[from.min(speech.len())..].to_vec());
+                                info!(target: "pulse", ms, longest, "🫧 longer than any filler — not searched");
+                                hold(&ctx);
+                            }
+                        }
                         if speech.len() >= max_samples {
                             // Forced flush of an over-long utterance: the turn goes on.
                             debug!(target: "pulse", "max segment length reached — forced flush");
-                            if !send(&io, &mut speech, false).await {
+                            if !send(&io, &mut speech, false, &mut checked).await {
                                 break 'run;
                             }
                         }
@@ -180,6 +214,37 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         let extra = preroll.len().saturating_sub(preroll_max);
                         preroll.drain(..extra);
                     } else {
+                        // The sound over the agent ended: a filler keeps it talking.
+                        if let Some(from) = probe.take() {
+                            if ctx.halt.is_turn_active() && !ctx.halt.is_held() {
+                                let heard = &speech[from.min(speech.len())..];
+                                let hit = match &io.fillers {
+                                    Some(bank) => bank.matches(heard).await.unwrap_or_else(|e| {
+                                        warn!(target: "pulse", "filler check failed: {e:#}");
+                                        None
+                                    }),
+                                    None => None,
+                                };
+                                if let Some(m) = hit {
+                                    info!(target: "pulse", text = %m.text, score = m.score, "🫧 a filler — the agent keeps talking");
+                                    ctx.events.emit(SessionEvent::FillerHeard { text: m.text.clone(), score: m.score });
+                                    // To Scribe: its words confirm it, and are kept in the conversation.
+                                    let clip = heard.to_vec();
+                                    let pcm = std::mem::take(&mut speech);
+                                    io.unsent.send_if_modified(|u| std::mem::replace(u, false));
+                                    if io.seg_tx.send(Speech { pcm, end_of_turn: false, filler: Some(m), checked: Some(clip) }).is_err() {
+                                        break 'run;
+                                    }
+                                    (talking, deadline, pause_since) = (false, None, None);
+                                    if ctx.events.current_phase() == Phase::HearingUser {
+                                        ctx.events.phase(Phase::Speaking);
+                                    }
+                                    continue;
+                                }
+                                checked = Some(heard.to_vec());
+                                hold(&ctx);
+                            }
+                        }
                         // Pauses inside an utterance stay in the segment (ASR needs
                         // them to separate words), as in the reference assistant.
                         let room = max_samples - speech.len();
@@ -189,7 +254,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         let since = *pause_since.get_or_insert_with(Instant::now);
                         if *io.unsent.borrow() && since.elapsed() >= pause {
                             debug!(target: "pulse", "pause flush to ASR");
-                            if !send(&io, &mut speech, false).await {
+                            if !send(&io, &mut speech, false, &mut checked).await {
                                 break 'run;
                             }
                         }
@@ -206,6 +271,15 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
     info!(target: "pulse", "🔇 Pulse stopped");
 }
 
+/// Pause the agent's playback for the sound over it (Scribe decides what it was).
+fn hold(ctx: &Ctx) {
+    if ctx.halt.hold() {
+        info!(target: "pulse", "⏸ sound over the agent — holding playback");
+        ctx.events.emit(SessionEvent::PlaybackHeld);
+        ctx.events.phase(Phase::HearingUser);
+    }
+}
+
 async fn sleep_until(deadline: Option<Instant>) {
     match deadline {
         Some(d) => tokio::time::sleep_until(d).await,
@@ -215,7 +289,7 @@ async fn sleep_until(deadline: Option<Instant>) {
 
 /// Hand the accumulated speech to ASR (an end-of-turn marker goes even when
 /// empty). `false` if ASR is gone.
-async fn send(io: &PulseIo, speech: &mut Vec<f32>, end_of_turn: bool) -> bool {
+async fn send(io: &PulseIo, speech: &mut Vec<f32>, end_of_turn: bool, checked: &mut Option<Vec<f32>>) -> bool {
     if speech.is_empty() && !end_of_turn {
         return true;
     }
@@ -225,7 +299,7 @@ async fn send(io: &PulseIo, speech: &mut Vec<f32>, end_of_turn: bool) -> bool {
     }
     // Cleared before the send, so a ruling made on this segment is never stale.
     io.unsent.send_if_modified(|u| std::mem::replace(u, false));
-    io.seg_tx.send(Speech { pcm, end_of_turn }).is_ok()
+    io.seg_tx.send(Speech { pcm, end_of_turn, filler: None, checked: checked.take() }).is_ok()
 }
 
 #[cfg(test)]
@@ -245,8 +319,8 @@ mod tests {
         let ctx = Ctx::new(spec.clone(), Arc::new(Halt::new()), events);
         let (vad_tx, vad_rx) = mpsc::unbounded_channel();
         let (seg_tx, seg_rx) = mpsc::unbounded_channel();
-        let io = PulseIo { vad_rx: shared(vad_rx), seg_tx, unsent: Arc::new(watch::channel(false).0) };
-        let vad = Arc::new(Vad::new(Arc::new(EnergyVad::default()), &spec));
+        let io = PulseIo { vad_rx: shared(vad_rx), seg_tx, unsent: Arc::new(watch::channel(false).0), fillers: None };
+        let vad = Arc::new(Vad::new(Arc::new(EnergyVad::default())));
         (ctx, vad_tx, seg_rx, io, vad)
     }
 
@@ -363,6 +437,86 @@ mod tests {
         h.await.unwrap();
     }
 
+    /// A filler bank that says yes (or no) to every sound.
+    struct Bank(bool);
+
+    #[async_trait::async_trait]
+    impl crate::traits::FillerBank for Bank {
+        async fn matches(&self, _: &[f32]) -> anyhow::Result<Option<FillerMatch>> {
+            Ok(self.0.then(|| FillerMatch { id: 1, text: "okay".into(), score: 0.9 }))
+        }
+        async fn phrases(&self) -> anyhow::Result<Vec<(u64, String)>> {
+            Ok(vec![(1, "okay".into())])
+        }
+        async fn learn(&self, _: &[f32], _: &str, _: Option<u64>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn confirm(&self, _: &FillerMatch, _: &[f32], _: &str) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        fn longest_ms(&self) -> Option<u32> {
+            Some(400)
+        }
+    }
+
+    /// A sound of `sound` 30 ms frames over an active turn (`speaking`: its
+    /// audio is playing), then quiet.
+    async fn over_the_agent(bank: bool, sound: usize) -> (Ctx, mpsc::UnboundedReceiver<Speech>) {
+        over(bank, sound, true).await
+    }
+
+    async fn over(bank: bool, sound: usize, speaking: bool) -> (Ctx, mpsc::UnboundedReceiver<Speech>) {
+        let (ctx, vad_tx, seg_rx, mut io, vad) = rig(Spec { pause_flush_ms: 60, speech_pad_after_ms: 0, silence_timeout_ms: 2_000, ..Spec::default() });
+        io.fillers = Some(Arc::new(Bank(bank)));
+        ctx.halt.begin_turn();
+        if speaking {
+            ctx.halt.audible();
+        }
+        tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, Arc::default())));
+        for _ in 0..sound {
+            vad_tx.send(vec![0.3; 480]).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        for _ in 0..10 {
+            vad_tx.send(vec![0.0; 480]).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        (ctx, seg_rx)
+    }
+
+    #[tokio::test]
+    async fn a_filler_over_the_agent_keeps_it_talking() {
+        let (ctx, mut seg_rx) = over_the_agent(true, 5).await;
+        assert!(!ctx.halt.is_held() && ctx.halt.is_turn_active(), "a filler neither pauses nor cuts the agent");
+        let seg = seg_rx.try_recv().expect("the filler goes to Scribe, to be kept in the conversation");
+        assert!(seg.filler.is_some() && !seg.pcm.is_empty() && !seg.end_of_turn, "…marked a filler, never a new query");
+        ctx.halt.decommission();
+    }
+
+    #[tokio::test]
+    async fn a_sound_longer_than_any_filler_pauses_the_agent_unsearched() {
+        let (ctx, _seg_rx) = over_the_agent(true, 25).await; // 750 ms > the longest 400 ms + margin
+        assert!(ctx.halt.is_held(), "longer than any filler: held, though the bank would say yes");
+        ctx.halt.decommission();
+    }
+
+    #[tokio::test]
+    async fn fillers_are_searched_only_while_the_agent_speaks() {
+        let (ctx, mut seg_rx) = over(true, 5, false).await; // its turn began, no audio yet
+        assert!(ctx.halt.is_held(), "the agent still thinking: the sound is no filler over it");
+        assert!(seg_rx.try_recv().map_or(true, |s| s.filler.is_none()));
+        ctx.halt.decommission();
+    }
+
+    #[tokio::test]
+    async fn a_sound_that_is_no_filler_pauses_the_agent_when_it_ends() {
+        let (ctx, mut seg_rx) = over_the_agent(false, 5).await;
+        assert!(ctx.halt.is_held(), "no filler: held for Scribe's verdict, as before");
+        let seg = seg_rx.try_recv().expect("the sound goes to Scribe");
+        assert_eq!(seg.checked.map(|c| c.len()), Some(5 * 480), "with the exact clip the bank checked, to learn from");
+        ctx.halt.decommission();
+    }
+
     #[tokio::test]
     async fn a_short_pause_sends_speech_to_asr_without_ending_the_turn() {
         let spec = Spec { pause_flush_ms: 40, speech_pad_after_ms: 0, silence_timeout_ms: 2_000, ..Spec::default() };
@@ -424,7 +578,7 @@ mod tests {
     async fn stt_hears_the_filtered_audio_not_the_mic() {
         let spec = Spec { speech_pad_after_ms: 0, pause_flush_ms: 40, silence_timeout_ms: 2_000, ..Spec::default() };
         let (ctx, vad_tx, mut seg_rx, io, _) = rig(spec);
-        let vad = Arc::new(Vad::new(Arc::new(Halving), &ctx.spec));
+        let vad = Arc::new(Vad::new(Arc::new(Halving)));
         let heard = Arc::new(Heard::default());
         let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, heard.clone())));
         vad_tx.send(vec![0.4; 480]).unwrap();

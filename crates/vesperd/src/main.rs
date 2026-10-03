@@ -15,9 +15,12 @@
 
 mod audio;
 mod backbone;
+mod event_log;
 mod factory;
+mod fillers;
 #[cfg(feature = "local")]
 mod local;
+mod recorder;
 mod ort_runtime;
 #[cfg(feature = "remote")]
 mod remote;
@@ -63,7 +66,11 @@ async fn run(path: std::path::PathBuf) -> Result<()> {
             None
         }
     };
-    let backbone = Backbone::spawn(path, traces.clone());
+    // The vector store every call shares: the semantic cache, the users' fillers.
+    let vectors = vesper_store::Store::open(&data.join("vectors.sqlite"))
+        .map_err(|e| tracing::warn!(target: "vesperd", "no vector store (cached answers and fillers last one call): {e:#}"))
+        .ok();
+    let backbone = Backbone::spawn(path, traces.clone(), vectors);
     #[cfg(feature = "remote")]
     let remote = remote::open(&backbone, &backbone.hello().await?.config.remote, traces.clone()).await?;
     #[cfg(feature = "remote")]

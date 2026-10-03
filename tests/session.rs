@@ -14,12 +14,7 @@ fn spec() -> Spec {
     Spec {
         silence_timeout_ms: 120,
         pause_flush_ms: 60,
-        stt_timeout_ms: 500,
-        tts_timeout_ms: 500,
-        llm_first_token_timeout_ms: 500,
-        llm_stall_timeout_ms: 500,
         retry_backoff_ms: 5,
-        stage_stall_timeout_ms: 5_000,
         ..Spec::default()
     }
 }
@@ -52,7 +47,7 @@ struct Rig {
 }
 
 fn start(stt: Arc<dyn SpeechDecoder>, llm: Vec<Arc<dyn ThinkingEngine>>, tts: Arc<dyn SpeechSynth>, spec: Spec) -> Rig {
-    start_with(Backends { vad: Arc::new(EnergyVad::default()), stt: vec![stt], llm, tts: vec![tts], turn_judge: None, embedder: None, answer_check: None }, spec)
+    start_with(Backends { vad: Arc::new(EnergyVad::default()), stt: vec![stt], llm, tts: vec![tts], turn_judge: None, embedder: None, answer_check: None, store: None, fillers: None }, spec)
 }
 
 fn start_with(backends: Backends, spec: Spec) -> Rig {
@@ -235,7 +230,7 @@ async fn false_start_restores_the_query_and_merges_the_continuation() {
 #[tokio::test]
 async fn invalid_config_is_rejected_before_anything_starts() {
     let memory = ContextEngine::spawn(ContextConfig::default(), Arc::new(EchoLlm)).unwrap();
-    let backends = Backends { vad: Arc::new(EnergyVad::default()), stt: vec![], llm: vec![Arc::new(EchoLlm)], tts: vec![Arc::new(SineSynth::default())], turn_judge: None, embedder: None, answer_check: None };
+    let backends = Backends { vad: Arc::new(EnergyVad::default()), stt: vec![], llm: vec![Arc::new(EchoLlm)], tts: vec![Arc::new(SineSynth::default())], turn_judge: None, embedder: None, answer_check: None, store: None, fillers: None };
     assert!(NexusSession::awaken(Spec::default(), backends, memory).is_err());
     let s = Spec { text_queue_capacity: 0, ..Spec::default() };
     assert!(s.validate().is_err());
@@ -264,6 +259,8 @@ fn judged(words: &'static str, s: Spec) -> Rig {
             turn_judge: Some(Arc::new(Judge)),
             embedder: None,
             answer_check: None,
+            store: None,
+            fillers: None,
         },
         s,
     )
@@ -307,6 +304,8 @@ async fn the_user_cuts_a_filler_like_any_speech() {
             turn_judge: Some(Arc::new(Judge)),
             embedder: None,
             answer_check: None,
+            store: None,
+            fillers: None,
         },
         Spec { silence_timeout_ms: 1_000, pause_flush_ms: 150, ..spec() },
     );
@@ -445,8 +444,8 @@ impl AnswerCheck for Approve {
     async fn fits(&self, _: &ChatPrompt, _: &str, _: &str, answer: &str) -> anyhow::Result<bool> {
         Ok(answer.contains("Paris"))
     }
-    async fn resume(&self, _: &ChatPrompt, _: &str, _: &str, user_said: &str) -> anyhow::Result<bool> {
-        Ok(user_said.is_empty())
+    async fn resume(&self, _: &ChatPrompt, _: &str, _: &str, user_said: &str, _: &[String]) -> anyhow::Result<Resume> {
+        Ok(if user_said.is_empty() { Resume::Continue } else { Resume::Answer })
     }
 }
 
@@ -468,6 +467,8 @@ async fn system_one_routes_a_cached_answer_as_is_or_as_context() {
         turn_judge: None,
         embedder: Some(Arc::new(BagOfWords)),
         answer_check: Some(Arc::new(Approve)),
+        store: None,
+        fillers: None,
     };
     let mut rig = start_with(backends, spec());
     let director = rig.io.director.clone();
@@ -477,12 +478,12 @@ async fn system_one_routes_a_cached_answer_as_is_or_as_context() {
     assert_eq!(ask(&mut rig).await, (vec!["Paris is the capital of France.".into()], vec![vesper::CacheRoute::AsIs]));
 
     // Rejected by system 1: the LLM answers, with the prepared answer as context.
-    director.clear_cache().unwrap();
+    director.clear_cache().await.unwrap();
     director.cache_answer("the capital of france is what", "It was Lutetia in Roman times.").await.unwrap();
     assert_eq!(ask(&mut rig).await, (vec!["LLM with context.".into()], vec![vesper::CacheRoute::AsContext]));
 
     // Nothing close enough: the LLM on its own.
-    director.clear_cache().unwrap();
+    director.clear_cache().await.unwrap();
     director.cache_answer("how tall is mount everest", "About 8,849 metres.").await.unwrap();
     assert_eq!(ask(&mut rig).await, (vec!["LLM on its own.".into()], vec![vesper::CacheRoute::Miss]));
     rig.session.decommission().await;
@@ -503,7 +504,7 @@ async fn a_stuck_stt_never_stalls_the_microphone_or_the_vad() {
     // The input path is unbounded (as with asyncio queues): however many
     // segments wait on a slow STT, capture and VAD keep running — so barge-in
     // and speech detection never freeze behind a transcription.
-    let spec = Spec { stt_timeout_ms: 4_000, stage_stall_timeout_ms: 30_000, ..spec() };
+    let spec = spec();
     let mut rig = start(Arc::new(SlowStt(Duration::from_secs(3))), vec![Arc::new(EchoLlm)], Arc::new(LongTone(0.2)), spec);
     // Twelve short utterances → twelve segments queued behind the stuck STT
     // (more than any fixed-size queue on the way used to hold).
@@ -561,7 +562,8 @@ async fn a_sound_without_words_pauses_the_reply_then_it_resumes_where_it_stopped
     let resumed = events.iter().position(|e| matches!(e, SessionEvent::PlaybackResumed)).expect("the reply never resumed");
     assert!(held < resumed);
     assert!(!events.iter().any(|e| matches!(e, SessionEvent::BargeIn)), "a sound without words must not cancel the reply");
-    assert_eq!(tts.1.load(Ordering::SeqCst), 3, "nothing is synthesised twice");
+    // Three sentences, plus the three trouble phrases voiced at start.
+    assert_eq!(tts.1.load(Ordering::SeqCst), 3 + 3, "nothing is synthesised twice");
     let whole = 3 * 24_000 * 2; // three 1.5 s sentences of i16 at 16 kHz
     assert!(before + after >= whole, "the whole reply played: {} of {whole} bytes", before + after);
     let rewind = s.resume_rewind_ms as usize * 32; // i16 at 16 kHz
@@ -600,9 +602,15 @@ impl AnswerCheck for Backchannel {
     async fn fits(&self, _: &ChatPrompt, _: &str, _: &str, _: &str) -> anyhow::Result<bool> {
         Ok(false)
     }
-    async fn resume(&self, _: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str) -> anyhow::Result<bool> {
+    async fn resume(&self, _: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str, fillers: &[String]) -> anyhow::Result<Resume> {
         self.0.lock().unwrap().push((heard.into(), unspoken.into(), user_said.into()));
-        Ok(matches!(user_said.to_lowercase().trim_end_matches('.'), "" | "uh-huh" | "okay"))
+        Ok(match user_said.to_lowercase().trim_end_matches('.') {
+            "" => Resume::Continue,
+            // A listed filler by its place in the list, else a new one.
+            w @ ("uh-huh" | "okay") => Resume::Filler(fillers.iter().position(|f| f.eq_ignore_ascii_case(w))),
+            "and the price?" => Resume::Continue, // the rest of the answer is about it
+            _ => Resume::Answer,
+        })
     }
 }
 
@@ -619,6 +627,8 @@ async fn system_one_continues_a_paused_answer_after_a_backchannel() {
         turn_judge: None,
         embedder: None,
         answer_check: Some(system_one.clone()),
+        store: None,
+        fillers: None,
     };
     let mut rig = start_with(backends, s);
     say(&rig.io, 300).await;
@@ -633,11 +643,73 @@ async fn system_one_continues_a_paused_answer_after_a_backchannel() {
     let (heard, unspoken, said) = &shown[0];
     assert!(heard.starts_with("I am") && !unspoken.is_empty() && said == "uh-huh", "system 1 sees the paused answer and the words: {shown:?}");
     let prompt = rig.memory.compose("next").await;
-    assert_eq!(prompt.messages.len(), 3, "one exchange, then the aside with the new query: {:?}", prompt.messages);
-    assert!(prompt.messages[1].content.ends_with("How can I help you today?"), "the answer went on to its end");
-    let last = &prompt.messages[2].content;
-    assert!(last.starts_with("uh-huh [said while you were still answering") && last.ends_with("next"), "the aside follows the answer: {last}");
+    // This voice reports no word timings, so where "uh-huh" fell in the answer
+    // is not exactly known: the answer stays whole and the aside follows it
+    // (the event keeps when it was said).
+    let m: Vec<&str> = prompt.messages.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(m.len(), 3, "{m:?}");
+    assert_eq!(m[0], "tell me a story");
+    assert_eq!(m[1], "I am VESPER, your voice assistant. I am always listening. How can I help you today?", "the whole answer, not split at a guess");
+    assert!(m[2].starts_with("uh-huh [said while you were still answering") && m[2].ends_with("next"), "the aside after it, then the new query: {m:?}");
+    let aside = events.iter().find_map(|e| match e { SessionEvent::Aside { heard, ago_ms, .. } => Some((heard.clone(), *ago_ms)), _ => None });
+    assert!(matches!(aside, Some((None, _))), "the event says the place is not known: {aside:?}");
     rig.session.decommission().await;
+}
+
+/// A filler bank that matches nothing and records what it learns.
+#[derive(Default)]
+struct Learner(std::sync::Mutex<Vec<String>>);
+#[async_trait]
+impl FillerBank for Learner {
+    async fn matches(&self, _: &[f32]) -> anyhow::Result<Option<FillerMatch>> {
+        Ok(None)
+    }
+    async fn phrases(&self) -> anyhow::Result<Vec<(u64, String)>> {
+        Ok(vec![(7, "uh-huh".into())])
+    }
+    async fn learn(&self, _: &[f32], text: &str, phrase: Option<u64>) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push(match phrase {
+            Some(id) => format!("{text} → #{id}"),
+            None => format!("{text} → new"),
+        });
+        Ok(())
+    }
+    async fn confirm(&self, _: &FillerMatch, _: &[f32], _: &str) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+}
+
+/// The answer goes on over `said`; what the filler bank learned.
+async fn learned_over(said: &'static str) -> Vec<String> {
+    let s = Spec { str_accumulator_min_len: 5, str_accumulator_max_len: 40, tts_max_segment_chars: 40, ..spec() };
+    let bank = Arc::new(Learner::default());
+    let backends = Backends {
+        vad: Arc::new(EnergyVad::default()),
+        stt: vec![Arc::new(Script(std::sync::Mutex::new([Some("tell me a story"), Some(said)].into())))],
+        llm: vec![Arc::new(EchoLlm)],
+        tts: vec![Arc::new(LongTone(1.5))],
+        turn_judge: None,
+        embedder: None,
+        answer_check: Some(Arc::new(Backchannel::default())),
+        store: None,
+        fillers: Some(bank.clone()),
+    };
+    let mut rig = start_with(backends, s);
+    say(&rig.io, 300).await;
+    run_for(&mut rig, Duration::from_millis(1_500)).await;
+    say(&rig.io, 150).await;
+    let (events, _) = run_for(&mut rig, Duration::from_millis(2_500)).await;
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::PlaybackResumed)), "system 1 said go on over {said:?}");
+    rig.session.decommission().await;
+    let learned = bank.0.lock().unwrap().clone();
+    learned
+}
+
+#[tokio::test]
+async fn only_a_backchannel_is_learned_as_a_filler() {
+    assert_eq!(learned_over("uh-huh").await, ["uh-huh → #7"], "system 1 named a listed filler: its sound joins it");
+    assert_eq!(learned_over("okay").await, ["okay → new"], "a filler not in the list: a new one");
+    assert!(learned_over("and the price?").await.is_empty(), "a question the rest answers lets it go on, but is no filler");
 }
 
 #[tokio::test]
@@ -651,6 +723,8 @@ async fn system_one_drops_a_paused_answer_for_a_new_question() {
         turn_judge: None,
         embedder: None,
         answer_check: Some(Arc::new(Backchannel::default())),
+        store: None,
+        fillers: None,
     };
     let mut rig = start_with(backends, s);
     say(&rig.io, 300).await;
@@ -660,5 +734,191 @@ async fn system_one_drops_a_paused_answer_for_a_new_question() {
     assert!(events.iter().any(|e| matches!(e, SessionEvent::BargeIn)), "a new question drops the paused answer");
     assert!(!events.iter().any(|e| matches!(e, SessionEvent::PlaybackResumed)));
     assert!(events.iter().any(|e| matches!(e, SessionEvent::UserTranscript(t) if t == "wait what time is it")), "and becomes the next query");
+    rig.session.decommission().await;
+}
+
+struct BrokenStt;
+#[async_trait]
+impl SpeechDecoder for BrokenStt {
+    async fn transcribe(&self, _: &[f32]) -> anyhow::Result<Option<String>> {
+        anyhow::bail!("stt down")
+    }
+}
+
+/// Speaks only the phrases it voiced at session start; every reply fails.
+struct BrokenTts;
+#[async_trait]
+impl SpeechSynth for BrokenTts {
+    async fn synthesize(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+        anyhow::ensure!(text.starts_with("There is something wrong"), "tts down");
+        Ok(vec![0.01; 16_000])
+    }
+    fn sample_rate_hz(&self) -> u32 {
+        16_000
+    }
+}
+
+fn said(events: &[SessionEvent], part: &str) -> bool {
+    events.iter().any(|e| matches!(e, SessionEvent::Error(t) if t.starts_with(&format!("There is something wrong with my {part}."))))
+}
+
+#[tokio::test]
+async fn a_broken_stt_is_said_aloud() {
+    let mut rig = start(Arc::new(BrokenStt), vec![Arc::new(EchoLlm)], Arc::new(LongTone(0.5)), spec());
+    sleep(Duration::from_millis(100)).await; // the trouble phrases are voiced
+    say(&rig.io, 300).await;
+    let (events, bytes) = run_for(&mut rig, Duration::from_millis(2_000)).await;
+    assert!(said(&events, "hearing"), "{events:?}");
+    assert!(bytes > 0, "the phrase was played");
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn a_broken_tts_is_said_aloud_from_the_phrase_cache() {
+    let mut rig = start(Arc::new(EchoStt), vec![Arc::new(EchoLlm)], Arc::new(BrokenTts), spec());
+    sleep(Duration::from_millis(100)).await;
+    say(&rig.io, 300).await;
+    let (events, bytes) = run_for(&mut rig, Duration::from_millis(2_000)).await;
+    assert!(said(&events, "vocal cord"), "{events:?}");
+    assert!(bytes >= 16_000 * 2, "the cached phrase was played ({bytes} bytes)");
+    rig.session.decommission().await;
+}
+
+struct BrokenLlm;
+#[async_trait]
+impl ThinkingEngine for BrokenLlm {
+    async fn generate(&self, _: &ChatPrompt) -> anyhow::Result<TokenStream> {
+        anyhow::bail!("llm down")
+    }
+}
+
+#[tokio::test]
+async fn a_broken_llm_is_said_aloud() {
+    let mut rig = start(Arc::new(EchoStt), vec![Arc::new(BrokenLlm)], Arc::new(LongTone(0.5)), spec());
+    sleep(Duration::from_millis(100)).await;
+    say(&rig.io, 300).await;
+    let (events, bytes) = run_for(&mut rig, Duration::from_millis(2_000)).await;
+    assert!(said(&events, "brain"), "{events:?}");
+    assert!(bytes > 0, "the phrase was played");
+    rig.session.decommission().await;
+}
+
+/// A voice with a live mode: each flush (a sentence) comes back as 0.5 s of
+/// tone (or, `broken`, the session refuses text); `tokens`: it takes text
+/// token by token. Counts its one-shot calls; logs the text sent and flushes.
+struct LiveTone {
+    one_shot: AtomicU32,
+    broken: bool,
+    tokens: bool,
+    log: Arc<std::sync::Mutex<(String, u32)>>,
+}
+
+fn live_tone(broken: bool, tokens: bool) -> Arc<LiveTone> {
+    Arc::new(LiveTone { one_shot: AtomicU32::new(0), broken, tokens, log: Arc::default() })
+}
+#[async_trait]
+impl SpeechSynth for LiveTone {
+    async fn synthesize(&self, _: &str) -> anyhow::Result<Vec<f32>> {
+        self.one_shot.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![0.01; 8_000])
+    }
+    fn sample_rate_hz(&self) -> u32 {
+        16_000
+    }
+    async fn live(&self, out: tokio::sync::mpsc::Sender<Voiced>) -> anyhow::Result<Option<Box<dyn LiveSpeech>>> {
+        Ok(Some(Box::new(ToneSession { out, broken: self.broken, log: self.log.clone() })))
+    }
+    fn streams_text(&self) -> bool {
+        self.tokens
+    }
+}
+struct ToneSession {
+    out: tokio::sync::mpsc::Sender<Voiced>,
+    broken: bool,
+    log: Arc<std::sync::Mutex<(String, u32)>>,
+}
+#[async_trait]
+impl LiveSpeech for ToneSession {
+    async fn say(&mut self, text: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.broken, "live session down");
+        self.log.lock().unwrap().0.push_str(text);
+        Ok(())
+    }
+    async fn flush(&mut self) -> anyhow::Result<()> {
+        self.log.lock().unwrap().1 += 1;
+        let _ = self.out.send(Voiced { pcm: vec![0.01; 8_000], words: Vec::new() }).await;
+        Ok(())
+    }
+    async fn finish(self: Box<Self>) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+const REPLY: &str = "I am VESPER, your voice assistant. I am always listening. How can I help you today?";
+
+#[tokio::test]
+async fn a_reply_is_voiced_over_one_live_session() {
+    let s = Spec { str_accumulator_min_len: 5, str_accumulator_max_len: 40, tts_max_segment_chars: 40, ..spec() };
+    let tts = live_tone(false, false);
+    let mut rig = start(Arc::new(EchoStt), vec![Arc::new(EchoLlm)], tts.clone(), s);
+    sleep(Duration::from_millis(100)).await;
+    say(&rig.io, 300).await;
+    let (events, bytes) = run_for(&mut rig, Duration::from_millis(3_000)).await;
+    assert!(!events.iter().any(|e| matches!(e, SessionEvent::Warn(w) if w.contains("live TTS failed"))), "{events:?}");
+    assert_eq!(tts.one_shot.load(Ordering::SeqCst), 3, "only the trouble phrases were voiced one-shot");
+    assert!(bytes >= 2 * 8_000 * 3 / 2, "the live audio played ({bytes} bytes)");
+    let prompt = rig.memory.compose("next").await;
+    assert_eq!(prompt.messages[1].content, REPLY, "memory keeps the whole reply");
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn a_failing_live_session_falls_back_to_one_request_per_sentence() {
+    let s = Spec { str_accumulator_min_len: 5, str_accumulator_max_len: 40, tts_max_segment_chars: 40, ..spec() };
+    let tts = live_tone(true, false);
+    let mut rig = start(Arc::new(EchoStt), vec![Arc::new(EchoLlm)], tts.clone(), s);
+    sleep(Duration::from_millis(100)).await;
+    say(&rig.io, 300).await;
+    let (events, bytes) = run_for(&mut rig, Duration::from_millis(3_000)).await;
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::Warn(w) if w.contains("live TTS failed"))), "{events:?}");
+    assert!(tts.one_shot.load(Ordering::SeqCst) > 3, "the reply went one request per sentence");
+    assert!(bytes > 0, "and it played");
+    let prompt = rig.memory.compose("next").await;
+    assert_eq!(prompt.messages[1].content, REPLY, "nothing was lost");
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn a_voice_that_takes_tokens_gets_the_reply_as_it_is_written() {
+    let s = Spec { str_accumulator_min_len: 5, str_accumulator_max_len: 40, tts_max_segment_chars: 40, ..spec() };
+    let tts = live_tone(false, true);
+    let mut rig = start(Arc::new(EchoStt), vec![Arc::new(EchoLlm)], tts.clone(), s);
+    sleep(Duration::from_millis(100)).await;
+    say(&rig.io, 300).await;
+    let (events, bytes) = run_for(&mut rig, Duration::from_millis(3_000)).await;
+    assert!(!events.iter().any(|e| matches!(e, SessionEvent::Warn(w) if w.contains("live TTS failed"))), "{events:?}");
+    let (said, flushes) = tts.log.lock().unwrap().clone();
+    assert_eq!(said, REPLY, "every token, exactly as written");
+    assert_eq!(flushes, 3, "told to speak at each sentence's end");
+    assert!(bytes > 0, "and it played");
+    let prompt = rig.memory.compose("next").await;
+    assert_eq!(prompt.messages[1].content, REPLY, "memory keeps the whole reply");
+    rig.session.decommission().await;
+}
+
+#[tokio::test]
+async fn tokens_go_back_into_sentences_when_the_live_session_fails() {
+    let s = Spec { str_accumulator_min_len: 5, str_accumulator_max_len: 40, tts_max_segment_chars: 40, ..spec() };
+    let tts = live_tone(true, true);
+    let mut rig = start(Arc::new(EchoStt), vec![Arc::new(EchoLlm)], tts.clone(), s);
+    sleep(Duration::from_millis(100)).await;
+    say(&rig.io, 300).await;
+    let (events, bytes) = run_for(&mut rig, Duration::from_millis(3_000)).await;
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::Warn(w) if w.contains("live TTS failed"))), "{events:?}");
+    let one_shot = tts.one_shot.load(Ordering::SeqCst) - 3; // the trouble phrases
+    assert!((1..=4).contains(&one_shot), "a request per sentence, not per token ({one_shot})");
+    assert!(bytes > 0);
+    let prompt = rig.memory.compose("next").await;
+    assert_eq!(prompt.messages[1].content, REPLY, "nothing was lost");
     rig.session.decommission().await;
 }

@@ -111,12 +111,18 @@ pub struct Record {
     pub usage: Usage,
 }
 
-/// What a store receives: provider calls and call boundaries.
+/// What a store receives: provider calls, call boundaries, and the call's
+/// session events.
 #[derive(Debug, Clone)]
 pub enum Entry {
     CallStarted { call_id: Arc<str>, at_ms: u64, origin: String },
     CallEnded { call_id: Arc<str>, at_ms: u64 },
     Request(Box<Record>),
+    /// Session event `seq` (from 1, none skipped) at `t_ms` into the call, in
+    /// turn `turn` at stage `stage`: the `event` (JSON), the state fields it
+    /// changed (`diff`, a JSON merge patch) and — at the first event and every
+    /// phase change — the whole state after it (`snapshot`).
+    Event { call_id: Arc<str>, seq: u64, t_ms: u64, turn: u64, stage: String, kind: String, event: String, diff: Option<String>, snapshot: Option<String> },
 }
 
 /// Where spans go (cheap to clone; a disabled tracer records nothing).
@@ -313,6 +319,26 @@ impl Tracer {
     pub fn call_ended(&self) {
         if let Some((sink, call)) = &self.sink {
             let _ = sink.send(Entry::CallEnded { call_id: call.clone(), at_ms: now_ms() });
+        }
+    }
+
+    /// Record session event `seq` at `t_ms` into the call (see [`Entry::Event`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn event(&self, seq: u64, t_ms: u64, turn: u64, stage: &str, event: &crate::SessionEvent, diff: Option<&serde_json::Value>, snapshot: Option<&serde_json::Value>) {
+        if let Some((sink, call)) = &self.sink {
+            let json = serde_json::to_value(event).unwrap_or_default();
+            let kind = json["type"].as_str().unwrap_or_default().to_string();
+            let _ = sink.send(Entry::Event {
+                call_id: call.clone(),
+                seq,
+                t_ms,
+                turn,
+                stage: stage.to_string(),
+                kind,
+                event: json.to_string(),
+                diff: diff.map(|d| d.to_string()),
+                snapshot: snapshot.map(|s| s.to_string()),
+            });
         }
     }
 }

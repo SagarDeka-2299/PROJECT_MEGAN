@@ -8,6 +8,10 @@
 //! `reference_id`. S2 models perform `[bracket]` tags in the text; [`TAGS`]
 //! is Fish's full documented vocabulary, which the LLM is offered. Same error
 //! policy as the other backends: network, 408/429/5xx are transient.
+//!
+//! [`FishTts::with_live`] (on by default): a whole reply over one WebSocket
+//! ([`live`]) — sentences in as they are written, one audio stream out, no
+//! wait between sentences (but no word timings).
 
 use std::collections::BTreeMap;
 
@@ -18,7 +22,9 @@ use tokio::sync::mpsc;
 use vesper::audio::i16_bytes_to_f32;
 use vesper::trace::{Task, Usage};
 use vesper_http::Http;
-use vesper::traits::{audio_tags, SpeechSynth, TagKind, Voiced, Word};
+use vesper::traits::{audio_tags, LiveSpeech, SpeechSynth, TagKind, Voiced, Word};
+
+mod live;
 
 pub const BASE_URL: &str = "https://api.fish.audio/v1";
 
@@ -50,6 +56,8 @@ pub struct FishTts {
     voice: String,
     sample_rate: u32,
     speed: f32,
+    /// Use the live endpoint for whole replies.
+    live: bool,
     http: Http,
 }
 
@@ -63,7 +71,127 @@ impl FishTts {
         anyhow::ensure!(!voice.trim().is_empty(), "TTS: voice (a Fish Audio voice model id) is empty");
         anyhow::ensure!(matches!(sample_rate, 8_000 | 16_000 | 24_000 | 32_000 | 44_100), "TTS: Fish Audio PCM rates are 8000/16000/24000/32000/44100");
         let base = if base_url.trim().is_empty() { BASE_URL } else { base_url.trim_end_matches('/') };
-        Ok(Self { base: base.into(), api_key: api_key.trim().into(), model: model.trim().into(), voice: voice.trim().into(), sample_rate, speed, http })
+        Ok(Self { base: base.into(), api_key: api_key.trim().into(), model: model.trim().into(), voice: voice.trim().into(), sample_rate, speed, live: true, http })
+    }
+
+    /// Voice whole replies over the live endpoint (`true`, the default) or
+    /// one request per sentence.
+    pub fn with_live(mut self, on: bool) -> Self {
+        self.live = on;
+        self
+    }
+
+    /// The voice and format, as a request body (one-shot and live alike).
+    fn request(&self, text: &str) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "text": text,
+            "reference_id": self.voice,
+            "format": "pcm",
+            "sample_rate": self.sample_rate,
+            "latency": "balanced",
+        });
+        if self.speed != 1.0 {
+            body["prosody"] = serde_json::json!({ "speed": self.speed });
+        }
+        body
+    }
+}
+
+impl FishTts {
+    /// `text` spoken in the voice of `reference` (a WAV and what it says):
+    /// zero-shot cloning. Inline reference audio only travels as MessagePack.
+    /// Mono f32 at `rate`.
+    pub async fn say_like(&self, text: &str, reference: &[u8], reference_text: &str, rate: u32) -> anyhow::Result<Vec<f32>> {
+        let mut body = Vec::with_capacity(reference.len() + 256);
+        msgpack::map(&mut body, 5);
+        msgpack::str(&mut body, "text");
+        msgpack::str(&mut body, text.trim());
+        msgpack::str(&mut body, "references");
+        msgpack::array(&mut body, 1);
+        msgpack::map(&mut body, 2);
+        msgpack::str(&mut body, "audio");
+        msgpack::bin(&mut body, reference);
+        msgpack::str(&mut body, "text");
+        msgpack::str(&mut body, reference_text);
+        msgpack::str(&mut body, "format");
+        msgpack::str(&mut body, "pcm");
+        msgpack::str(&mut body, "sample_rate");
+        msgpack::uint(&mut body, rate as u64);
+        msgpack::str(&mut body, "normalize");
+        body.push(0xc3); // true
+        let pcm = self
+            .http
+            .call(Task::Tts, "fish", &self.base, &self.model, "TTS (cloned voice)")
+            .post(format!("{}/tts", self.base))
+            .bearer(&self.api_key)
+            .header("model", &self.model)
+            .body("application/msgpack", body)
+            .send()
+            .await?;
+        Ok(i16_bytes_to_f32(&pcm))
+    }
+}
+
+/// The few MessagePack forms a cloning request needs (smallest encoding of each).
+mod msgpack {
+    pub fn map(b: &mut Vec<u8>, n: usize) {
+        debug_assert!(n < 16);
+        b.push(0x80 | n as u8);
+    }
+    pub fn array(b: &mut Vec<u8>, n: usize) {
+        debug_assert!(n < 16);
+        b.push(0x90 | n as u8);
+    }
+    pub fn str(b: &mut Vec<u8>, s: &str) {
+        let n = s.len();
+        match n {
+            0..=31 => b.push(0xa0 | n as u8),
+            32..=0xff => b.extend([0xd9, n as u8]),
+            0x100..=0xffff => b.extend([0xda].into_iter().chain((n as u16).to_be_bytes())),
+            _ => b.extend([0xdb].into_iter().chain((n as u32).to_be_bytes())),
+        }
+        b.extend_from_slice(s.as_bytes());
+    }
+    pub fn bin(b: &mut Vec<u8>, data: &[u8]) {
+        let n = data.len();
+        match n {
+            0..=0xff => b.extend([0xc4, n as u8]),
+            0x100..=0xffff => b.extend([0xc5].into_iter().chain((n as u16).to_be_bytes())),
+            _ => b.extend([0xc6].into_iter().chain((n as u32).to_be_bytes())),
+        }
+        b.extend_from_slice(data);
+    }
+    pub fn uint(b: &mut Vec<u8>, v: u64) {
+        match v {
+            0..=0x7f => b.push(v as u8),
+            0x80..=0xff => b.extend([0xcc, v as u8]),
+            0x100..=0xffff => b.extend([0xcd].into_iter().chain((v as u16).to_be_bytes())),
+            _ => b.extend([0xce].into_iter().chain((v as u32).to_be_bytes())),
+        }
+    }
+
+    #[test]
+    fn encodes_like_the_reference_library() {
+        // python: msgpack.packb({'text':'Okay.','references':[{'audio':b'\x01\x02','text':'hi'}],'format':'pcm','sample_rate':16000,'normalize':True})
+        let mut b = Vec::new();
+        map(&mut b, 5);
+        str(&mut b, "text");
+        str(&mut b, "Okay.");
+        str(&mut b, "references");
+        array(&mut b, 1);
+        map(&mut b, 2);
+        str(&mut b, "audio");
+        bin(&mut b, &[1, 2]);
+        str(&mut b, "text");
+        str(&mut b, "hi");
+        str(&mut b, "format");
+        str(&mut b, "pcm");
+        str(&mut b, "sample_rate");
+        uint(&mut b, 16_000);
+        str(&mut b, "normalize");
+        b.push(0xc3);
+        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(hex, "85a474657874a54f6b61792eaa7265666572656e6365739182a5617564696fc4020102a474657874a26869a6666f726d6174a370636dab73616d706c655f72617465cd3e80a96e6f726d616c697a65c3");
     }
 }
 
@@ -84,16 +212,7 @@ impl SpeechSynth for FishTts {
         if audio_tags(text).0.is_empty() {
             return Ok(()); // only tags: nothing to say
         }
-        let mut body = serde_json::json!({
-            "text": text.trim(),
-            "reference_id": self.voice,
-            "format": "pcm",
-            "sample_rate": self.sample_rate,
-            "latency": "balanced",
-        });
-        if self.speed != 1.0 {
-            body["prosody"] = serde_json::json!({ "speed": self.speed });
-        }
+        let body = self.request(text.trim());
         let mut chunks = self
             .http
             .call(Task::Tts, "fish", &self.base, &self.model, "TTS")
@@ -123,6 +242,21 @@ impl SpeechSynth for FishTts {
         self.sample_rate
     }
 
+    fn streams_text(&self) -> bool {
+        self.live
+    }
+
+    async fn live(&self, out: mpsc::Sender<Voiced>) -> anyhow::Result<Option<Box<dyn LiveSpeech>>> {
+        if !self.live {
+            return Ok(None);
+        }
+        let url = format!("{}/tts/live", self.base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1));
+        let request = json_to_msgpack(&self.request(""));
+        let trace = self.http.session(Task::Tts, "fish", &self.base, &self.model).opened("text/uri-list", url.as_bytes());
+        let session = live::open(&url, &self.api_key, &self.model, request, self.sample_rate, out, trace).await?;
+        Ok(Some(Box::new(session)))
+    }
+
     fn voice_tags(&self) -> &'static [(TagKind, &'static [&'static str])] {
         TAGS
     }
@@ -131,6 +265,19 @@ impl SpeechSynth for FishTts {
     /// Control: "not limited to a fixed set of tags"), at word level.
     fn free_form_tags(&self) -> bool {
         true
+    }
+}
+
+/// A JSON request body as MessagePack (what the live endpoint takes).
+fn json_to_msgpack(v: &serde_json::Value) -> rmpv::Value {
+    use rmpv::Value as M;
+    match v {
+        serde_json::Value::Null => M::Nil,
+        serde_json::Value::Bool(b) => M::from(*b),
+        serde_json::Value::Number(n) => n.as_u64().map(M::from).or_else(|| n.as_i64().map(M::from)).unwrap_or_else(|| M::from(n.as_f64().unwrap_or(0.0))),
+        serde_json::Value::String(s) => M::from(s.as_str()),
+        serde_json::Value::Array(a) => M::Array(a.iter().map(json_to_msgpack).collect()),
+        serde_json::Value::Object(o) => M::Map(o.iter().map(|(k, v)| (M::from(k.as_str()), json_to_msgpack(v))).collect()),
     }
 }
 
@@ -222,5 +369,76 @@ mod tests {
     fn every_documented_tag_is_offered() {
         let n: usize = TAGS.iter().map(|(_, t)| t.len()).sum();
         assert_eq!(n, 24 + 25 + 6 + 11 + 5, "Fish documents 71 tags");
+    }
+
+    /// Live: `FISH_API_KEY=… FISH_VOICE=… cargo test -p fish-audio live_reply -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_reply() {
+        let var = |k| std::env::var(k).unwrap();
+        let fish = FishTts::new("", &var("FISH_API_KEY"), "s2.1-pro-free", &var("FISH_VOICE"), 24_000, 1.0, Http::untraced().unwrap()).unwrap();
+        let (tx, mut rx) = mpsc::channel(256);
+        let t = std::time::Instant::now();
+        let mut live = fish.live(tx).await.unwrap().expect("live mode");
+        println!("opened in {} ms", t.elapsed().as_millis());
+        let sentences = ["Sure! Here is a short answer.", "It has three sentences.", "This is the last one."];
+        let reader = tokio::spawn(async move {
+            let (mut samples, mut first, mut gaps) = (0usize, None, Vec::new());
+            let mut last = std::time::Instant::now();
+            while let Some(v) = rx.recv().await {
+                first.get_or_insert_with(|| t.elapsed().as_millis());
+                // Audio ahead of real time: how far the stream led playback when this piece came.
+                let lead = samples as f64 / 24.0 - (t.elapsed().as_millis() as f64 - *first.as_ref().unwrap() as f64);
+                if lead < 0.0 { gaps.push(lead as i64); }
+                samples += v.pcm.len();
+                last = std::time::Instant::now();
+            }
+            (samples, first, gaps, last)
+        });
+        for s in sentences {
+            live.say(&format!("{s} ")).await.unwrap();
+            live.flush().await.unwrap();
+        }
+        live.finish().await.unwrap();
+        let (samples, first, gaps, _) = reader.await.unwrap();
+        println!("first audio {} ms, {:.1} s of audio in {} ms, would-be gaps: {gaps:?}", first.unwrap(), samples as f64 / 24_000.0, t.elapsed().as_millis());
+        assert!(samples > 24_000, "audio came back");
+    }
+
+    /// How soon audio starts when the reply streams in token by token, by
+    /// when the session is told to speak.
+    /// `FISH_API_KEY=… FISH_VOICE=… cargo test -p fish-audio live_tokens -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_tokens() {
+        let var = |k| std::env::var(k).unwrap();
+        let reply = "Sure! Claude Code is a coding assistant that lives in your terminal. It reads your files, writes code, and runs commands for you. Want me to go on?";
+        let tokens: Vec<String> = reply.split_inclusive(' ').map(String::from).collect();
+        for (name, flush_at_sentences) in [("flush at each sentence end", true), ("never flush (Fish decides)", false)] {
+            let fish = FishTts::new("", &var("FISH_API_KEY"), "s2.1-pro-free", &var("FISH_VOICE"), 24_000, 1.0, Http::untraced().unwrap()).unwrap();
+            let (tx, mut rx) = mpsc::channel(256);
+            let mut live = fish.live(tx).await.unwrap().expect("live mode");
+            let t = std::time::Instant::now();
+            let reader = tokio::spawn(async move {
+                let (mut samples, mut first, mut late) = (0usize, None::<u128>, 0f64);
+                while let Some(v) = rx.recv().await {
+                    let now = t.elapsed().as_millis();
+                    let f = *first.get_or_insert(now);
+                    late = late.max(now as f64 - f as f64 - samples as f64 / 24.0); // audio behind real time
+                    samples += v.pcm.len();
+                }
+                (first, samples, late)
+            });
+            for tok in &tokens {
+                live.say(tok).await.unwrap();
+                if flush_at_sentences && tok.trim_end().ends_with(['.', '!', '?']) {
+                    live.flush().await.unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await; // ~40 tokens/s, like an LLM
+            }
+            live.finish().await.unwrap();
+            let (first, samples, late) = reader.await.unwrap();
+            println!("{name}: first audio {} ms after the first token, {:.1} s of audio, worst gap {:.0} ms", first.unwrap(), samples as f64 / 24_000.0, late.max(0.0));
+        }
     }
 }

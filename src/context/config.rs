@@ -20,8 +20,6 @@ pub struct ContextConfig {
     pub recall_top_k: usize,
     /// Soft length cap for the rolling summary.
     pub summary_target_chars: usize,
-    /// Deadline for one summarisation call.
-    pub summary_timeout_ms: u64,
     /// Actor mailbox depth.
     pub channel_capacity: usize,
 }
@@ -36,7 +34,6 @@ impl Default for ContextConfig {
             compose_budget_tokens: 3_000,
             recall_top_k: 3,
             summary_target_chars: 600,
-            summary_timeout_ms: 60_000,
             channel_capacity: 128,
         }
     }
@@ -51,8 +48,8 @@ impl ContextConfig {
         if self.compose_budget_tokens < 256 {
             return bad("compose_budget_tokens must be >= 256");
         }
-        if self.channel_capacity == 0 || self.summary_timeout_ms == 0 || self.summary_target_chars == 0 {
-            return bad("channel_capacity, summary_timeout_ms and summary_target_chars must be > 0");
+        if self.channel_capacity == 0 || self.summary_target_chars == 0 {
+            return bad("channel_capacity and summary_target_chars must be > 0");
         }
         Ok(())
     }

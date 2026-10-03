@@ -1,8 +1,8 @@
-//! # `session::supervisor` — stage supervision + liveness watchdog
+//! # `session::supervisor` — stage supervision
 //!
-//! Every stage runs under a runner that restarts it if it **panics** or is
-//! aborted by the **watchdog** for staying busy on one item longer than
-//! `stage_stall_timeout_ms`. Stages drain `Shared` receivers, so a restarted
+//! Every stage runs under a runner that restarts it if it **panics**. A slow
+//! stage is never cut short: its input queue just grows. Stages drain
+//! `Shared` receivers, so a restarted
 //! stage picks up the same queues and upstream never notices. More than
 //! `max_stage_restarts` within `stage_restart_window_ms` is fatal: the session
 //! reports `SessionEvent::Fatal` and shuts down instead of crash-looping.
@@ -10,12 +10,12 @@
 //! A stage that *returns* (its input closed, or the kill switch) is done.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use tokio::task::{AbortHandle, JoinSet};
-use tracing::{info, warn};
+use tokio::task::JoinSet;
+use tracing::warn;
 
 use crate::events::SessionEvent;
 use crate::stages::{Ctx, Heartbeat, Owned};
@@ -26,22 +26,20 @@ pub type StageFn = Box<dyn Fn(Arc<Heartbeat>) -> BoxFuture<'static, ()> + Send +
 struct Slot {
     name: &'static str,
     hb: Arc<Heartbeat>,
-    abort: Mutex<Option<AbortHandle>>,
 }
 
-/// Spawn every stage under supervision plus the watchdog into `set`.
+/// Spawn every stage under supervision into `set`.
 pub fn supervise(set: &mut JoinSet<()>, ctx: &Ctx, stages: Vec<(&'static str, StageFn)>) {
     let mut slots = Vec::with_capacity(stages.len());
     let mut fns = Vec::with_capacity(stages.len());
     for (name, f) in stages {
-        slots.push(Slot { name, hb: Arc::default(), abort: Mutex::new(None) });
+        slots.push(Slot { name, hb: Arc::default() });
         fns.push(f);
     }
     let slots = Arc::new(slots);
     for (i, f) in fns.into_iter().enumerate() {
         set.spawn(run(ctx.clone(), slots.clone(), i, f));
     }
-    set.spawn(watchdog(ctx.clone(), slots));
 }
 
 async fn run(ctx: Ctx, slots: Arc<Vec<Slot>>, i: usize, stage: StageFn) {
@@ -51,16 +49,14 @@ async fn run(ctx: Ctx, slots: Arc<Vec<Slot>>, i: usize, stage: StageFn) {
     loop {
         slot.hb.reset();
         let mut task = Owned(tokio::spawn(stage(slot.hb.clone())));
-        *slot.abort.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.0.abort_handle());
         let result = (&mut task.0).await;
-        *slot.abort.lock().unwrap_or_else(|p| p.into_inner()) = None;
 
         let err = match result {
             Ok(()) => return,
             Err(_) if ctx.halt.is_killed() => return,
             Err(e) => e,
         };
-        let why = if err.is_panic() { "panicked" } else { "stalled" };
+        let why = if err.is_panic() { "panicked" } else { "was cancelled" };
         while restarts.front().is_some_and(|t| t.elapsed() > window) {
             restarts.pop_front();
         }
@@ -72,28 +68,6 @@ async fn run(ctx: Ctx, slots: Arc<Vec<Slot>>, i: usize, stage: StageFn) {
         warn!(target: "nexus_session", stage = slot.name, "♻️ stage {why} — restarting");
         ctx.events.emit(SessionEvent::StageRestarted { stage: slot.name.into() });
     }
-}
-
-async fn watchdog(ctx: Ctx, slots: Arc<Vec<Slot>>) {
-    let stall = Duration::from_millis(ctx.spec.stage_stall_timeout_ms);
-    let mut tick = tokio::time::interval(Duration::from_millis(ctx.spec.watchdog_interval_ms));
-    loop {
-        tokio::select! {
-            biased;
-            _ = ctx.halt.killed() => break,
-            _ = tick.tick() => {}
-        }
-        for slot in slots.iter() {
-            if slot.hb.busy_for().is_some_and(|d| d > stall) {
-                warn!(target: "nexus_session", stage = slot.name, "🐕 watchdog: stage stalled > {stall:?}");
-                if let Some(h) = slot.abort.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-                    h.abort();
-                }
-                slot.hb.reset();
-            }
-        }
-    }
-    info!(target: "nexus_session", "🐕 watchdog stopped");
 }
 
 #[cfg(test)]
@@ -135,28 +109,5 @@ mod tests {
             }
         }
         assert_eq!((restarted, fatal), (2, true));
-    }
-
-    #[tokio::test]
-    async fn watchdog_restarts_a_stalled_stage() {
-        let (ctx, mut rx) = ctx(Spec { watchdog_interval_ms: 10, stage_stall_timeout_ms: 50, ..Spec::default() });
-        let runs = Arc::new(AtomicU32::new(0));
-        let r = runs.clone();
-        let stage: StageFn = Box::new(move |hb| {
-            let r = r.clone();
-            Box::pin(async move {
-                if r.fetch_add(1, Ordering::SeqCst) == 0 {
-                    let _busy = hb.busy();
-                    std::future::pending::<()>().await; // wedged
-                }
-            })
-        });
-        let mut set = JoinSet::new();
-        supervise(&mut set, &ctx, vec![("wedged", stage)]);
-        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
-        assert!(matches!(ev, SessionEvent::StageRestarted { stage } if stage == "wedged"));
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
-        ctx.halt.decommission();
     }
 }

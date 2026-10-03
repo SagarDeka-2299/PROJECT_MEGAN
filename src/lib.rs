@@ -37,6 +37,8 @@
 //!         turn_judge: None,
 //!         embedder: None,
 //!         answer_check: None,
+//!         store: None,
+//!         fillers: None,
 //!     };
 //!     let (session, mut io) = NexusSession::awaken(Spec::default(), backends, context)?;
 //!     io.input_tx.send(vec![0u8; 640])?;                // mic PCM in (never waits)

@@ -26,7 +26,6 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -130,11 +129,7 @@ impl Engine {
         }
         batch.extend(self.working.iter().take(n).flat_map(render));
         let summarizer = self.summarizer.clone();
-        let timeout = Duration::from_millis(self.cfg.summary_timeout_ms);
-        self.compacting = Some(tokio::spawn(async move {
-            let r = crate::resilience::deadline(timeout, "summarizer", summarizer.summarize(&batch)).await;
-            (n, r)
-        }));
+        self.compacting = Some(tokio::spawn(async move { (n, summarizer.summarize(&batch).await) }));
     }
 
     fn compacted(&mut self, n: usize, result: anyhow::Result<String>) {
@@ -295,7 +290,7 @@ mod tests {
     }
 
     async fn settle() {
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     }
 
     #[tokio::test]

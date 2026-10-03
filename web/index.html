@@ -35,6 +35,7 @@ html, body { margin: 0; background: var(--canvas); color: var(--ink); font: 400 
 button, input { font: inherit; color: inherit; }
 
 /* atmosphere: two slow pastel orbs behind everything */
+html { overflow-x: clip; } /* the blurred backdrop bleeds past the edges by design */
 .atmos { position: fixed; inset: -20vmax; pointer-events: none; z-index: 0; filter: blur(80px); opacity: 0.55; }
 .atmos::before, .atmos::after { content: ''; position: absolute; border-radius: 50%; width: 55vmax; height: 55vmax; }
 .atmos::before { left: 5%; top: 0; background: radial-gradient(circle, var(--mint), transparent 65%); animation: drift 40s ease-in-out infinite alternate; }
@@ -153,7 +154,39 @@ header .btn { height: 34px; }
 .note { font-size: 12.5px; color: var(--muted); }
 .voice-body { display: grid; gap: 12px; }
 .voice-body [hidden] { display: none !important; }
-.voice-body audio { width: 100%; height: 40px; }
+/* Waveform player (audio-waveform-card): ink play circle, rounded bars, the
+   played part in the pastel gradient; click the wave to seek. */
+.player { display: flex; align-items: center; gap: 12px; padding: 10px 14px 10px 10px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--card); }
+.player .play { flex: none; width: 36px; height: 36px; border-radius: 50%; border: 0; background: var(--ink-2); color: var(--canvas); display: grid; place-items: center; cursor: pointer; transition: transform 150ms, background 150ms; }
+.player .play:hover { background: var(--ink); transform: scale(1.04); }
+.player .play:disabled { opacity: 0.35; cursor: default; transform: none; }
+.player .play svg { width: 14px; height: 14px; fill: currentColor; }
+.player canvas { flex: 1; min-width: 0; height: 40px; cursor: pointer; display: block; }
+.player .time { flex: none; min-width: 74px; text-align: right; font: 500 12px/1 var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); }
+/* The whole call: you on the top lane, VESPER on the bottom; the turn being
+   heard is ringed in its speaker's colour; click a turn to hear it. */
+.callplayer { margin-bottom: 8px; }
+.callplayer[hidden], .lanekey[hidden] { display: none; } /* their display: flex would beat `hidden` */
+.callplayer canvas { height: 56px; }
+.lanekey { display: flex; gap: 16px; margin: 0 0 14px 4px; font: 500 12px/1 var(--sans); color: var(--muted); }
+.lanekey i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.lanekey .you { background: var(--you); }
+.lanekey .vesper { background: var(--vesper); }
+.msg[data-from] .body { cursor: pointer; transition: box-shadow 150ms; }
+.msg.you.now .body { box-shadow: 0 0 0 2px var(--you); }
+.msg.vesper.now .body { box-shadow: 0 0 0 2px var(--vesper); }
+.msg.floating .body { border: 1px dashed color-mix(in srgb, var(--you) 70%, var(--hairline)); }
+.fillers { border-top: 1px solid var(--hairline); padding-top: 16px; display: grid; gap: 12px; }
+/* Fillers as capsules, each with its remove button */
+.caps { display: flex; flex-wrap: wrap; gap: 8px; }
+.cap { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 4px 0 14px; border-radius: 999px; background: var(--strong); border: 1px solid var(--hairline); font: 500 13.5px/1 var(--sans); color: var(--ink-2); }
+.cap.learned { background: color-mix(in srgb, var(--mint) 45%, var(--card)); }
+.cap.added { background: color-mix(in srgb, var(--lavender) 45%, var(--card)); }
+.cap button { width: 24px; height: 24px; border-radius: 50%; border: 0; background: transparent; color: var(--muted); font-size: 16px; line-height: 1; cursor: pointer; display: grid; place-items: center; }
+.cap button:hover { background: color-mix(in srgb, var(--error) 14%, var(--card)); color: var(--error); }
+.cap button:focus-visible { outline: 2px solid var(--ink-2); outline-offset: 1px; }
+.cap button:disabled { opacity: 0.35; cursor: default; background: transparent; color: var(--muted); }
+.fillers .eyebrow { margin: 0; }
 .note.ok { color: var(--success); }
 .note.bad { color: var(--error); }
 .dot.rec { display: inline-block; background: var(--error); animation: blink 1s infinite; }
@@ -171,10 +204,43 @@ header .btn { height: 34px; }
 .rec-box.done .rec-track:not(.rec-level) > div { background: var(--success); }
 
 /* event log */
-.log { font: 12px/1.6 var(--mono); color: var(--body); height: 180px; overflow-y: auto; }
-.log div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.log .t { color: var(--muted-soft); margin-right: 10px; }
-.log .ty { color: var(--ink-2); margin-right: 8px; }
+.log { color: var(--body); height: 420px; overflow-y: auto; }
+.log { font: 13px/1.5 var(--sans); }
+.log .turn { position: sticky; top: 0; z-index: 1; background: var(--card); padding: 10px 0 6px; font: 600 11px/1.4 var(--sans); letter-spacing: 0.9px; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--hairline); }
+.log .ev { display: grid; grid-template-columns: 52px 92px minmax(0, 1fr) 14px; gap: 10px; align-items: baseline; padding: 7px 4px; border-bottom: 1px solid var(--hairline); cursor: pointer; border-radius: 6px; }
+.log .ev:hover { background: var(--canvas-soft); }
+.log .ev.quiet { padding: 3px 4px; }
+.log .t { font: 12px/1.5 var(--mono); color: var(--muted-soft); font-variant-numeric: tabular-nums; text-align: right; }
+.log .st { justify-self: start; font: 500 11px/1 var(--sans); padding: 4px 8px; border-radius: 999px; background: var(--strong); color: var(--ink-2); white-space: nowrap; }
+.log .st.hearing_user { background: color-mix(in srgb, var(--sky) 45%, var(--card)); }
+.log .st.thinking { background: color-mix(in srgb, var(--lavender) 45%, var(--card)); }
+.log .st.speaking { background: color-mix(in srgb, var(--peach) 45%, var(--card)); }
+.log .d { overflow-wrap: anywhere; color: var(--ink-2); }
+.log .d .q, .log .ev.quiet .d { color: var(--muted); font-size: 12px; }
+.log .kf { color: var(--muted-soft); font-size: 10px; }
+.log .state { margin: 0 0 8px 62px; padding: 10px 12px; max-height: 280px; overflow: auto; font: 11.5px/1.5 var(--mono); color: var(--body); background: var(--canvas-soft); border: 1px solid var(--hairline); border-radius: 10px; }
+@media (max-width: 640px) { .log .ev { grid-template-columns: 44px minmax(0, 1fr) 12px; } .log .st { display: none; } .log .state { margin-left: 0; } }
+/* conversation picker: live, or a past call */
+.pick { height: 30px; max-width: min(280px, 52vw); padding: 0 30px 0 12px; border-radius: 999px; border: 1px solid var(--hairline); background: var(--card) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23777169' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 12px center; box-shadow: var(--shadow); font: 500 12.5px/1 var(--sans); color: var(--ink-2); appearance: none; -webkit-appearance: none; cursor: pointer; text-overflow: ellipsis; outline: none; }
+.pick:focus { border-color: var(--ink-2); }
+/* per-module latency */
+.mods { display: grid; gap: 10px; margin-top: 12px; }
+.mod { display: grid; grid-template-columns: minmax(110px, 1.1fr) repeat(3, minmax(0, 1fr)); gap: 10px; align-items: center; padding: 12px 14px; border-radius: 12px; background: var(--canvas-soft); border: 1px solid var(--hairline); }
+.mod .name { font-weight: 500; color: var(--ink-2); display: flex; align-items: center; gap: 8px; }
+.mod .name i { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.mod .name small { display: block; font: 400 11.5px/1.3 var(--sans); color: var(--muted); }
+.mod .k { font-size: 11.5px; color: var(--muted); }
+.mod .v { font: 300 20px/1.15 var(--display); font-variant-numeric: tabular-nums; color: var(--ink); }
+.mods-head { margin-top: 22px; }
+/* latency by input length (System 1's whole reply comes at once) */
+.mod .groups { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: 10px; padding-top: 8px; border-top: 1px solid var(--hairline); }
+.mod .groups > .k { grid-column: 1 / -1; }
+.grp { display: grid; gap: 4px; }
+.grp .col { height: 52px; display: flex; align-items: flex-end; }
+.grp .col span { width: 100%; border-radius: 6px 6px 2px 2px; background: linear-gradient(var(--lavender), var(--sky)); min-height: 3px; }
+.grp .gv { font: 500 12px/1.2 var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.grp .gk { font: 400 11px/1.2 var(--mono); color: var(--muted); }
+@media (max-width: 640px) { .mod { grid-template-columns: repeat(3, minmax(0, 1fr)); } .mod .name { grid-column: 1 / -1; } }
 
 .toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 20px); opacity: 0; padding: 10px 16px; border-radius: 999px; background: var(--ink-2); color: var(--canvas); font-size: 13.5px; transition: all 250ms; z-index: 5; pointer-events: none; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
@@ -238,10 +304,12 @@ header .btn { height: 34px; }
       </section>
 
       <section class="card">
-        <p class="eyebrow">Latency <span class="aside">last turn · per turn below</span></p>
+        <p class="eyebrow">Latency <span class="aside" id="latAside">last turn · per turn below</span></p>
         <div class="lat-top"><span class="n" id="latN">—</span><span class="u" id="latU"></span><span class="l">from you stopping to VESPER's first sound</span></div>
         <div class="bars" id="bars"></div>
         <div class="hist" id="hist" aria-label="response time per turn"></div>
+        <div class="mods-head"><p class="eyebrow" style="margin:0">Per module <span class="aside"><button class="seg on" data-lscope="call">this conversation</button><button class="seg" data-lscope="total">all time</button></span></p></div>
+        <div class="mods" id="mods"></div>
       </section>
 
       <section class="card">
@@ -250,7 +318,7 @@ header .btn { height: 34px; }
           <p class="note" id="voiceNote">Record or upload at least 8 s of your voice. Once saved, only your voice starts turns and interrupts VESPER.</p>
           <div id="voiceSaved" hidden>
             <p class="note" style="margin:0 0 6px">Saved recording · what vesperd uses</p>
-            <audio id="voiceSavedAudio" controls preload="metadata"></audio>
+            <div class="player" id="voiceSavedPlayer"></div>
           </div>
           <div class="row" id="voicePick">
             <button class="btn primary" id="voiceRec"><span class="dot" id="recDot" hidden></span> <span id="voiceRecLabel">Record</span></button>
@@ -265,8 +333,17 @@ header .btn { height: 34px; }
             <div class="rec-track rec-level" aria-label="microphone level"><div id="voiceLevel"></div></div>
           </div>
           <div id="voicePreview" hidden>
-            <audio id="voiceAudio" controls></audio>
+            <div class="player" id="voicePreviewPlayer"></div>
             <div class="row" style="margin-top:10px"><span class="note" id="voiceLen"></span><span class="spacer"></span><button class="btn" id="voiceCancel">Cancel</button><button class="btn primary" id="voiceSave">Save</button></div>
+          </div>
+          <div class="fillers">
+            <p class="eyebrow">Fillers <span class="aside"><span class="pill" id="fillerCount">0 fillers</span></span></p>
+            <p class="note" id="fillerNote" style="margin:0">Said over VESPER, these keep it talking. Add one and it is spoken in your cloned voice; fillers you say in calls are learned.</p>
+            <div class="caps" id="fillerList"></div>
+            <form class="row" id="fillerForm">
+              <input type="text" id="fillerText" placeholder="e.g. Yeah sure" aria-label="New filler" maxlength="24">
+              <button class="btn primary" id="fillerAdd">Add</button>
+            </form>
           </div>
         </div>
       </section>
@@ -274,8 +351,15 @@ header .btn { height: 34px; }
 
     <div class="col">
       <section class="card">
-        <p class="eyebrow">Conversation <span class="aside" id="convoAside"></span></p>
+        <p class="eyebrow">Conversation <span class="aside"><span class="note" id="convoAside"></span><select class="pick" id="callPick" aria-label="Show a conversation"><option value="live">Live</option></select></span></p>
+        <div class="player callplayer" id="callPlayer" hidden></div>
+        <div class="lanekey" id="callKey" hidden><span><i class="you"></i>You</span><span><i class="vesper"></i>VESPER</span></div>
         <div class="convo" id="convo"><div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div></div>
+      </section>
+
+      <section class="card">
+        <p class="eyebrow">Events <span class="aside"><span class="note" id="evCount">0 events</span><button class="seg" id="evAll" title="also show mic levels, tokens and other per-frame changes">every frame</button></span></p>
+        <div class="log" id="log" aria-label="events of the conversation"></div>
       </section>
 
       <section class="card">
@@ -308,10 +392,6 @@ header .btn { height: 34px; }
         </div>
       </section>
 
-      <section class="card">
-        <p class="eyebrow">Events <span class="aside" id="evCount">0</span></p>
-        <div class="log" id="log"></div>
-      </section>
     </div>
   </div>
 </div>
@@ -378,9 +458,15 @@ requestAnimationFrame(frame);
 // ── conversation ─────────────────────────────────────────────────────────
 const convo = $('convo');
 let msgs = [], liveTokens = '', liveYou = '', pendingTag = null;
+// What the conversation, events, latency and usage show: the live call, or a past one.
+let view = 'live', past = null, calls = [];
 function last(kind) { const m = msgs[msgs.length - 1]; return m && m.kind === kind ? m : null; }
+// The reply being delivered: the last message that is not a floating aside (said
+// over it, place unknown — shown after it), if it is VESPER's.
+function reply() { const m = msgs.findLast((x) => !x.floating); return m && m.kind === 'vesper' ? m : null; }
 function push(kind, text, extra = {}) { const m = { kind, text, ...extra }; msgs.push(m); return m; }
 function renderConvo() {
+  if (view !== 'live') return renderPast();
   // Words heard while you speak go on your open message (or a new one), in italics.
   const open = last('you') && !last('you').closed;
   const shown = liveYou && !open ? [...msgs, { kind: 'you', text: '' }] : msgs;
@@ -389,11 +475,12 @@ function renderConvo() {
   convo.innerHTML = shown.map((m, i) => {
     if (m.kind === 'agent') return `<div class="msg agent"><div class="body">${esc(m.text)}</div></div>`;
     const tail = i === shown.length - 1;
-    const live = m.kind === 'vesper' && tail && liveTokens;
+    const live = m.kind === 'vesper' && m === reply() && liveTokens;
     const text = m.text + (live ? (m.text ? ' ' : '') + liveTokens : '');
     const hearing = m.kind === 'you' && tail && liveYou ? `${m.text ? ' ' : ''}<span class="hearing">${esc(liveYou)}</span>` : '';
     const tag = m.tag ? `<span class="tag">${esc(m.tag)}</span>` : '';
-    return `<div class="msg ${m.kind}${live ? ' live' : ''}"><div class="who2">${m.kind === 'you' ? 'You' : 'VESPER'} ${tag}</div><div class="body">${esc(text)}${hearing}</div>${m.cut ? '<div class="cut">interrupted — only the start was heard</div>' : ''}</div>`;
+    const during = m.floating ? '<span class="note">said during the answer · VESPER continued the answer</span>' : '';
+    return `<div class="msg ${m.kind}${live ? ' live' : ''}${m.floating ? ' floating' : ''}"><div class="who2">${m.kind === 'you' ? 'You' : 'VESPER'} ${tag}${during}</div><div class="body">${esc(text)}${hearing}</div>${m.cut ? '<div class="cut">interrupted — only the start was heard</div>' : ''}</div>`;
   }).join('');
   if (nearBottom) convo.scrollTop = convo.scrollHeight;
   $('convoAside').textContent = `${msgs.filter((m) => m.kind === 'you').length} from you · ${msgs.filter((m) => m.kind === 'vesper').length} replies`;
@@ -411,29 +498,49 @@ function onEvent(t, ev) {
     case 'user_transcript': { liveYou = ''; const m = last('you'); if (m && !m.closed) m.text += ' ' + data; else push('you', data); flash('asr'); break; }
     case 'gate_fired': { const m = last('you'); if (m) m.closed = true; flash('context', 1200); break; }
     case 'cache_lookup': pendingTag = data.route === 'as_is' ? `cached answer · as-is ${data.score.toFixed(2)}` : data.route === 'as_context' ? `cache as context ${data.score.toFixed(2)}` : null; flash('cache', 1400); break;
-    case 'assistant_token': { if (!last('vesper') || last('vesper').done) push('vesper', '', takeTag()); liveTokens += data; break; }
-    case 'assistant_sentence': { let m = last('vesper'); if (!m || m.done) m = push('vesper', '', takeTag()); m.text = (m.text ? m.text + ' ' : '') + data.trim(); liveTokens = ''; break; }
+    case 'assistant_token': { if (!reply() || reply().done) push('vesper', '', takeTag()); liveTokens += data; break; }
+    case 'assistant_sentence': { let m = reply(); if (!m || m.done) m = push('vesper', '', takeTag()); m.text = (m.text ? m.text + ' ' : '') + data.trim(); liveTokens = ''; break; }
     case 'playback_held': flushPlayback(); break; // a resume resends from the cut
-    case 'barge_in': { flushPlayback(); const m = last('vesper'); if (m) { m.cut = true; m.done = true; } liveTokens = ''; flash('vad', 1200); break; }
+    case 'aside': { // said over the answer, which went on: the answer splits after the words heard by then
+      if (data.heard == null) { push('you', data.said, { closed: true, aside: true, floating: true }); break; } // place unknown: after the answer
+      // `heard` counts from the reply's start: earlier pieces of it (split off by earlier asides) are behind.
+      const i = msgs.map((x) => x.kind).lastIndexOf('vesper'), m = msgs[i];
+      let start = i; while (start > 0 && (msgs[start - 1].kind === 'vesper' || msgs[start - 1].aside)) start--;
+      const before = msgs.slice(start, i).filter((x) => x.kind === 'vesper').reduce((s, x) => s + x.text.split(/\s+/).filter(Boolean).length, 0);
+      const n = Math.max(0, (data.heard || '').split(/\s+/).filter(Boolean).length - before);
+      const words = m ? m.text.split(/\s+/).filter(Boolean) : [];
+      if (m && n <= words.length) {
+        const rest = words.slice(n).join(' ');
+        if (n === 0) msgs.splice(i, 0, { kind: 'you', text: data.said, closed: true, aside: true });
+        else { m.text = words.slice(0, n).join(' '); msgs.splice(i + 1, 0, { kind: 'you', text: data.said, closed: true, aside: true }, ...(rest ? [{ kind: 'vesper', text: rest, done: m.done }] : [])); }
+        if (rest && n) m.done = true;
+      } else push('you', data.said, { closed: true, aside: true });
+      break;
+    }
+    case 'barge_in': { flushPlayback(); const m = reply(); if (m) { m.cut = true; m.done = true; } liveTokens = ''; flash('vad', 1200); break; }
     case 'insert_started': { const label = { event: `event · ${data.text}`, speech: 'inserted speech', sound: 'inserted sound' }[data.kind]; closeReply(); push('agent', `agent → ${label}`); break; }
     case 'agent_interrupt': push('agent', 'agent → interrupt'); break;
     case 'turn_judged': flash('judge', 1500); break;
     case 'state': if (data === 'listening' || data === 'hearing_user') closeReply(); break;
   }
-  if (!QUIET.has(type)) {
-    const row = document.createElement('div');
-    const d = data === null || data === undefined ? '' : typeof data === 'string' ? data : JSON.stringify(data);
-    row.innerHTML = `<span class="t">${(t / 1000).toFixed(1)}s</span><span class="ty">${type}</span>${esc(d)}`;
-    log.prepend(row); while (log.children.length > 80) log.lastChild.remove();
-  }
-  $('evCount').textContent = `${events} received`;
-  if (!QUIET.has(type) || type === 'assistant_token' || type === 'user_hearing') renderConvo();
+  if (view === 'live' && (!QUIET.has(type) || type === 'assistant_token' || type === 'user_hearing')) renderConvo();
 }
 function takeTag() { const tag = pendingTag; pendingTag = null; return tag ? { tag } : {}; }
-function closeReply() { const m = last('vesper'); if (m) m.done = true; liveTokens = ''; }
+function closeReply() { const m = reply(); if (m) m.done = true; liveTokens = ''; }
 
 // ── snapshot → hero, stages, latency, agent ─────────────────────────────
 const latHist = [];
+// The last turn's latency (bars, big number) and the response time per turn.
+function drawLatency(L, hist) {
+  L = L || {};
+  const parts = [['turn detect', L.turn_detect, 'var(--sky)'], ['ASR', L.asr, 'var(--mint)'], ['LLM first token', L.llm_first_token, 'var(--lavender)'], ['first audio', L.first_audio, 'var(--peach)']];
+  const max = Math.max(1, ...parts.map((p) => p[1] || 0));
+  $('bars').innerHTML = parts.map(([k, v, c]) => `<div class="bar"><span>${k}</span><div class="track"><div class="fill" style="width:${v ? Math.max(3, 100 * v / max) : 0}%;background:${c}"></div></div><span class="v">${fmt(v)}</span></div>`).join('');
+  const [n, u] = L.response == null ? ['—', ''] : L.response < 1000 ? [L.response, 'ms'] : [(L.response / 1000).toFixed(2), 's'];
+  $('latN').textContent = n; $('latU').textContent = u;
+  const hmax = Math.max(1, ...hist);
+  $('hist').innerHTML = hist.map((v) => `<span style="height:${Math.max(8, 100 * v / hmax)}%" title="${fmt(v)}"></span>`).join('');
+}
 function onSnapshot(s) {
   const first = !snap; snap = s;
   if (inCall) callStart = Date.now() - s.t_ms;
@@ -448,16 +555,9 @@ function onSnapshot(s) {
   if (s.notice && s.t_ms - s.notice.t_ms < 8000) meta.push(`<span class="chip" style="color:${s.notice.error ? 'var(--error)' : 'var(--ink-2)'}"><i></i>${esc(s.notice.text)}</span>`);
   $('meta').innerHTML = meta.join('');
   // latency
-  const L = s.latency, parts = [['turn detect', L.turn_detect, 'var(--sky)'], ['ASR', L.asr, 'var(--mint)'], ['LLM first token', L.llm_first_token, 'var(--lavender)'], ['first audio', L.first_audio, 'var(--peach)']];
-  const max = Math.max(1, ...parts.map((p) => p[1] || 0));
-  $('bars').innerHTML = parts.map(([k, v, c]) => `<div class="bar"><span>${k}</span><div class="track"><div class="fill" style="width:${v ? Math.max(3, 100 * v / max) : 0}%;background:${c}"></div></div><span class="v">${fmt(v)}</span></div>`).join('');
-  if (L.response != null) {
-    const [n, u] = L.response < 1000 ? [L.response, 'ms'] : [(L.response / 1000).toFixed(2), 's'];
-    $('latN').textContent = n; $('latU').textContent = u;
-    if (latHist[latHist.length - 1] !== L.response) { latHist.push(L.response); if (latHist.length > 24) latHist.shift(); }
-  }
-  const hmax = Math.max(1, ...latHist);
-  $('hist').innerHTML = latHist.map((v) => `<span style="height:${Math.max(8, 100 * v / hmax)}%" title="${fmt(v)}"></span>`).join('');
+  const L = s.latency;
+  if (L.response != null && latHist[latHist.length - 1] !== L.response) { latHist.push(L.response); if (latHist.length > 24) latHist.shift(); }
+  if (view === 'live') liveLatency();
   // agent
   $('sQueued').textContent = s.agent.queued; $('sDelivered').textContent = s.agent.delivered;
   $('sInterrupts').textContent = s.agent.interrupts; $('sCache').textContent = s.cache.entries;
@@ -633,6 +733,150 @@ function callBtn() {
   voiceUi();
 }
 
+// ── Waveform player: decode → peaks → rounded bars; the played part in the
+// pastel gradient. One plays at a time. ──
+const ICON_PLAY = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11a.5.5 0 0 0 .77.42l8.5-5.5a.5.5 0 0 0 0-.84l-8.5-5.5A.5.5 0 0 0 4 2.5z"/></svg>';
+const ICON_PAUSE = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="2.5" width="3" height="11" rx="1"/><rect x="9.5" y="2.5" width="3" height="11" rx="1"/></svg>';
+const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+class Wave {
+  static playing = null;
+  constructor(el, { label = 'audio' } = {}) {
+    this.el = el; this.peaks = null; this.url = null; this.hover = -1;
+    el.innerHTML = `<button class="play" aria-label="Play ${label}" disabled>${ICON_PLAY}</button><canvas></canvas><span class="time">0:00</span>`;
+    [this.btn, this.canvas, this.time] = el.children;
+    this.audio = new Audio();
+    this.audio.onended = () => { this.set(false); this.draw(); };
+    this.btn.onclick = () => this.toggle();
+    this.canvas.onclick = (e) => { if (!this.peaks) return; this.audio.currentTime = this.at(e) * this.audio.duration; if (this.audio.paused) this.toggle(); else this.draw(); };
+    this.canvas.onmousemove = (e) => { this.hover = this.at(e); this.draw(); };
+    this.canvas.onmouseleave = () => { this.hover = -1; this.draw(); };
+    new ResizeObserver(() => this.draw()).observe(this.canvas);
+    this.draw();
+  }
+  at(e) { const r = this.canvas.getBoundingClientRect(); return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)); }
+  async load(url) {
+    this.clear();
+    const token = this.url = url;
+    try {
+      const bytes = await (await fetch(url, { cache: 'no-store' })).arrayBuffer();
+      if (token !== this.url) return;
+      const buf = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(bytes.slice(0));
+      const x = buf.getChannelData(0), n = 120, step = Math.max(1, Math.floor(x.length / n));
+      const peaks = Array.from({ length: n }, (_, i) => { let m = 0; for (let j = i * step, e = Math.min(x.length, j + step); j < e; j++) m = Math.max(m, Math.abs(x[j])); return m; });
+      const top = Math.max(...peaks, 1e-4);
+      this.peaks = peaks.map((p) => Math.sqrt(p / top)); // perceptual: quiet parts stay visible
+      this.audio.src = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+      this.duration = buf.duration; this.time.textContent = `0:00 / ${fmtTime(buf.duration)}`;
+      this.btn.disabled = false; this.draw();
+    } catch (e) { if (token === this.url) { this.time.textContent = 'unavailable'; } }
+  }
+  clear() {
+    this.stop(); if (this.audio.src) URL.revokeObjectURL(this.audio.src);
+    this.audio.removeAttribute('src'); this.url = null; this.peaks = null; this.btn.disabled = true; this.time.textContent = '0:00'; this.draw();
+  }
+  set(on) { this.btn.innerHTML = on ? ICON_PAUSE : ICON_PLAY; this.btn.setAttribute('aria-label', on ? 'Pause' : 'Play'); }
+  stop() { if (!this.audio.paused) this.audio.pause(); this.set(false); if (Wave.playing === this) Wave.playing = null; }
+  toggle() {
+    if (!this.peaks) return;
+    if (!this.audio.paused) return this.stop(), this.draw();
+    const prev = Wave.playing;
+    if (prev && prev !== this) { prev.stop(); prev.draw(); }
+    Wave.playing = this; this.set(true);
+    this.audio.play().catch(() => this.stop());
+    const tick = () => { this.draw(); if (!this.audio.paused) requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+  }
+  draw() {
+    const c = this.canvas, dpr = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+    if (!w || !h) return;
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+    const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+    const css = getComputedStyle(document.documentElement), v = (k) => css.getPropertyValue(k).trim();
+    const bw = w < 140 ? 2 : 3, gap = w < 140 ? 2 : 2, n = Math.max(8, Math.floor((w + gap) / (bw + gap)));
+    const played = this.audio.duration ? this.audio.currentTime / this.audio.duration : 0;
+    const grad = g.createLinearGradient(0, 0, w, 0);
+    grad.addColorStop(0, v('--mint')); grad.addColorStop(0.5, v('--lavender')); grad.addColorStop(1, v('--peach'));
+    const ink = v('--ink-2'), rest = v('--hairline-strong');
+    for (let i = 0; i < n; i++) {
+      const p = this.peaks ? this.peaks[Math.floor((i / n) * this.peaks.length)] : 0.12;
+      const bh = Math.max(3, p * (h - 2)), x = i * (bw + gap), f = (i + 0.5) / n;
+      g.fillStyle = !this.peaks ? rest : f <= played ? grad : this.hover >= 0 && f <= this.hover ? ink : rest;
+      g.globalAlpha = !this.peaks ? 0.6 : f <= played ? 1 : this.hover >= 0 && f <= this.hover ? 0.28 : 1;
+      g.beginPath(); g.roundRect(x, (h - bh) / 2, bw, bh, bw / 2); g.fill();
+    }
+    g.globalAlpha = 1;
+    if (this.duration) this.time.textContent = `${fmtTime(this.audio.currentTime)} / ${fmtTime(this.duration)}`;
+  }
+}
+
+// The whole call's recording (stereo: you left, VESPER right) as two lanes;
+// `onTime(ms)` follows playback so the transcript can ring the turn heard.
+class CallPlayer {
+  constructor(el, onTime) {
+    this.el = el; this.onTime = onTime; this.peaks = null; this.url = null;
+    el.innerHTML = `<button class="play" aria-label="Play the call" disabled>${ICON_PLAY}</button><canvas></canvas><span class="time">0:00</span>`;
+    [this.btn, this.canvas, this.time] = el.children;
+    this.audio = new Audio();
+    this.audio.onended = () => { this.set(false); this.tick(); };
+    this.btn.onclick = () => (this.audio.paused ? this.play() : (this.audio.pause(), this.set(false)));
+    this.canvas.onclick = (e) => { const r = this.canvas.getBoundingClientRect(); this.seek(((e.clientX - r.left) / r.width) * (this.duration || 0)); };
+    new ResizeObserver(() => this.draw()).observe(this.canvas);
+  }
+  hide() { this.audio.pause(); this.set(false); this.el.hidden = $('callKey').hidden = true; this.peaks = null; this.url = null; }
+  async load(url) {
+    this.hide();
+    const token = this.url = url;
+    try {
+      const r = await fetch(url, { cache: 'no-store' });
+      if (!r.ok) return;
+      const bytes = await r.arrayBuffer();
+      if (token !== this.url) return;
+      const buf = await new OfflineAudioContext(2, 1, 16000).decodeAudioData(bytes.slice(0));
+      if (token !== this.url || buf.duration < 0.5) return;
+      const n = 480, lane = (x) => { const step = Math.max(1, Math.floor(x.length / n)); return Array.from({ length: n }, (_, i) => { let m = 0; for (let j = i * step, e = Math.min(x.length, j + step); j < e; j++) m = Math.max(m, Math.abs(x[j])); return m; }); };
+      const you = lane(buf.getChannelData(0)), ves = lane(buf.numberOfChannels > 1 ? buf.getChannelData(1) : new Float32Array(0));
+      const top = Math.max(...you, ...ves, 1e-4);
+      this.peaks = [you, ves].map((p) => p.map((v) => Math.sqrt(v / top)));
+      if (this.audio.src) URL.revokeObjectURL(this.audio.src);
+      this.audio.src = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+      this.duration = buf.duration; this.btn.disabled = false;
+      this.el.hidden = $('callKey').hidden = false; this.tick();
+    } catch { /* no recording for this call */ }
+  }
+  set(on) { this.btn.innerHTML = on ? ICON_PAUSE : ICON_PLAY; this.btn.setAttribute('aria-label', on ? 'Pause the call' : 'Play the call'); }
+  play() { if (!this.peaks) return; this.audio.play().then(() => { this.set(true); const loop = () => { this.tick(); if (!this.audio.paused) requestAnimationFrame(loop); }; requestAnimationFrame(loop); }).catch(() => this.set(false)); }
+  seek(sec, andPlay = false) { if (!this.peaks) return; this.audio.currentTime = Math.max(0, Math.min(sec, this.duration)); this.tick(); if (andPlay && this.audio.paused) this.play(); }
+  tick() { this.draw(); this.time.textContent = `${fmtTime(this.audio.currentTime)} / ${fmtTime(this.duration || 0)}`; this.onTime(this.audio.currentTime * 1000); }
+  draw() {
+    const c = this.canvas, dpr = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+    if (!w || !h || !this.peaks) return;
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+    const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+    const bw = 2, gap = 1, n = Math.floor((w + gap) / (bw + gap)), played = this.duration ? this.audio.currentTime / this.duration : 0;
+    const laneH = (h - 6) / 2;
+    [[this.peaks[0], cssVar('--you'), 0], [this.peaks[1], cssVar('--vesper'), laneH + 6]].forEach(([p, color, y0]) => {
+      g.fillStyle = color;
+      for (let i = 0; i < n; i++) {
+        const v = p.length ? p[Math.floor((i / n) * p.length)] : 0, bh = Math.max(1.5, v * (laneH - 2)), f = (i + 0.5) / n;
+        g.globalAlpha = f <= played ? 1 : 0.38;
+        g.fillRect(i * (bw + gap), y0 + (laneH - bh) / 2, bw, bh);
+      }
+    });
+    g.globalAlpha = 1; g.fillStyle = cssVar('--ink-2'); g.fillRect(Math.round(played * w), 0, 1.5, h);
+  }
+}
+const callPlayer = new CallPlayer($('callPlayer'), (ms) => ringTurn(ms));
+// Ring the turn heard at `ms` (its from/to, or until the next turn starts).
+function ringTurn(ms) {
+  const els = [...convo.querySelectorAll('.msg[data-from]')];
+  els.forEach((el, i) => {
+    const from = +el.dataset.from, to = el.dataset.to ? +el.dataset.to : (els[i + 1] ? +els[i + 1].dataset.from : Infinity);
+    const on = ms >= from && ms < Math.max(to, from + 400);
+    if (on && !el.classList.contains('now') && !callPlayer.audio.paused) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    el.classList.toggle('now', on && ms > 0);
+  });
+}
+
 // ── Your voice: record or upload → preview → save; vesperd makes the voiceprint ──
 // Success or failure shows only once vesperd answers (a `voice` or `error` frame).
 const MIN_S = 8, MAX_S = 60;
@@ -655,6 +899,7 @@ function voiceUi(note, kind = '') {
   $('voiceForget').disabled = !live || !control || v.saving;
   if (v.pcm) $('voiceLen').textContent = v.pcm.length < MIN_S * 16000 ? `${(v.pcm.length / 16000).toFixed(1)} s — too short, record at least ${MIN_S} s` : `${(v.pcm.length / 16000).toFixed(1)} s`;
   if (note !== undefined) { $('voiceNote').textContent = note; $('voiceNote').className = 'note' + (kind ? ' ' + kind : ''); }
+  if (typeof fillerUi === 'function') fillerUi();
 }
 function preview(pcm) {
   v.pcm = pcm.length > MAX_S * 16000 ? pcm.subarray(0, MAX_S * 16000) : pcm;
@@ -664,7 +909,7 @@ function preview(pcm) {
   v.pcm.forEach((x, i) => d.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x)) * 0x7fff, true));
   if (v.url) URL.revokeObjectURL(v.url);
   v.url = URL.createObjectURL(new Blob([d], { type: 'audio/wav' }));
-  $('voiceAudio').src = v.url;
+  previewWave.load(v.url);
   voiceUi(pcm.length > MAX_S * 16000 ? `Using the first ${MAX_S} s. Listen back, then save it or cancel.` : 'Listen back, then save it or cancel.');
 }
 async function record() {
@@ -710,7 +955,7 @@ async function upload(file) {
     preview((await off.startRendering()).getChannelData(0));
   } catch (e) { voiceUi(`Could not read that file: ${e.message || e}`, 'bad'); }
 }
-function cancel() { v.pcm = null; if (v.url) URL.revokeObjectURL(v.url); v.url = null; $('voiceAudio').removeAttribute('src'); voiceUi('Record or upload at least 8 s of your voice. Once saved, only your voice starts turns and interrupts VESPER.'); }
+function cancel() { v.pcm = null; if (v.url) URL.revokeObjectURL(v.url); v.url = null; previewWave.clear(); voiceUi('Record or upload at least 8 s of your voice. Once saved, only your voice starts turns and interrupts VESPER.'); }
 function sendVoice(cmd) {
   if (!ws || ws.readyState !== 1) return voiceUi('Not connected to vesperd.', 'bad');
   v.saving = cmd.op; voiceUi(cmd.op === 'enroll' ? 'Saving… vesperd is making your voiceprint.' : 'Forgetting your voice…');
@@ -727,10 +972,13 @@ function voiceAnswer(status, error) {
   const op = v.saving; v.saving = false;
   if (status) {
     v.status = status;
-    // vesperd keeps the recording; a fresh URL each time it changes (never a stale copy).
-    const a = $('voiceSavedAudio');
-    if (status.enrolled) a.src = `${wsUrl(backbone).replace(/^ws/, 'http')}/voice/enroll.wav?t=${Date.now()}`;
-    else a.removeAttribute('src');
+    // vesperd keeps the recording; reloaded only when it changes (enrolled again).
+    const key = status.enrolled ? status.seconds : null;
+    if (key !== savedWave.key) {
+      savedWave.key = key;
+      if (status.enrolled) savedWave.load(`${httpBase()}/voice/enroll.wav?t=${Date.now()}`); else savedWave.clear();
+    }
+    if (status.fillers) drawFillers(status.fillers);
   }
   if (!op) return voiceUi();
   if (error) return voiceUi(op === 'enroll' ? `Saving failed: ${error}` : `Could not forget it: ${error}`, 'bad');
@@ -743,6 +991,38 @@ $('voiceFile').onchange = () => { const f = $('voiceFile').files[0]; $('voiceFil
 $('voiceCancel').onclick = cancel;
 $('voiceSave').onclick = save;
 $('voiceForget').onclick = () => sendVoice({ op: 'forget_voice' });
+const savedWave = new Wave($('voiceSavedPlayer'), { label: 'your saved recording' });
+const previewWave = new Wave($('voicePreviewPlayer'), { label: 'your recording' });
+const httpBase = () => wsUrl(backbone).replace(/^ws/, 'http');
+
+// ── Fillers: listed by vesperd (in the `voice` frame); added in the cloned voice ──
+const fl = { items: [], adding: null };
+function fillerNote(text, kind = '') { $('fillerNote').textContent = text; $('fillerNote').className = 'note' + (kind ? ' ' + kind : ''); }
+function fillerUi() {
+  const live = !!ws && ws.readyState === 1 && control;
+  $('fillerAdd').disabled = !live || !!fl.adding; $('fillerText').disabled = !live;
+  $('fillerList').querySelectorAll('button').forEach((b) => (b.disabled = !live));
+}
+function drawFillers(items) {
+  fl.items = items;
+  if (fl.adding && items.some((f) => f.text === fl.adding)) { fillerNote(`Added “${fl.adding}” in your voice.`, 'ok'); fl.adding = null; }
+  $('fillerCount').textContent = `${items.length} filler${items.length === 1 ? '' : 's'}`;
+  $('fillerList').innerHTML = items.length ? items.map((f) =>
+    `<span class="cap ${esc(f.source)}" title="${f.sounds} sound${f.sounds === 1 ? '' : 's'} learned · ${esc(f.source)}">${esc(f.text)}<button type="button" data-del="${f.id}" aria-label="Remove ${esc(f.text)}">×</button></span>`).join('')
+    : '<span class="note">No fillers yet. Enroll your voice, or add one.</span>';
+  fillerUi();
+}
+$('fillerForm').onsubmit = (e) => {
+  e.preventDefault();
+  const text = $('fillerText').value.trim();
+  if (!text || !ws || ws.readyState !== 1) return;
+  fl.adding = text; fillerUi(); fillerNote(`Speaking “${text}” in your cloned voice…`);
+  ws.send(JSON.stringify({ op: 'add_filler', text })); $('fillerText').value = '';
+};
+$('fillerList').onclick = (e) => {
+  const d = e.target.closest('[data-del]');
+  if (d && ws && ws.readyState === 1) { d.disabled = true; ws.send(JSON.stringify({ op: 'remove_filler', id: +d.dataset.del })); }
+};
 
 $('callBtn').addEventListener('click', async () => {
   if (!ws || ws.readyState !== 1) return toast('Not connected');
@@ -773,7 +1053,8 @@ const tokens = (n) => (n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1
 const clock = (ms) => { const s = ms / 1000; return s < 60 ? `${s.toFixed(1)} s` : s < 3600 ? `${(s / 60).toFixed(1)} min` : `${(s / 3600).toFixed(2)} h`; };
 const dollars = (v) => (v >= 1 ? `$${v.toFixed(2)}` : v >= 0.01 ? `$${v.toFixed(3)}` : `$${v.toFixed(5)}`);
 function renderUsage() {
-  const u = (usage && usage[usageScope]) || {}, z = { requests: 0, input_tokens: 0, output_tokens: 0, cost_usd: 0, audio_ms: 0 };
+  const src = view === 'live' ? usage : { call: past && past.usage, total: usage && usage.total };
+  const u = (src && src[usageScope]) || {}, z = { requests: 0, input_tokens: 0, output_tokens: 0, cost_usd: 0, audio_ms: 0 };
   const [llm, stt, tts, judge, embed] = ['llm', 'stt', 'tts', 'judge', 'embed'].map((t) => ({ ...z, ...(u[t] || {}) }));
   $('uLlm').textContent = `${tokens(llm.input_tokens)} · ${tokens(llm.output_tokens)}`;
   $('uStt').textContent = clock(stt.audio_ms);
@@ -782,11 +1063,184 @@ function renderUsage() {
   $('uJudge').textContent = String(judge.requests);
   $('uCalls').textContent = String(llm.requests + stt.requests + tts.requests + judge.requests + embed.requests);
 }
-document.querySelectorAll('.seg').forEach((b) => b.addEventListener('click', () => {
+document.querySelectorAll('[data-scope]').forEach((b) => b.addEventListener('click', () => {
   usageScope = b.dataset.scope;
-  document.querySelectorAll('.seg').forEach((x) => x.classList.toggle('on', x === b));
+  document.querySelectorAll('[data-scope]').forEach((x) => x.classList.toggle('on', x === b));
   renderUsage();
 }));
+
+// ── conversations: live, or a past one (vesperd's /api/calls) ─────────────
+const api = async (path) => { try { const r = await fetch(`${httpBase()}/api/${path}`, { cache: 'no-store' }); return r.ok ? await r.json() : null; } catch { return null; } };
+const lat = { live: null, total: null };
+let latScope = 'call';
+const when = (iso) => new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+async function loadCalls() {
+  const d = await api('calls');
+  if (!d) return;
+  calls = d.calls || []; lat.total = d.latency;
+  if (view === 'live') liveLatency();
+  const pick = $('callPick'), keep = pick.value;
+  pick.innerHTML = `<option value="live">${inCall ? 'Live call' : 'Live'}</option>` + calls.map((c) => {
+    const words = (c.preview || 'no words').slice(0, 42) + ((c.preview || '').length > 42 ? '…' : '');
+    return `<option value="${c.id}">${when(c.started_at)} · ${fmtTime(c.secs)} · ${esc(words)}</option>`;
+  }).join('');
+  pick.value = [...pick.options].some((o) => o.value === keep) ? keep : 'live';
+  renderMods();
+}
+// Without timed turns: the providers' averages (ASR, LLM first token, first
+// audio); turn detection and the whole response need the turn's events.
+const averages = (l) => l ? { asr: l.stt && Math.round(l.stt.avg_ms), llm_first_token: l.llm && l.llm.first_byte_ms && Math.round(l.llm.first_byte_ms), first_audio: l.tts && l.tts.first_byte_ms && Math.round(l.tts.first_byte_ms) } : {};
+function liveLatency() {
+  if (latHist.length || (snap && snap.latency.response != null)) { drawLatency(snap && snap.latency, latHist); $('latAside').textContent = 'last turn · per turn below'; }
+  else if (inCall) { drawLatency(snap && snap.latency, []); $('latAside').textContent = 'waiting for the first answered turn'; }
+  else { drawLatency(averages(lat.total), []); $('latAside').textContent = 'no live turn yet · all-time provider averages'; }
+}
+async function show(id) {
+  view = id;
+  if (id === 'live') {
+    past = null;
+    callPlayer.hide();
+    if (msgs.length) renderConvo(); else convo.innerHTML = '<div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div>';
+    if (!inCall && ev.call && ev.call !== 'live') evReset(null);
+    evPoll();
+    liveLatency();
+  } else {
+    convo.innerHTML = '<div class="empty">Loading…</div>';
+    const d = await api(`calls/${id}`);
+    if (view !== id) return; // another was picked meanwhile
+    if (!d) { convo.innerHTML = '<div class="empty"><div class="big">Not found</div>That call is no longer saved.</div>'; return; }
+    past = d;
+    renderPast();
+    if (d.recording) callPlayer.load(`${httpBase()}${d.recording}`); else callPlayer.hide();
+    evPast(id, d);
+    const turns = d.record.latencies || [];
+    if (turns.length) { drawLatency(turns[turns.length - 1], turns.map((l) => l.response).filter((v) => v != null)); $('latAside').textContent = `${turns.length} answered turn${turns.length === 1 ? '' : 's'} · last below`; }
+    else { drawLatency(averages(d.latency), []); $('latAside').textContent = 'turns not timed in this call · provider averages'; }
+  }
+  renderMods(); renderUsage();
+}
+function renderPast() {
+  const t = (past && past.record.transcript) || [];
+  const who = { user: 'you', assistant: 'vesper', agent: 'agent' };
+  convo.innerHTML = t.length ? t.map((e) => {
+    const k = who[e.speaker] || 'agent';
+    if (k === 'agent') return `<div class="msg agent"><div class="body">${esc(e.text)}</div></div>`;
+    const at = e.from_ms != null ? ` data-from="${e.from_ms}"${e.to_ms != null ? ` data-to="${e.to_ms}"` : ''}` : '';
+    const when = e.from_ms != null ? fmtTime(e.from_ms / 1000) : new Date(e.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const note = e.floating ? `${when} · said during the answer · VESPER continued the answer` : when;
+    return `<div class="msg ${k}${e.floating ? ' floating' : ''}"${at}><div class="who2">${k === 'you' ? 'You' : 'VESPER'} <span class="note">${note}</span></div><div class="body">${esc(e.text)}</div>${e.interrupted ? '<div class="cut">interrupted — only the start was heard</div>' : ''}</div>`;
+  }).join('') : '<div class="empty"><div class="big">No words</div>Nothing was said in this call.</div>';
+  convo.scrollTop = 0;
+  convo.querySelectorAll('.msg[data-from]').forEach((el) => { el.onclick = () => callPlayer.seek(+el.dataset.from / 1000, true); });
+  $('convoAside').textContent = `${t.filter((e) => e.speaker === 'user').length} from you · ${t.filter((e) => e.speaker === 'assistant').length} replies`;
+}
+$('callPick').onchange = () => show($('callPick').value);
+// ── events: what changed, in plain words (vesperd renders them from its
+// templates); grouped by turn; click one for the whole state right after it ──
+const ev = { call: null, rows: [], last: 0, all: false, busy: false };
+const STAGE = { listening: 'listening', hearing_user: 'hearing you', thinking: 'thinking', speaking: 'speaking' };
+function evLine(r) {
+  const row = document.createElement('div');
+  row.className = 'ev' + (r.quiet ? ' quiet' : ''); row.dataset.seq = r.seq;
+  row.innerHTML = `<span class="t">${(r.t_ms / 1000).toFixed(1)}s</span><span class="st ${esc(r.stage)}">${STAGE[r.stage] || esc(r.stage)}</span>`
+    + `<span class="d">${r.lines.map((l) => `<div class="${l.quiet ? 'q' : ''}">${esc(l.text)}</div>`).join('')}</span>`
+    + `<span class="kf" title="${r.keyframe ? 'the whole state is saved here' : ''}">${r.keyframe ? '◆' : ''}</span>`;
+  return row;
+}
+function evAppend(rows) {
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  for (const r of rows) {
+    const prev = ev.rows[ev.rows.length - 1];
+    if (!prev || prev.turn !== r.turn) {
+      const h = document.createElement('div'); h.className = 'turn';
+      h.textContent = r.turn ? `Turn ${r.turn}` : 'Before the first turn';
+      log.append(h);
+    }
+    ev.rows.push(r); log.append(evLine(r));
+  }
+  while (log.children.length > 4000) log.firstChild.remove();
+  if (!ev.rows.length) log.innerHTML = '<div class="empty" style="padding:24px 0">No events yet.</div>';
+  else if (log.querySelector('.empty')) log.querySelector('.empty').remove();
+  if (atBottom || rows.length === ev.rows.length) log.scrollTop = log.scrollHeight;
+  $('evCount').textContent = `${ev.rows.length} event${ev.rows.length === 1 ? '' : 's'}${ev.all ? '' : ' shown'}`;
+}
+function evReset(call) { ev.call = call; ev.rows = []; ev.last = 0; log.replaceChildren(); evAppend([]); }
+// The live call's new events (polled while it runs).
+async function evPoll() {
+  if (view !== 'live' || !inCall || ev.busy) return;
+  ev.busy = true;
+  const d = await api(`calls/live/events?after=${ev.last}${ev.all ? '&all=1' : ''}`);
+  ev.busy = false;
+  if (!d || view !== 'live') return;
+  if (d.id !== ev.call) evReset(d.id);
+  ev.last = d.last; evAppend(d.events);
+}
+setInterval(evPoll, 1000);
+// The call just ended: its last events, from the saved call.
+async function evFinish() {
+  const id = ev.call; if (!id || view !== 'live') return;
+  const d = await api(`calls/${id}${ev.all ? '?all=1' : ''}`);
+  if (d && view === 'live' && ev.call === id) { evReset(id); evAppend(d.events || []); }
+}
+// A past call's events (with the quiet ones when "every frame" is on).
+async function evPast(id, d) {
+  if (ev.all || !d) d = await api(`calls/${id}${ev.all ? '?all=1' : ''}`);
+  if (view !== id || !d) return;
+  evReset(id); evAppend(d.events || []);
+}
+$('evAll').onclick = () => {
+  ev.all = !ev.all; $('evAll').classList.toggle('on', ev.all);
+  if (view === 'live') { evReset(ev.call); evPoll(); } else evPast(view);
+};
+log.onclick = async (e) => {
+  const row = e.target.closest('.ev'); if (!row || !ev.call) return;
+  const open = row.nextElementSibling && row.nextElementSibling.classList.contains('state');
+  log.querySelectorAll('.state').forEach((s) => s.remove());
+  if (open) return;
+  const s = await api(`calls/${ev.call}/state?seq=${row.dataset.seq}`);
+  const pre = document.createElement('pre'); pre.className = 'state';
+  pre.textContent = s ? JSON.stringify(s, null, 2) : 'State not saved for this event.';
+  row.after(pre);
+};
+
+// Per module: how fast each provider was, for this conversation or all time.
+const ms = (v) => (v == null ? '—' : fmt(Math.round(v)));
+const tps = (l) => (l.generating_ms && l.output_tokens ? `${Math.round(l.output_tokens / (l.generating_ms / 1000))}` : '—');
+const speed = (l) => (l.busy_ms && l.audio_ms ? `${(l.audio_ms / l.busy_ms).toFixed(1)}×` : '—');
+const MODULES = [
+  ['stt', 'Transcription', 'var(--sky)', (l) => [['latency', ms(l.avg_ms)], ['per audio minute', l.audio_ms ? ms(l.busy_ms / (l.audio_ms / 60000)) : '—'], ['speed · real time', speed(l)]]],
+  // Its reply comes whole: latency only, and how it grows with the input.
+  ['judge', 'System 1', 'var(--lavender)', (l) => [['average', ms(l.avg_ms)], ['p50', ms(l.p50_ms)], ['p95', ms(l.p95_ms)]], true],
+  ['llm', 'LLM', 'var(--lavender)', (l) => [['first token', ms(l.first_byte_ms)], ['p95 total', ms(l.p95_ms)], ['tokens/s', tps(l)]]],
+  ['tts', 'TTS', 'var(--peach)', (l) => [['first audio', ms(l.first_byte_ms)], ['p95 total', ms(l.p95_ms)], ['speed · real time', speed(l)]]],
+];
+// Average latency per group of input lengths (tokens), shortest first.
+const ktok = (t) => t.toLocaleString();
+function byInput(groups) {
+  if (!groups.length) return '';
+  const top = Math.max(...groups.map((g) => g.avg_ms));
+  return `<div class="groups" style="--n:${groups.length}"><div class="k">by input length · tokens in → average (p95)</div>` + groups.map((g) =>
+    `<div class="grp" title="${g.requests} calls · ${g.min_tokens}–${g.max_tokens} tokens · p95 ${ms(g.p95_ms)}"><div class="col"><span style="height:${Math.max(6, 100 * g.avg_ms / top)}%"></span></div>`
+    + `<div class="gv">${ms(g.avg_ms)} <span class="gk">(${ms(g.p95_ms)})</span></div><div class="gk">${ktok(g.min_tokens)}–${ktok(g.max_tokens)}</div></div>`).join('') + '</div>';
+}
+function renderMods() {
+  const data = latScope === 'total' ? lat.total : view === 'live' ? lat.live : past && past.latency;
+  const rows = MODULES.filter(([k]) => data && data[k]);
+  $('mods').innerHTML = rows.length ? rows.map(([k, name, hue, cells, groups]) => `<div class="mod"><div class="name"><i style="background:${hue}"></i><div>${name}<small>${data[k].requests} call${data[k].requests === 1 ? '' : 's'}${groups ? '' : ` · p50 ${ms(data[k].p50_ms)}`}</small></div></div>`
+    + cells(data[k]).map(([kk, v]) => `<div><div class="k">${kk}</div><div class="v">${v}</div></div>`).join('') + (groups ? byInput(data[k].by_input || []) : '') + '</div>').join('')
+    : `<div class="note">${latScope === 'total' ? 'No provider calls recorded yet.' : view === 'live' ? (inCall ? 'Measuring…' : 'No live call — pick a past conversation, or see all time.') : 'No provider calls recorded for this conversation.'}</div>`;
+}
+document.querySelectorAll('[data-lscope]').forEach((b) => b.addEventListener('click', () => {
+  latScope = b.dataset.lscope;
+  document.querySelectorAll('[data-lscope]').forEach((x) => x.classList.toggle('on', x === b));
+  renderMods();
+}));
+setInterval(async () => {
+  if (!inCall) return;
+  const d = await api('calls/live');
+  if (d) { lat.live = d.latency; if (view === 'live') renderMods(); }
+}, 3000);
+
 
 // ── connection: this page is standalone; it dials vesperd's remote door ────
 // ?backbone=host:port, else the last address used, else this page's host.
@@ -806,7 +1260,7 @@ function connect(delay = 0) {
   setTimeout(() => {
     const sock = ws = new WebSocket(wsUrl(backbone));
     sock.binaryType = 'arraybuffer';
-    sock.onopen = () => status('connected', 'live');
+    sock.onopen = () => { status('connected', 'live'); loadCalls(); };
     sock.onclose = () => {
       if (sock !== ws) return; // replaced by a new address
       status('reconnecting', 'err'); inCall = false; starting = false; closeAudio(); setControl(control); connect(1200);
@@ -817,19 +1271,20 @@ function connect(delay = 0) {
       switch (f.kind) {
         case 'hello': setControl(f.control); break;
         case 'idle': inCall = false; status('no call yet', ''); setControl(control); if (snap) onSnapshot(snap); break;
-        case 'call_started': if (f.audio && audio) stream(f.audio); else closeAudio(); inCall = true; starting = false; callStart = Date.now(); status('live call', 'live'); msgs = []; liveTokens = ''; latHist.length = 0; convo.innerHTML = ''; setControl(control); break;
-        case 'call_ended': closeAudio(); inCall = false; status('call ended', ''); setControl(control); if (snap) onSnapshot(snap); break;
+        case 'call_started': if (f.audio && audio) stream(f.audio); else closeAudio(); inCall = true; starting = false; callStart = Date.now(); status('live call', 'live'); msgs = []; liveTokens = ''; latHist.length = 0; lat.live = null; if (view === 'live') { convo.innerHTML = ''; evReset(null); } loadCalls(); setControl(control); break;
+        case 'call_ended': closeAudio(); inCall = false; status('call ended', ''); setControl(control); if (snap) onSnapshot(snap); setTimeout(() => { loadCalls(); evFinish(); }, 1500); break;
         case 'snapshot': onSnapshot(f.snapshot); break;
         case 'usage': usage = f.usage; renderUsage(); break;
         case 'voice': voiceAnswer(f.voice); break;
         case 'event': onEvent(f.t_ms, f.event); break;
-        case 'ack': toast({ start_call: 'Starting the call…', end_call: 'Ending the call', interrupt: 'Interrupted', insert_event: 'Event queued', insert_speech: 'Speech queued', insert_sound: 'Chime queued', cache_answer: 'Answer cached', clear_cache: 'Cache cleared' }[f.op] || 'Done'); break;
-        case 'error': if (starting && !inCall) { starting = false; closeAudio(); } if (v.saving) voiceAnswer(null, f.message); callBtn(); toast(f.message); break;
+        case 'ack': toast({ start_call: 'Starting the call…', end_call: 'Ending the call', interrupt: 'Interrupted', insert_event: 'Event queued', insert_speech: 'Speech queued', insert_sound: 'Chime queued', cache_answer: 'Answer cached', clear_cache: 'Cache cleared', add_filler: 'Adding the filler…', remove_filler: 'Filler removed' }[f.op] || 'Done'); break;
+        case 'error': if (starting && !inCall) { starting = false; closeAudio(); } if (v.saving) voiceAnswer(null, f.message); if (fl.adding && /^Filler/.test(f.message)) { fl.adding = null; fillerNote(f.message, 'bad'); fillerUi(); } callBtn(); toast(f.message); break;
       }
     };
   }, delay);
 }
 setControl(false);
+liveLatency(); renderMods();
 connect();
 })();
 </script>

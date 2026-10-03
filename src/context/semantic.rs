@@ -8,17 +8,19 @@
 //! fills the cache — it watches the conversation and prepares the answers to
 //! questions it expects — through the session's `Director`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
+
+use serde_json::json;
 
 use crate::config::Spec;
 use crate::resilience::deadline;
-use crate::traits::Embedder;
+use crate::traits::{Embedder, VectorStore};
 
 /// Oldest entries go beyond this many.
 const MAX_ENTRIES: usize = 1_024;
-/// Teaching is off the hot path: it may wait out a cold connection.
-const LEARN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Where the answers live in the store.
+pub const COLLECTION: &str = "answers";
 
 /// A cached answer that matched.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,34 +30,25 @@ pub struct Hit {
     pub score: f32,
 }
 
-struct Entry {
-    question: String,
-    answer: String,
-    vector: Vec<f32>,
-}
-
 pub struct SemanticCache {
     embedder: Arc<dyn Embedder>,
+    /// The application's store (shared by every call), or a per-session one.
+    store: Arc<dyn VectorStore>,
     timeout: Duration,
     threshold: f32,
-    entries: Mutex<Vec<Entry>>,
 }
 
 impl SemanticCache {
-    pub fn new(embedder: Arc<dyn Embedder>, spec: &Spec) -> Self {
-        Self { embedder, timeout: Spec::ms(spec.embed_timeout_ms), threshold: spec.semantic_cache_threshold, entries: Mutex::default() }
+    pub fn new(embedder: Arc<dyn Embedder>, store: Arc<dyn VectorStore>, spec: &Spec) -> Self {
+        Self { embedder, store, timeout: Spec::ms(spec.embed_timeout_ms), threshold: spec.semantic_cache_threshold }
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
-        self.entries.lock().unwrap_or_else(|p| p.into_inner())
+    pub async fn len(&self) -> usize {
+        self.store.list(COLLECTION).await.map_or(0, |l| l.len())
     }
 
-    pub fn len(&self) -> usize {
-        self.entries().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries().is_empty()
+    pub async fn is_empty(&self) -> bool {
+        self.len().await == 0
     }
 
     async fn embed(&self, text: &str, timeout: Duration) -> anyhow::Result<Vec<f32>> {
@@ -65,33 +58,38 @@ impl SemanticCache {
     /// Cache `answer` for `question` (and anything that means the same);
     /// replaces an earlier answer to the same question. Returns the size.
     pub async fn learn(&self, question: &str, answer: &str) -> anyhow::Result<usize> {
-        let vector = self.embed(question, LEARN_TIMEOUT).await?;
-        let mut entries = self.entries();
-        entries.retain(|e| e.question != question);
-        if entries.len() >= MAX_ENTRIES {
-            entries.remove(0);
+        let vector = self.embedder.embed(question).await?; // off the hot path: no deadline
+        let mut items = self.store.list(COLLECTION).await?;
+        for (id, _) in items.iter().filter(|(_, p)| p["question"] == question) {
+            self.store.remove(COLLECTION, *id).await?;
         }
-        entries.push(Entry { question: question.to_string(), answer: answer.to_string(), vector });
-        Ok(entries.len())
+        items.retain(|(_, p)| p["question"] != question);
+        if items.len() >= MAX_ENTRIES {
+            self.store.remove(COLLECTION, items.remove(0).0).await?;
+        }
+        self.store.insert(COLLECTION, &vector, json!({ "question": question, "answer": answer })).await?;
+        Ok(items.len() + 1)
     }
 
-    pub fn clear(&self) {
-        self.entries().clear();
+    pub async fn clear(&self) -> anyhow::Result<()> {
+        for (id, _) in self.store.list(COLLECTION).await? {
+            self.store.remove(COLLECTION, id).await?;
+        }
+        Ok(())
     }
 
     /// The best cached answer to `query`, and whether it is a candidate (at
     /// or above the threshold). `Ok(None)` when the cache is empty.
     pub async fn recall(&self, query: &str) -> anyhow::Result<Option<(Hit, bool)>> {
-        if self.is_empty() {
+        if self.is_empty().await {
             return Ok(None);
         }
         let v = self.embed(query, self.timeout).await?;
-        let best = self
-            .entries()
-            .iter()
-            .map(|e| (cosine(&v, &e.vector), e))
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(score, e)| Hit { question: e.question.clone(), answer: e.answer.clone(), score });
+        let best = self.store.search(COLLECTION, &v, 1).await?.into_iter().next().map(|h| Hit {
+            question: h.payload["question"].as_str().unwrap_or_default().to_string(),
+            answer: h.payload["answer"].as_str().unwrap_or_default().to_string(),
+            score: h.score,
+        });
         Ok(best.map(|h| {
             let hit = h.score >= self.threshold;
             (h, hit)
@@ -99,25 +97,13 @@ impl SemanticCache {
     }
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() {
-        return 0.0;
-    }
-    let (dot, na, nb) = a.iter().zip(b).fold((0f32, 0f32, 0f32), |(d, x, y), (p, q)| (d + p * q, x + p * p, y + q * q));
-    if na == 0.0 || nb == 0.0 {
-        0.0
-    } else {
-        dot / (na.sqrt() * nb.sqrt())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::traits::BagOfWords;
+    use crate::traits::{BagOfWords, MemoryStore};
 
     fn cache() -> SemanticCache {
-        SemanticCache::new(Arc::new(BagOfWords), &Spec { semantic_cache_threshold: 0.8, ..Spec::default() })
+        SemanticCache::new(Arc::new(BagOfWords), Arc::new(MemoryStore::default()), &Spec { semantic_cache_threshold: 0.8, ..Spec::default() })
     }
 
     #[tokio::test]
@@ -138,7 +124,7 @@ mod tests {
         c.learn("q one", "old").await.unwrap();
         assert_eq!(c.learn("q one", "new").await.unwrap(), 1);
         assert_eq!(c.recall("q one").await.unwrap().unwrap().0.answer, "new");
-        c.clear();
-        assert!(c.is_empty());
+        c.clear().await.unwrap();
+        assert!(c.is_empty().await);
     }
 }

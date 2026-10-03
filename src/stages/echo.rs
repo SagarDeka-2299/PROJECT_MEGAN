@@ -145,12 +145,16 @@ pub async fn echo_loop(ctx: Ctx, io: EchoIo) {
             }
             Step::Segment(run, seg) => {
                 if ctx.halt.is_turn_active() && !ctx.halt.is_held() {
+                    ctx.halt.audible();
                     ctx.events.phase(Phase::Speaking);
                 }
                 let start = audible_until.max(Instant::now() + pace.latency);
                 let dur = Duration::from_secs_f64(seg.pcm.len() as f64 / pace.rate);
                 audible_until = start + dur;
                 if seg.cont {
+                    if !seg.text.is_empty() {
+                        seg.ledger.append_text(&seg.text); // a live reply: the sentences sent since
+                    }
                     seg.ledger.extended(start, dur, seg.words);
                 } else {
                     seg.ledger.scheduled(&seg.text, start, dur, seg.words);
@@ -231,11 +235,15 @@ fn resume(ctx: &Ctx, cut: Instant, flights: &mut VecDeque<Flight>, audible_until
     }
 }
 
-/// Where a resume replays from: `rewind` before `cut`, but not before the
-/// start of the reply that was playing at the cut (or played last before it).
+/// Where a resume replays from: `rewind` before `cut`, moved back to the
+/// start of the word playing there (TTS word timings) so no word is cut in
+/// half; not before the start of the reply that was playing at the cut (or
+/// played last before it).
 fn rewind_to(flights: &VecDeque<Flight>, cut: Instant, pace: &Pacing) -> Instant {
     let from = cut.checked_sub(pace.rewind).unwrap_or(cut);
     let Some(current) = flights.iter().rev().find(|f| f.start < cut) else { return cut };
     let reply_start = flights.iter().filter(|f| Arc::ptr_eq(&f.ledger, &current.ledger)).map(|f| f.start).min().unwrap_or(cut);
-    from.max(reply_start).min(cut)
+    let from = from.max(reply_start);
+    let on_word = flights.iter().find(|f| f.start <= from && from < f.end(pace.rate)).and_then(|f| f.ledger.word_start(from)).unwrap_or(from);
+    on_word.max(reply_start).min(cut)
 }

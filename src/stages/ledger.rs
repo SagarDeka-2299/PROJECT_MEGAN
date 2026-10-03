@@ -9,7 +9,9 @@
 //!
 //! The heard point is a position in each sentence's own audio; with the
 //! TTS's word timings it maps to the last word that **finished** playing
-//! (without timings: proportionally, cut at a word). A held-and-resumed
+//! (without timings: proportionally, cut at a word — or, while its audio is
+//! still streaming, at a typical speaking rate, since a live reply's text
+//! runs ahead of its audio). A held-and-resumed
 //! sentence keeps what was heard before the hold even while its rewound
 //! audio replays.
 
@@ -21,6 +23,11 @@ use tokio::time::Instant;
 
 use crate::traits::Word;
 
+/// Speaking rate for a heard point without timings while the audio still
+/// streams.
+// ponytail: one fixed rate (~15 chars/s of English speech); learn it from finished replies if voices vary.
+const CHARS_PER_SEC: f64 = 15.0;
+
 #[derive(Debug)]
 struct Sentence {
     text: String,
@@ -30,6 +37,8 @@ struct Sentence {
     dur: Duration,
     /// Audio heard before a hold (the replay after it starts earlier).
     heard: Duration,
+    /// A live reply's stream: more text joined it after it began.
+    growing: bool,
 }
 
 /// A stretch of a sentence's audio, audible from `start`.
@@ -57,6 +66,8 @@ struct Inner {
     queued: usize,
     scheduled: usize,
     synth_done: bool,
+    /// Voiced over a live TTS session: no word timings, ever.
+    live: bool,
 }
 
 impl Inner {
@@ -98,7 +109,8 @@ impl Ledger {
     pub fn scheduled(&self, text: &str, start: Instant, dur: Duration, words: Vec<Word>) {
         let mut g = self.lock();
         let sentence = g.sentences.len();
-        g.sentences.push(Sentence { text: text.trim().to_string(), words, dur, heard: Duration::ZERO });
+        // Its end kept as sent: a live reply's next text may begin right after a space.
+        g.sentences.push(Sentence { text: text.trim_start().to_string(), words, dur, heard: Duration::ZERO, growing: false });
         g.pieces.push(Piece { sentence, offset: Duration::ZERO, dur, start });
         g.scheduled += 1;
         drop(g);
@@ -120,6 +132,19 @@ impl Ledger {
             g.pieces.push(Piece { sentence, offset, dur, start });
         }
         g.scheduled += 1;
+        drop(g);
+        self.changed.notify_one();
+    }
+
+    /// Echo: more text joins the sentence scheduled last, exactly as sent
+    /// (spaces included) — a live reply is one audio stream for all its
+    /// sentences, its text growing as it is sent.
+    pub fn append_text(&self, text: &str) {
+        let mut g = self.lock();
+        if let Some(s) = g.sentences.last_mut() {
+            s.text.push_str(text);
+            s.growing = true;
+        }
         drop(g);
         self.changed.notify_one();
     }
@@ -147,6 +172,46 @@ impl Ledger {
         g.pieces = pieces;
         drop(g);
         self.changed.notify_one();
+    }
+
+    /// Where a replay from `t` should start so no word is cut: the start of
+    /// the word audible at `t` (`t` itself between words). `None`: nothing
+    /// audible at `t`, or the TTS reported no timings.
+    pub fn word_start(&self, t: Instant) -> Option<Instant> {
+        let g = self.lock();
+        let p = g.pieces.iter().find(|p| p.start <= t && t < p.end())?;
+        let pos = p.offset + (t - p.start);
+        let secs = |s: f32| Duration::from_secs_f32(s.max(0.0));
+        let w = g.sentences[p.sentence].words.iter().rev().find(|w| secs(w.start) <= pos)?;
+        if pos >= secs(w.end) {
+            return Some(t); // between words: already a clean place
+        }
+        // The piece of the sentence where that word begins (maybe an earlier one).
+        let at = secs(w.start);
+        let q = g.pieces.iter().find(|q| q.sentence == p.sentence && q.offset <= at && at < q.offset + q.dur)?;
+        Some(q.start + (at - q.offset))
+    }
+
+    /// Chorus: this reply is voiced live (one stream, no word timings).
+    pub fn set_live(&self) {
+        self.lock().live = true;
+    }
+
+    /// Whether the heard point at `t` is exact: the sentence playing then has
+    /// word timings, or `t` falls between sentences. A live reply (no
+    /// timings) or a TTS without them only gives an estimate.
+    pub fn exact_at(&self, t: Instant) -> bool {
+        let g = self.lock();
+        if g.live {
+            return false;
+        }
+        match g.pieces.iter().filter(|p| p.start <= t).max_by_key(|p| p.start) {
+            None => true,
+            Some(p) => {
+                let s = &g.sentences[p.sentence];
+                !s.words.is_empty() || (!s.growing && t >= p.end())
+            }
+        }
     }
 
     /// Chorus: no more segments will be scheduled for this turn.
@@ -180,7 +245,11 @@ impl Ledger {
             // its audio is complete (playback caught up with the stream) only
             // the words that finished count.
             let complete = i + 1 < g.sentences.len() || g.synth_done;
-            let (head, rest) = if pos >= s.dur && (complete || s.words.is_empty()) {
+            let (head, rest) = if !complete && (s.growing || g.live) && s.words.is_empty() {
+                // A live reply still streaming: its text may be ahead of its audio.
+                let chars = s.text.chars().count().max(1) as f64;
+                split_words(&s.text, pos.as_secs_f64() * CHARS_PER_SEC / chars)
+            } else if pos >= s.dur && (complete || s.words.is_empty()) {
                 (s.text.clone(), String::new())
             } else if !s.words.is_empty() {
                 first_words(&s.text, s.words.iter().filter(|w| f64::from(w.end) <= pos.as_secs_f64()).count())
@@ -192,8 +261,10 @@ impl Ledger {
                 break;
             }
         }
-        let heard = heard.join(" ").trim().to_string();
-        let full = g.generated.join(" ");
+        // Compared word by word: a live reply's text keeps the LLM's own spacing.
+        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let heard = words(&heard.join(" "));
+        let full = words(&g.generated.join(" "));
         let unspoken = match full.strip_prefix(heard.as_str()) {
             Some(rest) => rest.trim().to_string(),
             None => full, // segmentation drifted — keep everything rather than lose it
@@ -328,6 +399,22 @@ mod tests {
         assert_eq!(l.split_at(t0 + Duration::from_millis(1100)), ("one two".to_string(), "three four".to_string()));
     }
 
+    #[test]
+    fn a_replay_starts_on_a_word_not_inside_one() {
+        let l = Ledger::default();
+        let t0 = Instant::now();
+        l.scheduled("Hello brave world", t0, Duration::from_millis(1200), vec![w("Hello", 0.0, 0.4), w("brave", 0.45, 0.8), w("world", 0.85, 1.2)]);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Word timings are f32 seconds: equal to the millisecond.
+        let ms = |t: Option<Instant>| t.map(|t| ((t - t0).as_secs_f64() * 1000.0).round() as u64);
+        assert_eq!(ms(l.word_start(at(600))), Some(450), "inside \"brave\": back to its start");
+        assert_eq!(ms(l.word_start(at(420))), Some(420), "between words: already clean");
+        assert_eq!(l.word_start(at(2000)), None, "nothing audible then");
+        // After a resume the replayed piece is later: the word's start moves with it.
+        l.resumed(at(700), at(300), Duration::from_millis(1000));
+        assert_eq!(ms(l.word_start(at(1600))), Some(1450), "the replayed \"brave\" begins 1 s later");
+    }
+
     fn w(text: &str, start: f32, end: f32) -> Word {
         Word { text: text.into(), start, end }
     }
@@ -386,5 +473,34 @@ mod tests {
         assert_eq!(first_words("Yes — sure.", 1), ("Yes".into(), "— sure.".into()));
         assert_eq!(first_words("Yes — sure.", 5), ("Yes — sure.".into(), String::new()));
         assert_eq!(first_words("[sighing] Okay.", 0), (String::new(), "[sighing] Okay.".into()));
+    }
+
+    #[test]
+    fn a_live_reply_ahead_of_its_audio_counts_what_could_have_been_said() {
+        let l = Ledger::default();
+        let t0 = Instant::now();
+        l.scheduled("One two three four.", t0, Duration::from_secs(1), vec![]);
+        // Two more sentences sent to the live TTS; only 1 s of audio so far.
+        l.append_text(" Five six seven eight nine ten.");
+        l.append_text(" Eleven twelve.");
+        let (heard, _) = l.split_at(t0 + Duration::from_secs(5));
+        assert_eq!(heard, "One two three", "1 s at ~15 chars/s, not the whole text");
+        l.extended(t0 + Duration::from_secs(1), Duration::from_secs(3), vec![]);
+        l.synth_finished();
+        let (heard, rest) = l.split_at(t0 + Duration::from_secs(5));
+        assert_eq!((heard.as_str(), rest.as_str()), ("One two three four. Five six seven eight nine ten. Eleven twelve.", ""), "all of it played");
+    }
+
+    #[test]
+    fn a_live_reply_never_has_an_exact_split_point() {
+        let l = Ledger::default();
+        let t0 = Instant::now();
+        l.set_live();
+        l.scheduled("Sure. The famous version is the double-slit experiment.", t0, Duration::from_secs(1), vec![]);
+        assert!(!l.exact_at(t0 + Duration::from_millis(500)), "inside its audio");
+        assert!(!l.exact_at(t0 + Duration::from_secs(3)), "past its audio so far: more may still come");
+        let plain = Ledger::default();
+        plain.scheduled("One sentence.", t0, Duration::from_secs(1), vec![]);
+        assert!(plain.exact_at(t0 + Duration::from_secs(2)), "between sentences of a reply voiced sentence by sentence");
     }
 }

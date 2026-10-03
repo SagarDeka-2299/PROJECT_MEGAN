@@ -22,6 +22,7 @@ use tracing::info;
 use vesper::traits::VoiceActivation;
 
 pub mod campplus;
+pub mod filler;
 pub mod voiceprint;
 
 use campplus::{cosine, CamPlus, RATE};

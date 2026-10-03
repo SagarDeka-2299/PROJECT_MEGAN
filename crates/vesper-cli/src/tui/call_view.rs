@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn the_interrupted_tag_never_overflows() {
-        let entry = |text: &str| TranscriptEntry { at: chrono::Utc::now(), speaker: Speaker::Assistant, text: text.into(), interrupted: true };
+        let entry = |text: &str| TranscriptEntry { at: chrono::Utc::now(), speaker: Speaker::Assistant, text: text.into(), interrupted: true, aside: false, floating: false, from_ms: None, to_ms: None };
         let width = NAME_W + 20;
         for text in ["short", "exactly twenty chars", "a reply long enough to wrap twice here"] {
             for line in transcript_lines(&[entry(text)], None, width) {
