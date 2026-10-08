@@ -55,6 +55,11 @@ input:focus { border-color: var(--ink-2); box-shadow: 0 0 0 3px color-mix(in srg
 .btn:focus-visible, .switch:focus-visible { outline: 2px solid var(--ink-2); outline-offset: 2px; }
 .error { min-height: 22px; margin: 0; color: var(--error); font-size: 14px; }
 .foot { margin: 20px 0 0; padding-top: 16px; border-top: 1px solid var(--hairline); color: var(--muted); font-size: 13.5px; }
+.rules { list-style: none; margin: -6px 0 0; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 4px 12px; font-size: 13px; color: var(--muted); }
+.rules[hidden] { display: none; }
+.rules li::before { content: '○'; display: inline-block; width: 1.3em; }
+.rules li.ok { color: var(--ink-2); }
+.rules li.ok::before { content: '✓'; color: #16a34a; }
 .switch { border: 0; background: none; padding: 0; color: var(--ink-2); font-weight: 500; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
 </style>
 </head>
@@ -66,8 +71,16 @@ input:focus { border-color: var(--ink-2); box-shadow: 0 0 0 3px color-mix(in srg
     <h1 id="title">Sign in</h1>
     <p class="lede" id="lede">Your calls, your voice and your history stay yours.</p>
     <form id="form" novalidate>
-      <label>Name<input id="name" name="name" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+      <label>Gmail<input id="name" name="email" type="email" inputmode="email" placeholder="you@gmail.com" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
       <label>Password<input id="password" name="password" type="password" autocomplete="current-password" required></label>
+      <ul class="rules" id="rules" hidden aria-label="Password rules">
+        <li data-rule="len">8 or more characters</li>
+        <li data-rule="upper">A capital letter</li>
+        <li data-rule="lower">A small letter</li>
+        <li data-rule="digit">A number</li>
+        <li data-rule="symbol">A symbol (! @ # ?)</li>
+        <li data-rule="space">No spaces</li>
+      </ul>
       <p class="error" id="error" role="alert" aria-live="polite"></p>
       <button class="btn" id="submit" type="submit">Sign in</button>
     </form>
@@ -84,18 +97,39 @@ function mode(create) {
   $('title').textContent = create ? 'Create an account' : 'Sign in';
   $('submit').textContent = create ? 'Create account' : 'Sign in';
   $('password').autocomplete = create ? 'new-password' : 'current-password';
-  $('lede').textContent = create ? 'A name (a–z, 0–9, _ . -) and a password of 8 or more characters.' : 'Your calls, your voice and your history stay yours.';
+  $('lede').textContent = create ? 'Use your Gmail address and a strong password.' : 'Your calls, your voice and your history stay yours.';
+  $('rules').hidden = !create;
   $('error').textContent = '';
+  rules();
   if (signup) {
     $('foot').innerHTML = create ? 'Have an account? <button class="switch" type="button" id="switch">Sign in</button>' : 'No account? <button class="switch" type="button" id="switch">Create one</button>';
     $('switch').onclick = () => mode(!creating);
   }
 }
+// The password rules, ticked as you type (vesper-portal checks them again).
+const RULES = {
+  len: (p) => p.length >= 8 && p.length <= 128,
+  upper: (p) => /\p{Lu}/u.test(p),
+  lower: (p) => /\p{Ll}/u.test(p),
+  digit: (p) => /[0-9]/.test(p),
+  symbol: (p) => /[^\p{L}\p{N}\s]/u.test(p),
+  space: (p) => p.length > 0 && !/\s/.test(p),
+};
+function rules() {
+  const p = $('password').value;
+  let all = true;
+  document.querySelectorAll('[data-rule]').forEach((li) => { const ok = RULES[li.dataset.rule](p); li.classList.toggle('ok', ok); all = all && ok; });
+  return all;
+}
+$('password').addEventListener('input', rules);
+const gmail = (e) => /^[a-z0-9](?:[a-z0-9]|\.(?!\.))*[a-z0-9]@gmail\.com$/.test(e) && e.split('@')[0].length >= 6 && e.split('@')[0].length <= 30;
 mode(false);
 $('form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const name = $('name').value.trim(), password = $('password').value;
-  if (!name || !password) { $('error').textContent = 'Enter your name and password.'; return; }
+  const name = $('name').value.trim().toLowerCase(), password = $('password').value;
+  if (!name || !password) { $('error').textContent = 'Enter your Gmail address and password.'; return; }
+  if (creating && !gmail(name)) { $('error').textContent = 'Use your Gmail address (like your.name@gmail.com).'; return; }
+  if (creating && !rules()) { $('error').textContent = 'The password does not meet every rule yet.'; return; }
   $('submit').disabled = true; $('error').textContent = '';
   try {
     const r = await fetch(creating ? '/signup' : '/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, password }) });

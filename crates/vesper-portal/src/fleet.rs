@@ -9,7 +9,8 @@
 //! - `vesperd.log` — its log.
 //!
 //! The user's process starts at sign-in (or their first request after it
-//! stopped) and stops at sign-out or when the portal stops.
+//! stopped) and stops at sign-out, when their session runs out, or when the
+//! portal stops.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -71,6 +72,18 @@ impl Fleet {
             terminate(&mut p.child).await;
             info!(target: "portal", user, "⏹ vesperd stopped");
         }
+    }
+
+    /// The users whose vesperd is running.
+    pub async fn running(&self) -> Vec<String> {
+        let slots: Vec<(String, Arc<Mutex<Option<Proc>>>)> = self.procs.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(u, s)| (u.clone(), s.clone())).collect();
+        let mut users = Vec::new();
+        for (user, slot) in slots {
+            if slot.lock().await.is_some() {
+                users.push(user);
+            }
+        }
+        users
     }
 
     /// Stop every user's vesperd.

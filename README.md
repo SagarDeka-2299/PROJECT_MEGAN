@@ -421,10 +421,20 @@ everything that user's browser asks goes to that process and no other.
 ```
  browser ──► vesper-portal ──┬─► vesperd (ann)  127.0.0.1:<port>  users/ann/
   /login /logout /           ├─► vesperd (bob)  127.0.0.1:<port>  users/bob/
-  the rest: forwarded as is  └─► …              (started at sign-in, stopped at sign-out)
+  the rest: forwarded as is  └─► …              (started at sign-in, stopped at sign-out
+                                                  or when the session runs out)
 ```
 
-- **Accounts** live in `<home>/auth.sqlite`: names, argon2id password hashes,
+- **Accounts** are Gmail addresses (`your.name@gmail.com`, lower case).
+  Passwords: 8–128 characters, no spaces, at least one capital, one small
+  letter, one number and one symbol (the sign-up page ticks them off as you
+  type; the portal checks again).
+- **Sign-up** (`--signup`): a "Create one" link on the sign-in page; it stops
+  once there are `--max-signups` accounts (default 5). `user add` ignores the cap.
+- **Signing out signs you out on every device** and stops your `vesperd` (any
+  call is ended and saved). A session that runs out (30 days) stops it too
+  (checked every minute). Signing in again starts it again.
+- **Stored** in `<home>/auth.sqlite`: names, argon2id password hashes,
   sessions (a random token in an `HttpOnly`, `SameSite=Lax` cookie, `Secure`
   behind HTTPS; only its SHA-256 is stored; 30 days) and **every sign-in
   attempt** (time, name, IP, success). Five wrong passwords within 15 minutes
@@ -443,13 +453,13 @@ everything that user's browser asks goes to that process and no other.
   on the server as trusted.
 
 ```bash
-vesper-portal user add ann            # asks for the password (8+ characters), twice
-vesper-portal user passwd ann         # new password; signs ann out everywhere
-vesper-portal user remove ann         # the account goes; users/ann/ stays on disk
-vesper-portal user list               # names, created, last sign-in
+vesper-portal user add ann.smith@gmail.com      # asks for the password, twice
+vesper-portal user passwd ann.smith@gmail.com   # new password; signs her out everywhere
+vesper-portal user remove ann.smith@gmail.com   # the account goes; her folder stays on disk
+vesper-portal user list                         # accounts, created, last sign-in
 ```
 
-`VESPER_PASSWORD=… vesper-portal user add ann` skips the prompt (scripts).
+`VESPER_PASSWORD=… vesper-portal user add …` skips the prompt (scripts).
 
 | Portal setting | Flag / variable | Default |
 |---|---|---|
@@ -458,6 +468,7 @@ vesper-portal user list               # names, created, last sign-in
 | config new users start from | `--config` / `VESPER_PORTAL_CONFIG` | `./config.toml` |
 | the daemon | `--vesperd` / `VESPER_PORTAL_VESPERD` | `vesperd` next to the portal |
 | anyone may make an account | `--signup` / `VESPER_PORTAL_SIGNUP=1` | off (only `user add`) |
+| sign-up stops at this many accounts | `--max-signups` / `VESPER_PORTAL_MAX_SIGNUPS` | `5` |
 
 Every `user` command needs the same `--home` as the running portal. Keep
 `<home>` short (under ~60 characters): each user's `vesperd` puts a Unix
@@ -466,7 +477,7 @@ socket in it, and those paths are limited to about 100 characters.
 Locally, after `cargo build -p vesperd -p vesper-portal`:
 
 ```bash
-target/debug/vesper-portal user add me --home /tmp/vportal
+target/debug/vesper-portal user add you@gmail.com --home /tmp/vportal
 ```
 
 ```bash
@@ -536,7 +547,7 @@ models into `~/vesper/models` (size and SHA-256 checked). It makes the voice
 splitter model (Conv-TasNet) in a temporary Python environment and deletes
 the environment (about 1–2 GB) straight after; only the 20 MB `.onnx` stays.
 If that step fails, VESPER runs without splitting voices and the next run
-retries. It asks for the first account's name and password, sets up Caddy
+retries. It asks for the first account's Gmail address and password (not with `SIGNUP=1`), sets up Caddy
 for HTTPS when `DOMAIN` is set, and starts the portal, restarting it if it
 ever stops.
 
@@ -548,8 +559,9 @@ back, and **Ctrl-c** there stops VESPER (every user's call is ended and saved).
 | `VESPER_HOME` | where everything lives | `~/vesper` |
 | `DOMAIN` | HTTPS on this domain through Caddy (ports 80 + 443) | none |
 | `LISTEN` | the portal's address | `0.0.0.0:8080`, or `127.0.0.1:8080` with `DOMAIN` |
-| `ADMIN_USER`, `ADMIN_PASSWORD` | the first account, without being asked | asked |
-| `SIGNUP=1` | anyone who reaches the page may make an account (they spend your API credits) | off |
+| `ADMIN_USER`, `ADMIN_PASSWORD` | the first account (a Gmail address), without being asked | asked |
+| `SIGNUP=1` | people make their own accounts on the sign-in page (they spend your API credits); no first account is asked for | off |
+| `MAX_SIGNUPS` | sign-up stops at this many accounts | `5` |
 | `CLEAN=1` | delete the Rust build folder afterwards (frees several GB; the next update builds from scratch) | keep |
 | `SKIP_BUILD=1` | only run what is installed | build |
 

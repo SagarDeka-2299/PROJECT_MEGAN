@@ -14,8 +14,10 @@
 #   DOMAIN          a domain whose DNS points here: HTTPS through Caddy on 80/443.
 #                   Browsers only give the mic to HTTPS pages (or localhost).
 #   LISTEN          the portal's address              (default 0.0.0.0:8080; 127.0.0.1:8080 with DOMAIN)
-#   ADMIN_USER, ADMIN_PASSWORD   the first account, without being asked
-#   SIGNUP=1        anyone who reaches the page may make an account (they spend your API credits)
+#   ADMIN_USER, ADMIN_PASSWORD   the first account (a Gmail address), without being asked
+#   SIGNUP=1        people make their own accounts on the sign-in page (they spend your API credits);
+#                   then no first account is asked for
+#   MAX_SIGNUPS     sign-up stops at this many accounts (default 5)
 #   CLEAN=1         delete the Rust build folder afterwards (frees several GB; the next update builds from scratch)
 #   SKIP_BUILD=1    only run what is installed
 set -euo pipefail
@@ -102,13 +104,13 @@ fi
 PORTAL="$BIN/vesper-portal"
 [ -x "$PORTAL" ] || { echo "❌ Nothing installed yet: run without SKIP_BUILD=1."; exit 1; }
 
-# ── 6. The first account ────────────────────────────────────────────────────
-if [ -z "$("$PORTAL" user list --home "$PORTAL_HOME")" ]; then
+# ── 6. The first account (unless people sign up themselves) ─────────────────
+if [ "${SIGNUP:-0}" != 1 ] && [ -z "$("$PORTAL" user list --home "$PORTAL_HOME")" ]; then
   step "The first account"
   if [ -n "${ADMIN_USER:-}" ]; then
     VESPER_PASSWORD="${ADMIN_PASSWORD:?set ADMIN_PASSWORD too}" "$PORTAL" user add "$ADMIN_USER" --home "$PORTAL_HOME"
   else
-    read -rp "Name (a-z 0-9 _ . -): " name
+    read -rp "Gmail address: " name
     "$PORTAL" user add "$name" --home "$PORTAL_HOME"
   fi
 fi
@@ -142,8 +144,8 @@ else
 fi
 
 # ── 8. Run (restarted if it ever stops; Ctrl-c stops it for good) ────────────
-SIGNUP_FLAG=()
-[ "${SIGNUP:-0}" = 1 ] && SIGNUP_FLAG=(--signup)
+SIGNUP_FLAG=(--max-signups "${MAX_SIGNUPS:-5}")
+[ "${SIGNUP:-0}" = 1 ] && SIGNUP_FLAG+=(--signup)
 trap 'echo; echo "Stopped."; exit 0' INT TERM
 step "VESPER is up: $URL   (log: $VESPER_HOME/portal.log; each user's: $PORTAL_HOME/users/<name>/vesperd.log)"
 echo "   Ctrl-b d leaves it running. Accounts: $PORTAL user add|passwd|remove <name> --home $PORTAL_HOME"

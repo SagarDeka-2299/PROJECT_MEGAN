@@ -22,8 +22,8 @@ pub const SESSION_SECS: i64 = 30 * 24 * 3600;
 /// Wrong passwords allowed per name in [`LOCK_SECS`].
 const MAX_FAILURES: i64 = 5;
 const LOCK_SECS: i64 = 15 * 60;
-/// The shortest password accepted.
-pub const MIN_PASSWORD: usize = 8;
+/// Password length allowed.
+pub const PASSWORD_LEN: (usize, usize) = (8, 128);
 
 const SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -70,10 +70,30 @@ fn verify(password: &str, hash: &str) -> bool {
     PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
 }
 
-/// 1–32 of `a-z 0-9 _ . -`, starting with a letter or digit (names are
-/// also folder names).
+/// A Gmail address, lower case: 6–30 of `a-z 0-9 .` (Gmail's own rule),
+/// then `@gmail.com`. Names are also folder names.
 pub fn valid_name(name: &str) -> bool {
-    (1..=32).contains(&name.len()) && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c))
+    let Some(local) = name.strip_suffix("@gmail.com") else { return false };
+    (6..=30).contains(&local.len()) && local.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.') && !local.starts_with('.') && !local.ends_with('.') && !local.contains("..")
+}
+
+/// What is wrong with `password`, if anything: 8–128 characters, no spaces,
+/// at least one capital, one small letter, one digit and one symbol.
+pub fn password_problem(password: &str) -> Option<String> {
+    let n = password.chars().count();
+    let has = |f: fn(char) -> bool| password.chars().any(f);
+    if !(PASSWORD_LEN.0..=PASSWORD_LEN.1).contains(&n) {
+        return Some(format!("A password has {} to {} characters.", PASSWORD_LEN.0, PASSWORD_LEN.1));
+    }
+    let missing = [
+        (has(char::is_whitespace), "no spaces"),
+        (!has(|c| c.is_uppercase()), "a capital letter"),
+        (!has(|c| c.is_lowercase()), "a small letter"),
+        (!has(|c| c.is_ascii_digit()), "a number"),
+        (!has(|c| !c.is_alphanumeric() && !c.is_whitespace()), "a symbol (like ! @ # ?)"),
+    ];
+    let wanted: Vec<&str> = missing.iter().filter(|(bad, _)| *bad).map(|(_, what)| *what).collect();
+    (!wanted.is_empty()).then(|| format!("The password must have {}.", wanted.join(", ")))
 }
 
 impl Auth {
@@ -96,24 +116,34 @@ impl Auth {
     }
 
     pub fn add(&self, name: &str, password: &str) -> anyhow::Result<()> {
+        self.add_capped(name, password, usize::MAX)
+    }
+
+    /// [`Self::add`], unless there are `max` accounts already.
+    pub fn add_capped(&self, name: &str, password: &str, max: usize) -> anyhow::Result<()> {
         if !valid_name(name) {
-            bail!("a name is 1–32 of a-z 0-9 _ . - (starting with a letter or digit)");
+            bail!("Use your Gmail address (like your.name@gmail.com).");
         }
-        if password.chars().count() < MIN_PASSWORD {
-            bail!("a password has at least {MIN_PASSWORD} characters");
+        if let Some(problem) = password_problem(password) {
+            bail!("{problem}");
         }
         let hash = hash(password)?;
-        match self.db().execute("INSERT INTO users (name, hash, created_at) VALUES (?1, ?2, ?3)", params![name, hash, now()]) {
+        let db = self.db(); // counted and added under one lock: two sign-ups never pass the cap together
+        let users: i64 = db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        if users as usize >= max {
+            bail!("Sign-ups are full for now.");
+        }
+        match db.execute("INSERT INTO users (name, hash, created_at) VALUES (?1, ?2, ?3)", params![name, hash, now()]) {
             Ok(_) => Ok(()),
-            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => bail!("{name} already exists"),
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => bail!("{name} already has an account."),
             Err(e) => Err(e.into()),
         }
     }
 
     /// A new password; every session of `name` ends.
     pub fn set_password(&self, name: &str, password: &str) -> anyhow::Result<()> {
-        if password.chars().count() < MIN_PASSWORD {
-            bail!("a password has at least {MIN_PASSWORD} characters");
+        if let Some(problem) = password_problem(password) {
+            bail!("{problem}");
         }
         let hash = hash(password)?;
         let db = self.db();
@@ -178,6 +208,16 @@ impl Auth {
     pub fn sign_out(&self, token: &str) {
         let _ = self.db().execute("DELETE FROM sessions WHERE token_sha256 = ?1", params![sha256(token)]);
     }
+
+    /// End every session of `name` (signing out signs out everywhere).
+    pub fn sign_out_everywhere(&self, name: &str) {
+        let _ = self.db().execute("DELETE FROM sessions WHERE name = ?1", params![name]);
+    }
+
+    /// Whether `name` is signed in anywhere.
+    pub fn signed_in(&self, name: &str) -> bool {
+        self.db().query_row("SELECT 1 FROM sessions WHERE name = ?1 AND expires_at > ?2", params![name, now()], |_| Ok(())).optional().ok().flatten().is_some()
+    }
 }
 
 /// A hash to check unknown names against (made once).
@@ -195,33 +235,53 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vesper-auth-{}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let auth = Auth::open(&path).unwrap();
-        assert!(auth.add("Ann", "long enough").is_err(), "names are lower case");
-        assert!(auth.add("ann", "short").is_err(), "passwords have 8+ characters");
-        auth.add("ann", "correct horse").unwrap();
-        assert!(auth.add("ann", "another one").is_err(), "names are unique");
+        const ANN: &str = "ann.smith@gmail.com";
+        const PW: &str = "Correct#Horse9";
+        assert!(auth.add("ann.smith@yahoo.com", PW).is_err(), "Gmail only");
+        assert!(auth.add("ann@gmail.com", PW).is_err(), "Gmail names have 6+ characters");
+        assert!(auth.add(ANN, "Short#1").is_err(), "8+ characters");
+        auth.add(ANN, PW).unwrap();
+        assert!(auth.add(ANN, PW).is_err(), "names are unique");
 
-        let token = auth.sign_in(" Ann ", "correct horse", "1.2.3.4").unwrap();
-        assert_eq!(auth.user_of(&token).as_deref(), Some("ann"));
+        let token = auth.sign_in(" Ann.Smith@Gmail.com ", PW, "1.2.3.4").unwrap();
+        assert_eq!(auth.user_of(&token).as_deref(), Some(ANN));
         assert_eq!(auth.user_of("not a token"), None);
-        assert_eq!(auth.sign_in("bob", "correct horse", ""), Err(Refused::Wrong), "unknown names are just wrong");
+        assert_eq!(auth.sign_in("bob.jones@gmail.com", PW, ""), Err(Refused::Wrong), "unknown names are just wrong");
+        assert!(auth.signed_in(ANN));
 
         auth.sign_out(&token);
         assert_eq!(auth.user_of(&token), None, "signed out");
+        assert!(!auth.signed_in(ANN));
 
         for _ in 0..MAX_FAILURES {
-            assert_eq!(auth.sign_in("ann", "wrong password", ""), Err(Refused::Wrong));
+            assert_eq!(auth.sign_in(ANN, "Wrong#Pass9", ""), Err(Refused::Wrong));
         }
-        assert_eq!(auth.sign_in("ann", "correct horse", ""), Err(Refused::Locked), "even the right password waits");
-        assert_eq!(auth.list().unwrap()[0].last_sign_in.is_some(), true);
+        assert_eq!(auth.sign_in(ANN, PW, ""), Err(Refused::Locked), "even the right password waits");
+        assert!(auth.list().unwrap()[0].last_sign_in.is_some());
 
-        let token = {
-            auth.db().execute("DELETE FROM logins", []).unwrap();
-            auth.sign_in("ann", "correct horse", "").unwrap()
-        };
-        auth.set_password("ann", "a new password").unwrap();
+        auth.db().execute("DELETE FROM logins", []).unwrap();
+        let (a, b) = (auth.sign_in(ANN, PW, "").unwrap(), auth.sign_in(ANN, PW, "").unwrap());
+        auth.sign_out_everywhere(ANN);
+        assert_eq!((auth.user_of(&a), auth.user_of(&b)), (None, None), "signed out on every device");
+
+        let token = auth.sign_in(ANN, PW, "").unwrap();
+        auth.set_password(ANN, "A-new-pass-word1").unwrap();
         assert_eq!(auth.user_of(&token), None, "a new password ends every session");
-        auth.remove("ann").unwrap();
-        assert!(auth.list().unwrap().is_empty());
+
+        assert!(auth.add_capped("bob.jones@gmail.com", PW, 1).is_err(), "full: one account already");
+        auth.add_capped("bob.jones@gmail.com", PW, 2).unwrap();
+        auth.remove(ANN).unwrap();
+        assert_eq!(auth.list().unwrap().len(), 1);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn password_rules() {
+        assert_eq!(password_problem("Good#Pass1"), None);
+        assert!(password_problem("Good#Pa1").is_none(), "8 is enough");
+        assert!(password_problem("Go#d1").unwrap().contains("8 to 128"));
+        assert!(password_problem("Good Pass#1").unwrap().contains("no spaces"));
+        let all = password_problem("aaaaaaaa").unwrap();
+        assert!(all.contains("capital") && all.contains("number") && all.contains("symbol") && !all.contains("small"), "{all}");
     }
 }

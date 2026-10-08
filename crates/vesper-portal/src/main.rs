@@ -10,7 +10,8 @@
 //! ```
 //!
 //! Run: `vesper-portal [--listen 127.0.0.1:8080] [--home DIR] [--config FILE]
-//! [--vesperd FILE] [--signup]` (or the `VESPER_PORTAL_*` variables).
+//! [--vesperd FILE] [--signup] [--max-signups 5]` (or the `VESPER_PORTAL_*`
+//! variables). Accounts are Gmail addresses; see [`auth`] for the password rules.
 //! Accounts: `vesper-portal user add|passwd|remove <name>`, `vesper-portal user list`.
 
 mod auth;
@@ -49,6 +50,8 @@ struct Settings {
     config: PathBuf,
     vesperd: PathBuf,
     signup: bool,
+    /// Sign-up stops once there are this many accounts.
+    max_signups: usize,
 }
 
 impl Settings {
@@ -60,6 +63,7 @@ impl Settings {
             config: setting("config").map_or_else(|| PathBuf::from("config.toml"), PathBuf::from),
             vesperd: setting("vesperd").map_or(next_to_me, PathBuf::from),
             signup: std::env::args().any(|a| a == "--signup") || std::env::var("VESPER_PORTAL_SIGNUP").is_ok_and(|v| v == "1" || v == "true"),
+            max_signups: setting("max-signups").map_or(Ok(5), |v| v.parse()).context("--max-signups is a number")?,
         })
     }
 }
@@ -68,6 +72,7 @@ struct Portal {
     auth: Auth,
     fleet: Fleet,
     signup: bool,
+    max_signups: usize,
     index: String,
     login: String,
 }
@@ -95,11 +100,28 @@ async fn run(mut s: Settings) -> Result<()> {
         auth,
         fleet: Fleet::new(&s.home, &s.config, &s.vesperd),
         signup: s.signup,
+        max_signups: s.max_signups,
         index: INDEX.replacen("<html lang=\"en\">", "<html lang=\"en\" data-portal=\"1\">", 1),
         login: LOGIN.replacen("data-signup=\"0\"", if s.signup { "data-signup=\"1\"" } else { "data-signup=\"0\"" }, 1),
     });
     let listener = TcpListener::bind(&s.listen).await.with_context(|| format!("listening on {}", s.listen))?;
-    info!(target: "portal", addr = %listener.local_addr()?, home = %s.home.display(), signup = s.signup, "🚪 VESPER portal open");
+    info!(target: "portal", addr = %listener.local_addr()?, home = %s.home.display(), signup = s.signup, max_signups = s.max_signups, "🚪 VESPER portal open");
+    // A user whose session ran out (never signed out) has their VESPER stopped too.
+    let reaper = {
+        let portal = portal.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                every.tick().await;
+                for user in portal.fleet.running().await {
+                    if !portal.auth.signed_in(&user) {
+                        info!(target: "portal", %user, "⌛ session over");
+                        portal.fleet.stop(&user).await;
+                    }
+                }
+            }
+        })
+    };
     let accept = {
         let portal = portal.clone();
         tokio::spawn(async move {
@@ -115,6 +137,7 @@ async fn run(mut s: Settings) -> Result<()> {
     };
     stopped().await;
     accept.abort();
+    reaper.abort();
     info!(target: "portal", "stopping every user's vesperd");
     portal.fleet.stop_all().await;
     Ok(())
@@ -144,7 +167,9 @@ async fn serve(p: &Arc<Portal>, mut stream: TcpStream, peer: std::net::SocketAdd
             if let Some(t) = token {
                 p.auth.sign_out(&t);
             }
+            // Signed out everywhere, and their VESPER stops.
             if let Some(u) = &user {
+                p.auth.sign_out_everywhere(u);
                 p.fleet.stop(u).await;
                 info!(target: "portal", user = %u, "👋 signed out");
             }
@@ -200,13 +225,17 @@ async fn sign_in(p: &Arc<Portal>, req: &Request, new: bool) -> Result<Response> 
         password: String,
     }
     let Ok(form) = serde_json::from_slice::<Form>(&req.body) else {
-        return Ok(Response::json(400, &json!({ "error": "Send a name and a password." })));
+        return Ok(Response::json(400, &json!({ "error": "Send your Gmail address and a password." })));
     };
     let name = form.name.trim().to_ascii_lowercase();
-    let (portal, ip, who) = (p.clone(), req.ip(), name.clone());
+    let (portal, ip, who, max) = (p.clone(), req.ip(), name.clone(), p.max_signups);
+    // Signing in again from this browser replaces its old session.
+    if let Some(old) = req.cookie(COOKIE) {
+        p.auth.sign_out(old);
+    }
     let outcome = tokio::task::spawn_blocking(move || {
         if new {
-            portal.auth.add(&who, &form.password).map_err(|e| Err(format!("{e:#}")))?;
+            portal.auth.add_capped(&who, &form.password, max).map_err(|e| Err(format!("{e:#}")))?;
             info!(target: "portal", name = %who, "👤 new account");
         }
         portal.auth.sign_in(&who, &form.password, &ip).map_err(Ok)
@@ -225,7 +254,7 @@ async fn sign_in(p: &Arc<Portal>, req: &Request, new: bool) -> Result<Response> 
             Response::json(200, &json!({ "name": name })).header("Set-Cookie", cookie(req, &token, SESSION_SECS))
         }
         Err(Err(message)) => Response::json(400, &json!({ "error": message })),
-        Err(Ok(Refused::Wrong)) => Response::json(401, &json!({ "error": "Wrong name or password." })),
+        Err(Ok(Refused::Wrong)) => Response::json(401, &json!({ "error": "Wrong email or password." })),
         Err(Ok(Refused::Locked)) => Response::json(429, &json!({ "error": "Too many wrong passwords. Try again in 15 minutes." })),
     })
 }
@@ -244,7 +273,8 @@ async fn stopped() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// `vesper-portal user add|passwd|remove <name>`, `vesper-portal user list`.
+/// `vesper-portal user add|passwd|remove <gmail>`, `vesper-portal user list`
+/// (`add` ignores the sign-up cap).
 fn users(s: &Settings, args: &[String]) -> Result<()> {
     let auth = Auth::open(&s.home.join("auth.sqlite"))?;
     let name = args.get(1).map(|n| n.trim().to_ascii_lowercase());
@@ -264,10 +294,10 @@ fn users(s: &Settings, args: &[String]) -> Result<()> {
         }
         (Some("list"), _) => {
             for u in auth.list()? {
-                println!("{:<24} created {}   last sign-in {}", u.name, when(u.created_at), u.last_sign_in.map_or_else(|| "never".into(), when));
+                println!("{:<34} created {}   last sign-in {}", u.name, when(u.created_at), u.last_sign_in.map_or_else(|| "never".into(), when));
             }
         }
-        _ => anyhow::bail!("usage: vesper-portal user add|passwd|remove <name> · vesper-portal user list"),
+        _ => anyhow::bail!("usage: vesper-portal user add|passwd|remove <you@gmail.com> · vesper-portal user list"),
     }
     Ok(())
 }
