@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VESPER · sign in</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Newsreader:opsz,wght@6..72,300;6..72,400&display=swap" rel="stylesheet">
+<style>
+/* The web app's language (web/index.html): off-white canvas, warm ink,
+   light serif display, pastel orbs, pill actions. */
+:root {
+  --canvas: #f5f5f5; --card: #ffffff; --strong: #f0efed;
+  --ink: #0c0a09; --ink-2: #292524; --body: #4e4e4e; --muted: #777169;
+  --hairline: #e7e5e4; --hairline-strong: #d6d3d1;
+  --mint: #a7e5d3; --lavender: #c8b8e0; --error: #dc2626;
+  --display: 'Newsreader', 'Times New Roman', serif;
+  --sans: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --shadow: 0 1px 2px rgba(12,10,9,0.04), 0 8px 24px rgba(12,10,9,0.04);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #0c0a09; --card: #1c1917; --strong: #292524;
+    --ink: #fafaf9; --ink-2: #e7e5e4; --body: #c6c2bf; --muted: #a8a29e;
+    --hairline: #292524; --hairline-strong: #3a3431;
+    --shadow: 0 1px 2px rgba(0,0,0,0.3), 0 8px 24px rgba(0,0,0,0.25);
+  }
+}
+* { box-sizing: border-box; }
+html { overflow-x: clip; }
+html, body { margin: 0; min-height: 100%; background: var(--canvas); color: var(--ink); font: 400 15px/1.5 var(--sans); letter-spacing: 0.15px; -webkit-font-smoothing: antialiased; }
+button, input { font: inherit; color: inherit; }
+.atmos { position: fixed; inset: -20vmax; pointer-events: none; z-index: 0; filter: blur(80px); opacity: 0.55; }
+.atmos::before, .atmos::after { content: ''; position: absolute; border-radius: 50%; width: 55vmax; height: 55vmax; }
+.atmos::before { left: 5%; top: 0; background: radial-gradient(circle, var(--mint), transparent 65%); animation: drift 40s ease-in-out infinite alternate; }
+.atmos::after { right: 0; bottom: 5%; background: radial-gradient(circle, var(--lavender), transparent 65%); animation: drift 55s ease-in-out infinite alternate-reverse; }
+@media (prefers-color-scheme: dark) { .atmos { opacity: 0.12; } }
+@keyframes drift { to { transform: translate(8vmax, 6vmax) scale(1.1); } }
+@media (prefers-reduced-motion: reduce) { .atmos::before, .atmos::after { animation: none; } }
+
+main { position: relative; z-index: 1; min-height: 100vh; display: grid; place-items: center; padding: 48px 16px; }
+.card { width: min(400px, 100%); background: var(--card); border: 1px solid var(--hairline); border-radius: 16px; padding: 32px; box-shadow: var(--shadow); }
+.brand { font: 300 30px/1 var(--display); letter-spacing: -0.3px; }
+.brand em { font-style: italic; color: var(--muted); font-size: 18px; margin-left: 10px; letter-spacing: 0; }
+h1 { font: 300 40px/1.05 var(--display); letter-spacing: -0.8px; margin: 28px 0 6px; text-wrap: balance; }
+.lede { margin: 0 0 24px; color: var(--body); }
+form { display: grid; gap: 16px; }
+label { display: grid; gap: 6px; font: 600 11.5px/1.4 var(--sans); letter-spacing: 0.96px; text-transform: uppercase; color: var(--muted); }
+input { height: 44px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--hairline-strong); background: var(--card); font: 400 15px/1 var(--sans); letter-spacing: 0.15px; text-transform: none; color: var(--ink); outline: none; }
+input:focus { border-color: var(--ink-2); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink-2) 12%, transparent); }
+.btn { height: 44px; padding: 0 18px; border-radius: 999px; border: 1px solid var(--ink-2); background: var(--ink-2); color: var(--canvas); font-weight: 500; cursor: pointer; transition: background 150ms; margin-top: 4px; }
+.btn:hover { background: var(--ink); }
+.btn:disabled { opacity: 0.5; cursor: progress; }
+.btn:focus-visible, .switch:focus-visible { outline: 2px solid var(--ink-2); outline-offset: 2px; }
+.error { min-height: 22px; margin: 0; color: var(--error); font-size: 14px; }
+.foot { margin: 20px 0 0; padding-top: 16px; border-top: 1px solid var(--hairline); color: var(--muted); font-size: 13.5px; }
+.switch { border: 0; background: none; padding: 0; color: var(--ink-2); font-weight: 500; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+</style>
+</head>
+<body data-signup="0">
+<div class="atmos" aria-hidden="true"></div>
+<main>
+  <section class="card" aria-labelledby="title">
+    <div class="brand">VESPER<em>live</em></div>
+    <h1 id="title">Sign in</h1>
+    <p class="lede" id="lede">Your calls, your voice and your history stay yours.</p>
+    <form id="form" novalidate>
+      <label>Name<input id="name" name="name" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+      <label>Password<input id="password" name="password" type="password" autocomplete="current-password" required></label>
+      <p class="error" id="error" role="alert" aria-live="polite"></p>
+      <button class="btn" id="submit" type="submit">Sign in</button>
+    </form>
+    <p class="foot" id="foot">No account? Ask whoever runs this VESPER to make you one.</p>
+  </section>
+</main>
+<script>
+(() => {
+const $ = (id) => document.getElementById(id);
+const signup = document.body.dataset.signup === '1';
+let creating = false;
+function mode(create) {
+  creating = create;
+  $('title').textContent = create ? 'Create an account' : 'Sign in';
+  $('submit').textContent = create ? 'Create account' : 'Sign in';
+  $('password').autocomplete = create ? 'new-password' : 'current-password';
+  $('lede').textContent = create ? 'A name (a–z, 0–9, _ . -) and a password of 8 or more characters.' : 'Your calls, your voice and your history stay yours.';
+  $('error').textContent = '';
+  if (signup) {
+    $('foot').innerHTML = create ? 'Have an account? <button class="switch" type="button" id="switch">Sign in</button>' : 'No account? <button class="switch" type="button" id="switch">Create one</button>';
+    $('switch').onclick = () => mode(!creating);
+  }
+}
+mode(false);
+$('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const name = $('name').value.trim(), password = $('password').value;
+  if (!name || !password) { $('error').textContent = 'Enter your name and password.'; return; }
+  $('submit').disabled = true; $('error').textContent = '';
+  try {
+    const r = await fetch(creating ? '/signup' : '/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, password }) });
+    if (r.ok) { location.replace('/'); return; }
+    const body = await r.json().catch(() => ({}));
+    $('error').textContent = body.error || 'Could not sign in.';
+  } catch {
+    $('error').textContent = 'Could not reach VESPER. Check your connection.';
+  }
+  $('submit').disabled = false;
+});
+$('name').focus();
+})();
+</script>
+</body>
+</html>

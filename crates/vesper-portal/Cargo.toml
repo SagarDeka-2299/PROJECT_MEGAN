@@ -1,0 +1,24 @@
+[package]
+name        = "vesper-portal"
+version     = "0.1.0"
+edition     = "2021"
+rust-version.workspace = true
+description = "VESPER's sign-in portal: accounts, one vesperd per signed-in user, and the web app proxied to it"
+license     = "MIT"
+
+[dependencies]
+anyhow             = { workspace = true }
+dirs               = { workspace = true }
+libc               = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+sha2               = { workspace = true }
+tracing            = { workspace = true }
+tokio              = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+chrono             = { version = "0.4", default-features = false, features = ["clock", "std"] }
+toml               = "0.8"
+# Accounts: argon2id password hashes; users, sessions and sign-ins in SQLite.
+argon2             = "0.5"
+rand_core          = { version = "0.6", features = ["getrandom"] } # OsRng: salts and session tokens
+rusqlite           = { version = "0.32", features = ["bundled"] }

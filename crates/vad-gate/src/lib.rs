@@ -6,15 +6,25 @@
 //! `threshold`). Hops that match are speech and reach STT as the **raw
 //! mic**; anyone else's speech is not speech and never reaches STT.
 //!
-//! A verdict needs [`MIN_FRAMES`] of voiced audio, so the gate reports speech
-//! that late ([`VoiceGate::lag_ms`]; Pulse's pre-roll covers it). A match
+//! A verdict needs [`MIN_FRAMES`] of voiced audio, and judges the whole
+//! window, so the gate may report a short word only once all of it is in
+//! ([`VoiceGate::lag_ms`]; Pulse's pre-roll covers it). A match
 //! holds one extra hop so the gaps between words don't end the utterance.
 //!
-//! Files: `campplus-zh-en-advanced.onnx` (fetched at build) and the voiceprint JSON written
-//! at enrollment ([`voiceprint`]).
+//! **Voice split** (feature `split`, config `split`): a window with voice that
+//! is not clearly the user's — the user over someone else, say — is split
+//! into voices (Conv-TasNet, `split`); the one closest to the voiceprint is
+//! scored, and if it is the user, that voice (not the mix) reaches STT. Only
+//! then: the user alone and silence cost nothing extra (~17 ms a hop); a hop
+//! with someone else's voice costs a split (~220 ms of its 250 ms). The split is skipped when the gate runs behind real time, so it
+//! never builds up a delay.
+//!
+//! Files: `campplus-zh-en-advanced.onnx` (fetched at build), the voiceprint JSON written
+//! at enrollment ([`voiceprint`]) and, to split, `convtasnet-libri3mix-16k.onnx`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use tracing::info;
@@ -23,6 +33,8 @@ use vesper::traits::VoiceActivation;
 
 pub mod campplus;
 pub mod filler;
+#[cfg(feature = "split")]
+pub mod split;
 pub mod voiceprint;
 
 use campplus::{cosine, CamPlus, RATE};
@@ -33,6 +45,10 @@ const WINDOW: usize = 24_000;
 const HOP: usize = 4_000;
 /// Voiced 10 ms frames a verdict needs (0.5 s).
 const MIN_FRAMES: usize = 50;
+/// Running this far behind real time, the gate stops splitting until it
+/// catches up.
+const MAX_BEHIND_S: f64 = 0.5;
+
 
 #[derive(Debug, Clone)]
 pub struct GateConfig {
@@ -48,6 +64,9 @@ pub struct GateConfig {
     /// the assistant's own, so it scores lower).
     pub threshold_over_assistant: f32,
     pub num_threads: u32,
+    /// Split voice that is not clearly the user's into voices (needs the
+    /// `split` feature and its model).
+    pub split: bool,
 }
 
 pub struct VoiceGate {
@@ -65,13 +84,35 @@ struct Shared {
     assistant_speaking: AtomicBool,
     /// Hops the current "speaking" still holds for.
     hold: AtomicU64,
+    #[cfg(feature = "split")]
+    splitter: Option<Mutex<split::Splitter>>,
+    /// Real time vs audio heard: (first chunk, samples, baseline lateness).
+    pace: Mutex<(Option<Instant>, u64, f64)>,
 }
 
 impl VoiceGate {
     pub fn new(cfg: &GateConfig) -> anyhow::Result<Self> {
         let mut model = CamPlus::new(&cfg.model, cfg.num_threads as usize)?;
         let voiceprint = voiceprint::load(&vesper::model_path::expand_tilde(cfg.voiceprint.trim()), &mut model)?;
-        info!(target: "vad_gate", threshold = cfg.threshold, floor_dbfs = cfg.floor_dbfs, "✅ voice gate ready (CAM++) — only the enrolled voice counts as speech");
+        #[cfg(feature = "split")]
+        let splitter = match cfg.split.then(|| split::Splitter::new(4)) {
+            Some(Ok(s)) => Some(Mutex::new(s)),
+            Some(Err(e)) => {
+                tracing::warn!(target: "vad_gate", "no voice split (run crates/vad-gate/export_convtasnet.py?): {e:#}");
+                None
+            }
+            None => None,
+        };
+        #[cfg(feature = "split")]
+        let splitting = splitter.is_some();
+        #[cfg(not(feature = "split"))]
+        let splitting = {
+            if cfg.split {
+                tracing::warn!(target: "vad_gate", "voice split asked for, but vesperd was built without it (feature `voice-split`)");
+            }
+            false
+        };
+        info!(target: "vad_gate", threshold = cfg.threshold, floor_dbfs = cfg.floor_dbfs, split = splitting, "✅ voice gate ready (CAM++) — only the enrolled voice counts as speech");
         Ok(Self {
             shared: Arc::new(Shared {
                 model: Mutex::new(model),
@@ -81,14 +122,20 @@ impl VoiceGate {
                 threshold_over_assistant: cfg.threshold_over_assistant,
                 assistant_speaking: AtomicBool::new(false),
                 hold: AtomicU64::new(0),
+                #[cfg(feature = "split")]
+                splitter,
+                pace: Mutex::new((None, 0, 0.0)),
             }),
             buf: Mutex::new((vec![0.0; WINDOW], Vec::with_capacity(2 * HOP))),
         })
     }
 
-    /// How late speech is reported: the voiced audio a verdict needs, plus a hop.
+    /// How late speech can be reported: a verdict judges the whole window,
+    /// so a short word ("hello") may only pass once all of it is in — up to
+    /// a window and a hop after it began. Pulse keeps that much audio from
+    /// before the verdict, so the word reaches STT whole.
     pub fn lag_ms() -> u32 {
-        (MIN_FRAMES * 10 + HOP * 1000 / RATE) as u32
+        ((WINDOW + HOP) * 1000 / RATE) as u32
     }
 
     /// `(window, hop)` for every whole hop in `fresh` (the window slides along).
@@ -105,18 +152,72 @@ impl VoiceGate {
 }
 
 impl Shared {
-    fn verdict(&self, window: &[f32]) -> anyhow::Result<bool> {
-        let embedding = self.model.lock().unwrap_or_else(|p| p.into_inner()).embed(window, self.floor_dbfs, MIN_FRAMES)?;
-        let score = embedding.map(|e| cosine(&e, &self.voiceprint));
+    /// `n` more samples arrived: is the gate running behind real time?
+    /// Lateness is measured against a baseline that creeps up (0.025 s/s),
+    /// so a mic clock drifting from the wall clock never reads as falling behind.
+    fn behind(&self, n: usize) -> bool {
+        let mut guard = self.pace.lock().unwrap_or_else(|p| p.into_inner());
+        let (t0, heard, base) = &mut *guard;
+        let elapsed = t0.get_or_insert_with(Instant::now).elapsed().as_secs_f64();
+        late(heard, base, n, elapsed)
+    }
+
+    /// Whether the newest hop of `window` is the user speaking, and — when
+    /// the user's voice was split out of a mix — that voice for the hop
+    /// (else the mic passes on). `may_split`: the split is allowed now.
+    fn verdict(&self, window: &[f32], may_split: bool) -> anyhow::Result<(bool, Option<Vec<f32>>)> {
+        let mut model = self.model.lock().unwrap_or_else(|p| p.into_inner());
+        let score = model.embed(window, self.floor_dbfs, MIN_FRAMES)?.map(|e| cosine(&e, &self.voiceprint));
         let threshold = if self.assistant_speaking.load(Ordering::Relaxed) { self.threshold_over_assistant } else { self.threshold };
-        let present = score.is_some_and(|s| s >= threshold);
+        let (present, voice) = match score {
+            Some(s) if s >= threshold => (true, None), // clearly the user: no split
+            #[cfg(feature = "split")]
+            // Voice, not clearly the user's: maybe the user behind someone else.
+            // (Neither this score nor skipping hops predicts when the split
+            // finds the user — measured: both lose most of them.)
+            Some(_) if may_split && self.splitter.is_some() => self.split(&mut model, window, threshold)?,
+            _ => (false, None), // silence, or nothing to split
+        };
+        let _ = may_split;
         if let Some(score) = score {
-            tracing::debug!(target: "vad_gate", score = format!("{score:.2}"), present, "gate");
+            tracing::debug!(target: "vad_gate", score = format!("{score:.2}"), present, split = voice.is_some(), "gate");
         }
         let (speaking, hold) = next(present, self.hold.load(Ordering::Relaxed));
         self.hold.store(hold, Ordering::Relaxed);
-        Ok(speaking)
+        Ok((speaking, voice))
     }
+
+    /// Voice that is not clearly the user's: split it, and score the voice
+    /// closest to the user's. `(present, the user's voice for the hop)`.
+    #[cfg(feature = "split")]
+    fn split(&self, model: &mut CamPlus, window: &[f32], threshold: f32) -> anyhow::Result<(bool, Option<Vec<f32>>)> {
+        let t = Instant::now();
+        let voices = self.splitter.as_ref().expect("guarded").lock().unwrap_or_else(|p| p.into_inner()).voices(window)?;
+        let mut best: Option<(f32, usize)> = None;
+        for (i, v) in voices.iter().enumerate() {
+            if let Some(e) = model.embed(v, self.floor_dbfs, MIN_FRAMES)? {
+                let s = cosine(&e, &self.voiceprint);
+                if best.is_none_or(|(b, _)| s > b) {
+                    best = Some((s, i));
+                }
+            }
+        }
+        tracing::debug!(target: "vad_gate", best = ?best.map(|b| format!("{:.2}", b.0)), ms = t.elapsed().as_millis() as u64, "voices split");
+        Ok(match best {
+            Some((s, i)) if s >= threshold => (true, Some(voices[i][window.len() - HOP..].to_vec())),
+            _ => (false, None),
+        })
+    }
+}
+
+/// `n` more samples arrived `elapsed` s after the first (`heard`: samples so
+/// far; `base`: the baseline lateness, creeping up 0.000 5 s a chunk): more
+/// than [`MAX_BEHIND_S`] behind it?
+fn late(heard: &mut u64, base: &mut f64, n: usize, elapsed: f64) -> bool {
+    *heard += n as u64;
+    let late = elapsed - *heard as f64 / RATE as f64;
+    *base = (*base + 0.000_5).min(late);
+    late - *base > MAX_BEHIND_S
 }
 
 /// A hop with the voice speaks and arms one hop of hold; a hop without it
@@ -144,10 +245,15 @@ impl VoiceActivation for VoiceGate {
             fresh.extend_from_slice(chunk);
             Self::windows(window, fresh)
         };
+        // Behind real time, or hops piled up: no split (only the newest may).
+        let behind = self.shared.behind(chunk.len());
+        let n = hops.len();
         let mut pieces = Vec::new();
-        for (window, hop) in hops {
+        for (i, (window, hop)) in hops.into_iter().enumerate() {
             let shared = self.shared.clone();
-            let speaking = tokio::task::spawn_blocking(move || shared.verdict(&window)).await??;
+            let may_split = !behind && i + 1 == n;
+            let (speaking, voice) = tokio::task::spawn_blocking(move || shared.verdict(&window, may_split)).await??;
+            let hop = voice.unwrap_or(hop);
             pieces.extend(hop.chunks(chunk.len().max(1)).map(|c| (c.to_vec(), speaking)));
         }
         Ok(pieces)
@@ -165,6 +271,21 @@ impl VoiceActivation for VoiceGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn behind_means_a_backlog_not_a_drifting_clock() {
+        let chunk = RATE / 50; // 20 ms
+        let (mut heard, mut base) = (0u64, 0.0);
+        // In real time for a minute, the mic 0.1 % slow (a drifting clock).
+        let mut t = 0.0;
+        for _ in 0..3_000 {
+            t += 0.020_02;
+            assert!(!late(&mut heard, &mut base, chunk, t), "drift is no backlog (t={t:.1})");
+        }
+        // The gate stalls 0.8 s: the next chunk is processed that late.
+        t += 0.8;
+        assert!(late(&mut heard, &mut base, chunk, t), "a stall is");
+    }
 
     #[test]
     fn a_decision_holds_one_extra_hop() {
@@ -211,18 +332,19 @@ mod tests {
 #[ignore]
 async fn gate_a_folder() {
     let var = |k| std::env::var(k).unwrap();
-    let gate = VoiceGate::new(&GateConfig { voiceprint: var("GATE_VOICEPRINT"), model: String::new(), floor_dbfs: -45.0, threshold: 0.36, threshold_over_assistant: 0.2, num_threads: 2 }).unwrap();
+    let gate = VoiceGate::new(&GateConfig { voiceprint: var("GATE_VOICEPRINT"), model: String::new(), floor_dbfs: -45.0, threshold: 0.36, threshold_over_assistant: 0.2, num_threads: 2, split: std::env::var("GATE_SPLIT").is_ok() }).unwrap();
     let mut files: Vec<_> = std::fs::read_dir(var("GATE_IN")).unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
     for f in files {
         let wav = std::fs::read(&f).unwrap();
         let mut pcm = vesper::audio::i16_bytes_to_f32(&wav[44..]);
         pcm.extend(vec![0.0; WINDOW]); // silence between files
-        let mut marks = String::new();
+        let (mut marks, t) = (String::new(), Instant::now());
         for hop in pcm.chunks(HOP) {
             let pieces = gate.filter(hop).await.unwrap();
             marks.push(if pieces.iter().any(|p| p.1) { '█' } else { '·' });
         }
-        println!("{} {marks}", f.file_name().unwrap().to_string_lossy());
+        let per_hop = t.elapsed().as_millis() as usize / pcm.len().div_ceil(HOP);
+        println!("{} {marks} ({per_hop} ms a hop)", f.file_name().unwrap().to_string_lossy());
     }
 }

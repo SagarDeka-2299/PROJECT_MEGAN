@@ -11,11 +11,12 @@ members = [
     "crates/vesper-http",
     "crates/vesper-link",
     "crates/vesper-observe",
+    "crates/vesper-portal",
     "crates/vesper-store",
     "crates/vesper-trace",
     "crates/vesperd",
 ]
-default-members = ["crates/vesperd", "crates/vesper-cli"]
+default-members = ["crates/vesperd", "crates/vesper-cli", "crates/vesper-portal"]
 resolver        = "2"
 
 [workspace.package]

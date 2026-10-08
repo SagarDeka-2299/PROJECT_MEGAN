@@ -26,6 +26,9 @@ the config.
   supervision and a stall watchdog.
 - 🎙️ **Real-time-safe audio**: device callbacks never lock, allocate or log;
   the OS or WebRTC cancels VESPER's own voice.
+- 🔐 **Accounts on a server**: a sign-in portal starts a separate `vesperd`
+  for each signed-in user, so calls, history, voice and recordings never mix;
+  one script sets up a Linux server ([🐧 Server setup](#-server-setup-linux)).
 
 ---
 
@@ -58,8 +61,11 @@ crates/
 ├── elevenlabs/               STT (Scribe) · TTS over the ElevenLabs API
 ├── vad-silero/               Silero v6 ONNX — the default VAD
 ├── vad-gate/                 CAM++ speaker check: the VAD once a voice is enrolled; enrollment
-└── vesper-build/             build-time fetch (Silero copy, CAM++, ONNX Runtime; hash-pinned)
-web/index.html                the web app: standalone, dials vesperd's remote door
+├── vesper-build/             build-time fetch (Silero copy, CAM++, ONNX Runtime; hash-pinned)
+└── vesper-portal/            sign-in portal: accounts, one vesperd per signed-in user, proxy
+web/index.html                the web app: standalone, dials vesperd's remote door (or the portal)
+web/login.html                the portal's sign-in page
+deploy/setup-linux.sh         a Linux server from scratch: packages, build, models, account, HTTPS, run
 ```
 
 Dependency direction is strictly one-way: backends depend only on `vesper`,
@@ -88,6 +94,7 @@ each sees calls the other started. Pick what to build:
 | daemon, web door only | `cargo build --release -p vesperd --no-default-features --features remote,aec-vpio` |
 | daemon, TUI door only | `cargo build --release -p vesperd --no-default-features --features local,aec-vpio` |
 | TUI only (e.g. rebuilt without the daemon) | `cargo build --release -p vesper-cli` |
+| sign-in portal (many users, see [🔐 Accounts](#-accounts-the-portal)) | `cargo build --release -p vesper-portal` |
 | web app | nothing to build: `web/index.html` is one static file |
 
 How the turn judge decides (which model, which prompt) lives only in
@@ -220,6 +227,7 @@ last build for them — the gate is unreliable there).
 | Live TTS: a whole reply over one session where the provider has one (`SpeechSynth::live`; Fish's WebSocket) — no wait between sentences, no word timings (the heard point is estimated); a voice that takes tokens (`streams_text`) gets each LLM token as it arrives, told to speak at each sentence's end; if it does not open or fails, the rest goes one request per sentence | `stages/chorus.rs`, `traits/speech_synth.rs` | `[tts] live` |
 | A broken STT / LLM / TTS is said aloud: "There is something wrong with my hearing / brain / vocal cord." (voiced at start, so it plays even when the TTS broke) | `stages/{scribe,oracle,chorus}.rs` | — |
 | Error budget: repeated failed turns end the call | `stages/mod.rs` | `max_consecutive_failures` |
+| Voice split: voice not clearly the user's (the user over someone else) is split into voices (Conv-TasNet) and only theirs passes; skipped when the gate runs behind real time | `vad-gate/src/split.rs` | feature `voice-split`, `[vad] split_voices` |
 | Stage restart on a panic | `session/supervisor.rs` | `max_stage_restarts` |
 | Bounded queues everywhere; telemetry is shed before lifecycle events | `events.rs`, `session/` | `*_queue_capacity` |
 
@@ -400,6 +408,218 @@ daemon machine:
   playback ring, so it lines up with what actually plays.
 
 Either way, device callbacks only touch lock-free rings.
+
+---
+
+## 🔐 Accounts: the portal
+
+`vesperd` has no accounts: it serves whoever reaches it. To let several people
+use one server, put **`vesper-portal`** in front. It does the sign-in, and for
+each signed-in user it starts **their own `vesperd` process**; from then on
+everything that user's browser asks goes to that process and no other.
+
+```
+ browser ──► vesper-portal ──┬─► vesperd (ann)  127.0.0.1:<port>  users/ann/
+  /login /logout /           ├─► vesperd (bob)  127.0.0.1:<port>  users/bob/
+  the rest: forwarded as is  └─► …              (started at sign-in, stopped at sign-out)
+```
+
+- **Accounts** live in `<home>/auth.sqlite`: names, argon2id password hashes,
+  sessions (a random token in an `HttpOnly`, `SameSite=Lax` cookie, `Secure`
+  behind HTTPS; only its SHA-256 is stored; 30 days) and **every sign-in
+  attempt** (time, name, IP, success). Five wrong passwords within 15 minutes
+  lock that name for the rest of the window.
+- **Each user's folder** `<home>/users/<name>/` (mode 700):
+  `config.toml` — a copy of the portal's template, made at their first
+  sign-in, minus anyone's enrolled voice (their own voice is saved into it
+  later); `data/` — everything their `vesperd` keeps (history, call
+  recordings, provider traces, cached answers, fillers, voice);
+  `vesperd.log`.
+- **Isolation is by process**: a user's `vesperd` listens on its own loopback
+  port and only the portal forwards to it. Calls run in parallel, one per user.
+- **Protections**: a request from another site cannot use a session
+  (`Origin` must match `Host` for sign-in posts and WebSockets); pages refuse
+  framing. The per-user ports are on `127.0.0.1`, so treat other OS accounts
+  on the server as trusted.
+
+```bash
+vesper-portal user add ann            # asks for the password (8+ characters), twice
+vesper-portal user passwd ann         # new password; signs ann out everywhere
+vesper-portal user remove ann         # the account goes; users/ann/ stays on disk
+vesper-portal user list               # names, created, last sign-in
+```
+
+`VESPER_PASSWORD=… vesper-portal user add ann` skips the prompt (scripts).
+
+| Portal setting | Flag / variable | Default |
+|---|---|---|
+| address | `--listen` / `VESPER_PORTAL_LISTEN` | `127.0.0.1:8080` |
+| accounts + users' folders | `--home` / `VESPER_PORTAL_HOME` | `<data dir>/vesper-portal` |
+| config new users start from | `--config` / `VESPER_PORTAL_CONFIG` | `./config.toml` |
+| the daemon | `--vesperd` / `VESPER_PORTAL_VESPERD` | `vesperd` next to the portal |
+| anyone may make an account | `--signup` / `VESPER_PORTAL_SIGNUP=1` | off (only `user add`) |
+
+Every `user` command needs the same `--home` as the running portal. Keep
+`<home>` short (under ~60 characters): each user's `vesperd` puts a Unix
+socket in it, and those paths are limited to about 100 characters.
+
+Locally, after `cargo build -p vesperd -p vesper-portal`:
+
+```bash
+target/debug/vesper-portal user add me --home /tmp/vportal
+```
+
+```bash
+target/debug/vesper-portal --listen 127.0.0.1:8090 --home /tmp/vportal --config config.toml --vesperd target/debug/vesperd
+```
+
+Then open http://localhost:8090. The web app served by the portal talks to
+its own host; opened directly (`web/index.html`, no portal) it still dials
+any `vesperd` as before.
+
+---
+
+## 🐧 Server setup (Linux)
+
+One script does everything on Debian / Ubuntu (Fedora and other `dnf`
+systems also work for the build): [`deploy/setup-linux.sh`](deploy/setup-linux.sh).
+It is safe to run again: it skips what is done, and after a `git pull` it
+rebuilds and reinstalls.
+
+### What you need
+
+- A Linux machine (x86-64 or ARM64), 2+ CPU cores, 4 GB RAM (the first build
+  is the heaviest part), about 6 GB free disk during the build (~200 MB after
+  `CLEAN=1`).
+- `sudo` (for system packages, and for Caddy if you use a domain).
+- Your API keys for the providers in your config.
+- For anyone to talk from a browser: **HTTPS**. Browsers only open the mic on
+  HTTPS pages (or `localhost`). Either point a domain at the server (`A`
+  record → its IP, ports 80 and 443 open) and pass `DOMAIN`, or use an SSH
+  tunnel (below).
+
+### Steps
+
+```bash
+git clone <your repo URL> vesper && cd vesper
+```
+
+```bash
+tmux new -s vesper
+```
+
+```bash
+./deploy/setup-linux.sh
+```
+
+The first run only creates `~/vesper/config.toml` (from
+`config.example.toml`) and stops. Put your API keys in it (the
+`[providers.*]` sections) and choose your providers, as on your own machine.
+Leave `[vad] voiceprint` empty (each user enrolls their own voice) and
+`[remote]` as it is (the portal sets each user's).
+
+```bash
+nano ~/vesper/config.toml
+```
+
+Then run it again, with your domain if you have one:
+
+```bash
+DOMAIN=vesper.example.com ./deploy/setup-linux.sh
+```
+
+It installs the system packages (C toolchain, `pkg-config`, ALSA headers,
+`python3-venv`), installs Rust with `rustup` if missing, builds `vesperd`
+(web door + voice splitter) and `vesper-portal`, and installs them into
+`~/vesper/bin`. The build also fetches ONNX Runtime and the CAM++ / filler
+models into `~/vesper/models` (size and SHA-256 checked). It makes the voice
+splitter model (Conv-TasNet) in a temporary Python environment and deletes
+the environment (about 1–2 GB) straight after; only the 20 MB `.onnx` stays.
+If that step fails, VESPER runs without splitting voices and the next run
+retries. It asks for the first account's name and password, sets up Caddy
+for HTTPS when `DOMAIN` is set, and starts the portal, restarting it if it
+ever stops.
+
+Press **Ctrl-b d** to leave it running. `tmux attach -t vesper` brings it
+back, and **Ctrl-c** there stops VESPER (every user's call is ended and saved).
+
+| Variable | Effect | Default |
+|---|---|---|
+| `VESPER_HOME` | where everything lives | `~/vesper` |
+| `DOMAIN` | HTTPS on this domain through Caddy (ports 80 + 443) | none |
+| `LISTEN` | the portal's address | `0.0.0.0:8080`, or `127.0.0.1:8080` with `DOMAIN` |
+| `ADMIN_USER`, `ADMIN_PASSWORD` | the first account, without being asked | asked |
+| `SIGNUP=1` | anyone who reaches the page may make an account (they spend your API credits) | off |
+| `CLEAN=1` | delete the Rust build folder afterwards (frees several GB; the next update builds from scratch) | keep |
+| `SKIP_BUILD=1` | only run what is installed | build |
+
+### Cloudflare Tunnel instead of Caddy
+
+Run the script with `LISTEN=127.0.0.1:8080` and no `DOMAIN`, then point a
+Cloudflare Tunnel at it: no inbound ports, HTTPS from Cloudflare. A quick
+tunnel needs no account (the `https://….trycloudflare.com` address changes
+whenever it restarts), e.g. in a second tmux window:
+
+```bash
+cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8080
+```
+
+### No domain: SSH tunnel
+
+Run the script without `DOMAIN`, then on your own computer:
+
+```bash
+ssh -L 8080:localhost:8080 <user>@<server>
+```
+
+Open http://localhost:8080. The browser treats it as local, so the mic works.
+With `LISTEN=0.0.0.0:8080` (the default without a domain) the page is also
+reachable on `http://<server>:8080`, but browsers will not open the mic
+there. Set `LISTEN=127.0.0.1:8080` to keep it tunnel-only.
+
+### What ends up where
+
+```
+~/vesper/
+├── config.toml          the template every new user's config starts from (API keys; mode 600)
+├── bin/                 vesperd, vesper-portal
+├── models/              ONNX Runtime, CAM++, filler embedder, Conv-TasNet (the binaries look here)
+├── portal.log           the portal's log
+└── portal/
+    ├── auth.sqlite      accounts, sessions, sign-in attempts
+    └── users/<name>/    config.toml · data/ (history, recordings, traces, voice) · vesperd.log
+```
+
+### Updating and operating
+
+Stop it (Ctrl-c in its tmux window), then in the clone:
+
+```bash
+git pull && ./deploy/setup-linux.sh
+```
+
+A changed
+template only reaches **new** users; edit `~/vesper/portal/users/<name>/config.toml`
+for an existing one (their `vesperd` reads it at its next start: sign out and
+in).
+
+- Backup: `~/vesper/portal/` (accounts and every user's data) and
+  `~/vesper/config.toml`.
+- Logs: `~/vesper/portal.log`; one user's: `~/vesper/portal/users/<name>/vesperd.log`
+  (`RUST_LOG=debug` before the script for more).
+- Firewall: with `DOMAIN`, only 80 and 443 need to be open (and SSH).
+
+### Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| "Your VESPER could not start: … not a valid vesperd config" | the user's `config.toml` does not validate: `VESPER_CONFIG=<that file> ~/vesper/bin/vesperd --check-config` says why |
+| "vesperd for X stopped at start" | read `~/vesper/portal/users/X/vesperd.log` |
+| "path must be shorter than SUN_LEN" in a user's log | `VESPER_HOME` is too deep; use a shorter one |
+| the page loads but Start call does nothing / no mic prompt | not HTTPS: use `DOMAIN` or the SSH tunnel |
+| `--locked` build error about `Cargo.lock` | the clone is behind: `git pull` (the lock file must be committed) |
+| "no voice split" in a user's log | the Conv-TasNet model is missing: run the script again (it retries) |
+| Caddy cannot get a certificate | the domain's DNS must point at this server, ports 80 and 443 open |
 
 ---
 

@@ -188,6 +188,10 @@ pub struct VadConfig {
     /// …while the assistant speaks: the user's voice is mixed with its own and
     /// scores lower, and a missed barge-in is worse than a brief pause.
     pub gate_threshold_over_assistant: f32,
+    /// Voice gate: split voice that is not clearly the user's (the user over
+    /// someone else) into voices and pass on only theirs. Needs vesperd built
+    /// with `voice-split` (the default) and its model.
+    pub split_voices: bool,
 }
 
 impl Default for VadConfig {
@@ -202,6 +206,7 @@ impl Default for VadConfig {
             gate_floor_dbfs: -45.0,
             gate_threshold: 0.36,
             gate_threshold_over_assistant: 0.2,
+            split_voices: true,
         }
     }
 }

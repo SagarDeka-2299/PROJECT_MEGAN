@@ -149,6 +149,9 @@ canvas.wave { width: 100%; height: 64px; display: block; }
 header .btn { height: 34px; }
 .addr { width: 210px; height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--hairline); background: var(--card); box-shadow: var(--shadow); font: 500 12.5px/1 var(--mono); color: var(--body); outline: none; }
 .addr:focus { border-color: var(--ink-2); color: var(--ink); }
+.addr[hidden], #me[hidden] { display: none; }
+.pill .link { border: 0; background: none; padding: 0 0 0 4px; margin-left: 2px; border-left: 1px solid var(--hairline); padding-left: 10px; color: var(--muted); font: inherit; cursor: pointer; }
+.pill .link:hover { color: var(--ink); }
 .btn.end { background: var(--error); border-color: var(--error); color: #fff; }
 .btn.end:hover { background: color-mix(in srgb, var(--error) 85%, #000); }
 .note { font-size: 12.5px; color: var(--muted); }
@@ -275,6 +278,7 @@ header .btn { height: 34px; }
     <span class="pill hide-sm" id="timer">00:00</span>
     <span class="pill hide-sm" id="turns">0 turns</span>
     <input class="addr" id="backbone" aria-label="vesperd address" title="vesperd's remote door (Enter to connect)" spellcheck="false" autocomplete="off">
+    <span class="pill" id="me" hidden><span id="meName">signed in</span><button class="link" id="signOut" type="button">Sign out</button></span>
     <span class="pill"><span class="dot" id="dot"></span><span id="conn">connecting</span></span>
     <button class="btn primary" id="callBtn" disabled>Start call</button>
   </header>
@@ -1243,12 +1247,22 @@ setInterval(async () => {
 
 
 // ── connection: this page is standalone; it dials vesperd's remote door ────
-// ?backbone=host:port, else the last address used, else this page's host.
+// Served by the portal (data-portal): the page's own host, which forwards to
+// the signed-in user's vesperd. Else ?backbone=host:port, else the last
+// address used, else this page's host.
+const portal = document.documentElement.dataset.portal === '1';
+// The portal answers 401 once the session is gone: back to the sign-in.
+const checkSession = () => fetch('/portal/me', { cache: 'no-store' }).then((r) => (r.status === 401 ? location.replace('/login') : r.ok ? r.json() : null)).catch(() => null);
 function status(text, cls) { $('conn').textContent = text; $('dot').className = 'dot ' + (cls || ''); }
 const store = { get: () => { try { return localStorage.getItem('vesper.backbone'); } catch { return null; } }, set: (v) => { try { localStorage.setItem('vesper.backbone', v); } catch {} } };
-let backbone = new URLSearchParams(location.search).get('backbone') || store.get() || `${location.hostname || '127.0.0.1'}:7878`;
-const wsUrl = (a) => (/^wss?:\/\//.test(a) ? a : `ws://${a}`);
+let backbone = portal ? location.host : new URLSearchParams(location.search).get('backbone') || store.get() || `${location.hostname || '127.0.0.1'}:7878`;
+const wsUrl = (a) => (/^wss?:\/\//.test(a) ? a : `${location.protocol === 'https:' ? 'wss' : 'ws'}://${a}`);
 $('backbone').value = backbone;
+if (portal) {
+  $('backbone').hidden = true; $('me').hidden = false;
+  checkSession().then((me) => { if (me) $('meName').textContent = me.name; });
+  $('signOut').onclick = () => fetch('/logout', { method: 'POST' }).finally(() => location.replace('/login'));
+}
 $('backbone').addEventListener('keydown', (e) => {
   if (e.key !== 'Enter') return;
   backbone = $('backbone').value.trim() || backbone;
@@ -1264,6 +1278,7 @@ function connect(delay = 0) {
     sock.onclose = () => {
       if (sock !== ws) return; // replaced by a new address
       status('reconnecting', 'err'); inCall = false; starting = false; closeAudio(); setControl(control); connect(1200);
+      if (portal) checkSession();
     };
     sock.onmessage = (m) => {
       if (typeof m.data !== 'string') return play(m.data);

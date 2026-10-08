@@ -21,3 +21,9 @@ tracing     = { workspace = true }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
 realfft     = "3.5"
+
+[features]
+# Split the window into voices (Conv-TasNet) when it holds voice that is not
+# clearly the user's, and pass on only the user's. Needs
+# `convtasnet-libri3mix-16k.onnx` in the models dir (`export_convtasnet.py`).
+split = []

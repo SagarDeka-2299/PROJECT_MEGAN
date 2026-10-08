@@ -266,12 +266,10 @@ pub struct HistoryStore {
 }
 
 impl HistoryStore {
+    /// `history/` next to vesperd's socket: `<data dir>/vesper/history`, or
+    /// beside `$VESPER_SOCKET` (so each vesperd can have its own folder).
     pub fn open_default() -> anyhow::Result<Self> {
-        let root = dirs::data_dir()
-            .or_else(dirs::home_dir)
-            .context("no data/home dir")?
-            .join("vesper")
-            .join("history");
+        let root = crate::local::socket_path().parent().context("no data dir")?.join("history");
         fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
         Ok(Self { root })
     }
