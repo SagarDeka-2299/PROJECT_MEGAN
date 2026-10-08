@@ -27,6 +27,8 @@ pub struct Fleet {
     home: PathBuf,
     template: PathBuf,
     vesperd: PathBuf,
+    /// Each user's call time in any 60 minutes (0: no limit).
+    call_minutes: u32,
     /// Each user's process (`None`: not running), behind its own lock so one
     /// user's start never holds up another's requests.
     procs: std::sync::Mutex<HashMap<String, Arc<Mutex<Option<Proc>>>>>,
@@ -39,9 +41,10 @@ struct Proc {
 
 impl Fleet {
     /// `home`: where users' folders go; `template`: the config every new user
-    /// starts from (API keys and all); `vesperd`: the daemon's binary.
-    pub fn new(home: &Path, template: &Path, vesperd: &Path) -> Self {
-        Self { home: home.to_path_buf(), template: template.to_path_buf(), vesperd: vesperd.to_path_buf(), procs: Default::default() }
+    /// starts from (API keys and all); `vesperd`: the daemon's binary;
+    /// `call_minutes`: each user's call time in any 60 minutes (0: no limit).
+    pub fn new(home: &Path, template: &Path, vesperd: &Path, call_minutes: u32) -> Self {
+        Self { home: home.to_path_buf(), template: template.to_path_buf(), vesperd: vesperd.to_path_buf(), call_minutes, procs: Default::default() }
     }
 
     fn slot(&self, user: &str) -> Arc<Mutex<Option<Proc>>> {
@@ -109,7 +112,7 @@ impl Fleet {
         // ponytail: the port is free when picked, not reserved; a clash fails this start and the next request retries.
         let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let config = dir.join("config.toml");
-        write_config(&self.template, &config, port)?;
+        write_config(&self.template, &config, port, self.call_minutes)?;
         let env = [("VESPER_CONFIG", config.clone()), ("VESPER_SOCKET", dir.join("data").join("vesperd.sock"))];
         // A config vesperd cannot load would leave its door closed: check first.
         let check = Command::new(&self.vesperd).envs(env.clone()).arg("--check-config").output().await.with_context(|| format!("running {}", self.vesperd.display()))?;
@@ -142,9 +145,9 @@ impl Fleet {
 }
 
 /// `config` (first made from `template`, without anyone's enrolled voice)
-/// with `[remote]` on loopback `port` and control on (calls start from the
-/// browser).
-fn write_config(template: &Path, config: &Path, port: u16) -> anyhow::Result<()> {
+/// with `[remote]` on loopback `port`, control on (calls start from the
+/// browser) and the portal's call limit.
+fn write_config(template: &Path, config: &Path, port: u16, call_minutes: u32) -> anyhow::Result<()> {
     let from = if config.is_file() { config } else { template };
     let text = std::fs::read_to_string(from).with_context(|| format!("reading {}", from.display()))?;
     let mut doc: toml::Table = toml::from_str(&text).with_context(|| format!("parsing {}", from.display()))?;
@@ -157,6 +160,8 @@ fn write_config(template: &Path, config: &Path, port: u16) -> anyhow::Result<()>
     let remote = remote.as_table_mut().context("[remote] is not a table")?;
     remote.insert("listen".into(), format!("127.0.0.1:{port}").into());
     remote.insert("control".into(), true.into());
+    let limits = doc.entry("limits").or_insert_with(|| toml::Table::new().into()).as_table_mut().context("[limits] is not a table")?;
+    limits.insert("call_minutes_per_hour".into(), i64::from(call_minutes).into());
     std::fs::write(config, toml::to_string(&doc)?)?;
     #[cfg(unix)]
     {
@@ -188,15 +193,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (template, config) = (dir.join("template.toml"), dir.join("config.toml"));
         std::fs::write(&template, "[remote]\nlisten = \"0.0.0.0:7878\"\n\n[vad]\nvoiceprint = \"/admin/voiceprint.json\"\n").unwrap();
-        write_config(&template, &config, 4001).unwrap();
+        write_config(&template, &config, 4001, 5).unwrap();
         let doc: toml::Table = toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         assert_eq!(doc["remote"]["listen"].as_str(), Some("127.0.0.1:4001"));
         assert_eq!(doc["remote"]["control"].as_bool(), Some(true));
         assert_eq!(doc["vad"]["voiceprint"].as_str(), Some(""), "not the template's voice");
+        assert_eq!(doc["limits"]["call_minutes_per_hour"].as_integer(), Some(5));
 
         // vesperd saved the user's voice; the next start keeps it.
         std::fs::write(&config, std::fs::read_to_string(&config).unwrap().replace("voiceprint = \"\"", "voiceprint = \"/v.json\"")).unwrap();
-        write_config(&template, &config, 4002).unwrap();
+        write_config(&template, &config, 4002, 5).unwrap();
         let doc: toml::Table = toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         assert_eq!((doc["remote"]["listen"].as_str(), doc["vad"]["voiceprint"].as_str()), (Some("127.0.0.1:4002"), Some("/v.json")));
         let _ = std::fs::remove_dir_all(dir);

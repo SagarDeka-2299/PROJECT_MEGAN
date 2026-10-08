@@ -122,7 +122,8 @@ function rules() {
   return all;
 }
 $('password').addEventListener('input', rules);
-const gmail = (e) => /^[a-z0-9](?:[a-z0-9]|\.(?!\.))*[a-z0-9]@gmail\.com$/.test(e) && e.split('@')[0].length >= 6 && e.split('@')[0].length <= 30;
+// Gmail ignores dots: the inbox name is 6–30 letters and digits.
+const gmail = (e) => /^[a-z0-9.]+@gmail\.com$/.test(e) && (n => n >= 6 && n <= 30)(e.split('@')[0].replace(/\./g, '').length);
 mode(false);
 $('form').addEventListener('submit', async (e) => {
   e.preventDefault();

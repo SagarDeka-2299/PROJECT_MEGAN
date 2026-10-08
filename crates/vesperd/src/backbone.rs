@@ -137,6 +137,8 @@ impl Backbone {
 
 struct Starting {
     origin: Origin,
+    /// When the call must end (`[limits] call_minutes_per_hour`).
+    deadline: Option<tokio::time::Instant>,
     rx: oneshot::Receiver<anyhow::Result<SessionHandle>>,
     cancelled: bool,
     call_id: Uuid,
@@ -145,6 +147,7 @@ struct Starting {
 
 struct Running {
     handle: SessionHandle,
+    deadline: Option<tokio::time::Instant>,
     record: Arc<Mutex<CallRecord>>,
     tracer: Tracer,
     /// The call's clock, its events so far (each is traced, in order), and
@@ -215,6 +218,7 @@ fn voice_of(voiceprint: &str) -> Voice {
 impl Actor {
     async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
         loop {
+            let deadline = self.call.as_ref().and_then(|c| c.deadline);
             tokio::select! {
                 cmd = cmds.recv() => match cmd {
                     Some(Cmd::Shutdown(done)) => {
@@ -232,6 +236,11 @@ impl Actor {
                     Some(ev) => self.on_event(ev),
                     None => self.end(Some("The browser hung up".into())),
                 },
+                () = until(deadline) => {
+                    let minutes = self.config.limits.call_minutes_per_hour;
+                    info!(target: "vesperd", minutes, "⏱ call time for this hour used up");
+                    self.end(Some(format!("That was your {} for this hour.", call_minutes(minutes))));
+                }
             }
         }
     }
@@ -330,6 +339,10 @@ impl Actor {
         if let Err(e) = self.config.validate() {
             return self.update(Update::Failed(format!("Cannot start call: {e:#}")));
         }
+        let deadline = match self.call_time_left() {
+            Ok(left) => left.map(|left| tokio::time::Instant::now() + left),
+            Err(message) => return self.update(Update::Failed(message)),
+        };
         let cfg = self.config.clone();
         let call_id = Uuid::new_v4();
         let tracer = self.traces.as_ref().map_or_else(Tracer::off, |t| Tracer::new(t.sink(), &call_id.to_string()));
@@ -353,12 +366,12 @@ impl Actor {
             let _ = tx.send(result);
         });
         info!(target: "vesperd", ?origin, "📞 starting a call");
-        self.starting = Some(Starting { origin, rx, cancelled: false, call_id, tracer });
+        self.starting = Some(Starting { origin, deadline, rx, cancelled: false, call_id, tracer });
         self.update(Update::Starting(origin));
     }
 
     fn on_built(&mut self, result: anyhow::Result<SessionHandle>) {
-        let Some(Starting { origin, cancelled, call_id, tracer, .. }) = self.starting.take() else { return };
+        let Some(Starting { origin, deadline, cancelled, call_id, tracer, .. }) = self.starting.take() else { return };
         let handle = match result {
             Ok(handle) if cancelled => {
                 tracer.call_ended();
@@ -391,7 +404,7 @@ impl Actor {
             call_id,
         };
         info!(target: "vesperd", ?origin, %call_id, "📞 call live");
-        self.call = Some(Running { handle, record, tracer, started: std::time::Instant::now(), events: 0, state: serde_json::Value::Null });
+        self.call = Some(Running { handle, deadline, record, tracer, started: std::time::Instant::now(), events: 0, state: serde_json::Value::Null });
         self.live.send_replace(Some(live));
     }
 
@@ -482,6 +495,73 @@ impl Actor {
 
     fn update(&self, u: Update) {
         let _ = self.updates.send(u);
+    }
+
+    /// How long a call starting now may last (`None`: no limit), or why none
+    /// may start: `[limits] call_minutes_per_hour` over the last 60 minutes of
+    /// calls (from the trace store, so calls with nothing said count too).
+    // ponytail: the window is read at the start only; time that frees up during a long call is not added.
+    fn call_time_left(&self) -> Result<Option<std::time::Duration>, String> {
+        let minutes = self.config.limits.call_minutes_per_hour;
+        let Some(traces) = self.traces.as_ref().filter(|_| minutes > 0) else { return Ok(None) };
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        let calls = traces.calls_since(now.saturating_sub(HOUR_MS)).map_err(|e| format!("Cannot start call: call time unknown: {e:#}"))?;
+        let limit = u64::from(minutes) * 60_000;
+        match limit.saturating_sub(used_ms(&calls, now)) {
+            left if left >= MIN_CALL_MS => Ok(Some(std::time::Duration::from_millis(left))),
+            _ => {
+                let wait = free_in_ms(&calls, now, limit).div_ceil(60_000).max(1);
+                Err(format!("You have used your {} for this hour. Try again in {wait} min.", call_minutes(minutes)))
+            }
+        }
+    }
+}
+
+fn call_minutes(n: u32) -> String {
+    format!("{n} call minute{}", if n == 1 { "" } else { "s" })
+}
+
+const HOUR_MS: u64 = 3_600_000;
+/// The shortest call worth starting.
+const MIN_CALL_MS: u64 = 15_000;
+
+/// Call time in the hour before `now` (all ms).
+fn used_ms(calls: &[(u64, u64)], now: u64) -> u64 {
+    let from = now.saturating_sub(HOUR_MS);
+    calls.iter().map(|&(start, end)| end.min(now).saturating_sub(start.max(from))).sum()
+}
+
+/// How long until a call of [`MIN_CALL_MS`] fits under `limit` again.
+fn free_in_ms(calls: &[(u64, u64)], now: u64, limit: u64) -> u64 {
+    (0..=HOUR_MS).step_by(10_000).find(|wait| used_ms(calls, now + wait) + MIN_CALL_MS <= limit).unwrap_or(HOUR_MS)
+}
+
+/// Until `deadline`; forever without one.
+async fn until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_time_counts_only_the_last_hour() {
+        let now = 10 * HOUR_MS;
+        let min = 60_000;
+        // 3 min that ended 10 min ago, 1 min an hour and a half ago (outside).
+        let calls = [(now - 13 * min, now - 10 * min), (now - 90 * min, now - 89 * min)];
+        assert_eq!(used_ms(&calls, now), 3 * min);
+        // Half a call is inside the window.
+        assert_eq!(used_ms(&[(now - 61 * min, now - 59 * min)], now), min);
+        // 5 min used, 5 allowed: free again once enough of it is over an hour old.
+        let full = [(now - 20 * min, now - 15 * min)];
+        let wait = free_in_ms(&full, now, 5 * min);
+        assert!(wait > 0 && used_ms(&full, now + wait) + MIN_CALL_MS <= 5 * min);
+        assert_eq!(free_in_ms(&calls, now, 5 * min), 0, "2 min left: a call fits now");
     }
 }
 

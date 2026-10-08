@@ -434,6 +434,15 @@ everything that user's browser asks goes to that process and no other.
 - **Signing out signs you out on every device** and stops your `vesperd` (any
   call is ended and saved). A session that runs out (30 days) stops it too
   (checked every minute). Signing in again starts it again.
+- **One account per inbox**: Gmail ignores dots and case, so
+  `Ann.Smith@gmail.com` and `annsmith@gmail.com` are the same account (kept
+  as `annsmith@gmail.com`); either spelling signs in.
+- **Call time** (`--call-minutes-per-hour`, default 5): each user may call
+  that long in any 60 minutes. A call is ended when it runs out ("That was
+  your 5 call minutes for this hour."), and a new one is refused until some
+  time frees up ("Try again in 12 min."). Calls where nothing was said count
+  too. The portal writes it into each user's config as `[limits]
+  call_minutes_per_hour` (vesperd's own setting; 0 = no limit).
 - **Stored** in `<home>/auth.sqlite`: names, argon2id password hashes,
   sessions (a random token in an `HttpOnly`, `SameSite=Lax` cookie, `Secure`
   behind HTTPS; only its SHA-256 is stored; 30 days) and **every sign-in
@@ -469,6 +478,7 @@ vesper-portal user list                         # accounts, created, last sign-i
 | the daemon | `--vesperd` / `VESPER_PORTAL_VESPERD` | `vesperd` next to the portal |
 | anyone may make an account | `--signup` / `VESPER_PORTAL_SIGNUP=1` | off (only `user add`) |
 | sign-up stops at this many accounts | `--max-signups` / `VESPER_PORTAL_MAX_SIGNUPS` | `5` |
+| each user's call time in any 60 minutes (0: no limit) | `--call-minutes-per-hour` / `VESPER_PORTAL_CALL_MINUTES_PER_HOUR` | `5` |
 
 Every `user` command needs the same `--home` as the running portal. Keep
 `<home>` short (under ~60 characters): each user's `vesperd` puts a Unix
@@ -562,6 +572,7 @@ back, and **Ctrl-c** there stops VESPER (every user's call is ended and saved).
 | `ADMIN_USER`, `ADMIN_PASSWORD` | the first account (a Gmail address), without being asked | asked |
 | `SIGNUP=1` | people make their own accounts on the sign-in page (they spend your API credits); no first account is asked for | off |
 | `MAX_SIGNUPS` | sign-up stops at this many accounts | `5` |
+| `CALL_MINUTES_PER_HOUR` | each user's call time in any 60 minutes (0: no limit) | `5` |
 | `CLEAN=1` | delete the Rust build folder afterwards (frees several GB; the next update builds from scratch) | keep |
 | `SKIP_BUILD=1` | only run what is installed | build |
 

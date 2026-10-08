@@ -36,6 +36,16 @@ pub struct AppConfig {
     pub fillers: FillersConfig,
     #[serde(alias = "observe")]
     pub remote: RemoteConfig,
+    pub limits: LimitsConfig,
+}
+
+/// How much calling is allowed.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsConfig {
+    /// Call time allowed in any 60 minutes; a call is ended when it runs out
+    /// and none starts until some is free again. 0: no limit.
+    pub call_minutes_per_hour: u32,
 }
 
 /// The user's fillers ("mm-hmm", "okay"): a sound over the assistant that
@@ -118,6 +128,7 @@ impl Default for AppConfig {
             cache: CacheTask::default(),
             fillers: FillersConfig::default(),
             remote: RemoteConfig::default(),
+            limits: LimitsConfig::default(),
         }
     }
 }

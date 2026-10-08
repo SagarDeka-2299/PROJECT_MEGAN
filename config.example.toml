@@ -179,6 +179,9 @@ max_stage_restarts = 3
 stage_restart_window_ms = 60000
 max_consecutive_failures = 3
 
+[limits]
+call_minutes_per_hour = 0           # call time allowed in any 60 minutes (0: no limit); the portal sets it per user
+
 # ── Remote door: vesperd ↔ web app over WebSocket (no auth) ─────────────────
 [remote]
 listen = ""                         # "127.0.0.1:7878" (this machine) or "0.0.0.0:7878" (trusted LAN only)

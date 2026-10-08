@@ -239,6 +239,15 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Every finished call's `(started_at_ms, ended_at_ms)` (wall clock) that
+    /// ended after `since_ms`.
+    pub fn calls_since(&self, since_ms: u64) -> anyhow::Result<Vec<(u64, u64)>> {
+        let db = self.read.lock().unwrap_or_else(|p| p.into_inner());
+        let mut q = db.prepare_cached("SELECT started_at_ms, ended_at_ms FROM dim_call WHERE started_at_ms IS NOT NULL AND ended_at_ms > ?1")?;
+        let rows = q.query_map(params![since_ms as i64], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// How fast each task's provider calls were (all calls, or one call's).
     pub fn latency(&self, call_id: Option<&str>) -> anyhow::Result<LatencyByTask> {
         let db = self.read.lock().unwrap_or_else(|p| p.into_inner());
@@ -561,6 +570,9 @@ mod tests {
         assert!(latency["llm"].first_byte_ms.is_some(), "the first chunk marks the first byte");
         assert_eq!(latency["tts"].audio_ms, 0, "4 samples round to 0 ms");
         assert!(store.latency(Some("no-such-call")).unwrap().is_empty());
+        let calls = store.calls_since(0).unwrap();
+        assert_eq!(calls.len(), 1, "the call, start and end");
+        assert!(calls[0].1 >= calls[0].0);
         let events = store.events("call-a", 0).unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!((events[1]["event"]["type"].as_str(), events[1]["snapshot"].is_object(), events[1]["turn"].as_i64()), (Some("state"), true, Some(1)), "a phase change carries the state");

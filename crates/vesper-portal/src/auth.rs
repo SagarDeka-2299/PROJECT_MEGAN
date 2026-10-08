@@ -70,11 +70,22 @@ fn verify(password: &str, hash: &str) -> bool {
     PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
 }
 
-/// A Gmail address, lower case: 6–30 of `a-z 0-9 .` (Gmail's own rule),
-/// then `@gmail.com`. Names are also folder names.
+/// The one name for a Gmail inbox: trimmed, lower case, without the dots
+/// Gmail ignores (`Ann.Smith@gmail.com` and `annsmith@gmail.com` are one
+/// inbox, so one account).
+pub fn canonical(name: &str) -> String {
+    let name = name.trim().to_ascii_lowercase();
+    match name.strip_suffix("@gmail.com") {
+        Some(local) => format!("{}@gmail.com", local.replace('.', "")),
+        None => name,
+    }
+}
+
+/// A [`canonical`] Gmail address: 6–30 of `a-z 0-9`, then `@gmail.com`.
+/// Names are also folder names.
 pub fn valid_name(name: &str) -> bool {
     let Some(local) = name.strip_suffix("@gmail.com") else { return false };
-    (6..=30).contains(&local.len()) && local.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.') && !local.starts_with('.') && !local.ends_with('.') && !local.contains("..")
+    (6..=30).contains(&local.len()) && local.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
 
 /// What is wrong with `password`, if anything: 8–128 characters, no spaces,
@@ -121,6 +132,7 @@ impl Auth {
 
     /// [`Self::add`], unless there are `max` accounts already.
     pub fn add_capped(&self, name: &str, password: &str, max: usize) -> anyhow::Result<()> {
+        let name = &canonical(name);
         if !valid_name(name) {
             bail!("Use your Gmail address (like your.name@gmail.com).");
         }
@@ -142,6 +154,7 @@ impl Auth {
 
     /// A new password; every session of `name` ends.
     pub fn set_password(&self, name: &str, password: &str) -> anyhow::Result<()> {
+        let name = &canonical(name);
         if let Some(problem) = password_problem(password) {
             bail!("{problem}");
         }
@@ -156,6 +169,7 @@ impl Auth {
 
     /// The account and its sessions (its calls and voice stay on disk).
     pub fn remove(&self, name: &str) -> anyhow::Result<()> {
+        let name = &canonical(name);
         if self.db().execute("DELETE FROM users WHERE name = ?1", params![name])? == 0 {
             bail!("no user {name}");
         }
@@ -172,7 +186,7 @@ impl Auth {
     /// Check `password`; a new session token on success. Every attempt is
     /// kept, with `ip`.
     pub fn sign_in(&self, name: &str, password: &str, ip: &str) -> Result<String, Refused> {
-        let name = name.trim().to_ascii_lowercase();
+        let name = canonical(name);
         let t = now();
         let db = self.db();
         let failures: i64 = db.query_row("SELECT COUNT(*) FROM logins WHERE name = ?1 AND ok = 0 AND at > ?2", params![name, t - LOCK_SECS], |r| r.get(0)).unwrap_or(0);
@@ -235,15 +249,16 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vesper-auth-{}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let auth = Auth::open(&path).unwrap();
-        const ANN: &str = "ann.smith@gmail.com";
+        const ANN: &str = "annsmith@gmail.com";
         const PW: &str = "Correct#Horse9";
         assert!(auth.add("ann.smith@yahoo.com", PW).is_err(), "Gmail only");
         assert!(auth.add("ann@gmail.com", PW).is_err(), "Gmail names have 6+ characters");
         assert!(auth.add(ANN, "Short#1").is_err(), "8+ characters");
         auth.add(ANN, PW).unwrap();
         assert!(auth.add(ANN, PW).is_err(), "names are unique");
+        assert!(auth.add("Ann.Smith@Gmail.com", PW).is_err(), "Gmail ignores dots and case: the same inbox");
 
-        let token = auth.sign_in(" Ann.Smith@Gmail.com ", PW, "1.2.3.4").unwrap();
+        let token = auth.sign_in(" Ann.Smith@Gmail.com ", PW, "1.2.3.4").unwrap(); // any spelling of the inbox
         assert_eq!(auth.user_of(&token).as_deref(), Some(ANN));
         assert_eq!(auth.user_of("not a token"), None);
         assert_eq!(auth.sign_in("bob.jones@gmail.com", PW, ""), Err(Refused::Wrong), "unknown names are just wrong");
