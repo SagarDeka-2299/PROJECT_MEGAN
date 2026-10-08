@@ -49,9 +49,9 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
   step "System packages"
   if command -v apt-get >/dev/null; then
     as_root apt-get update -qq
-    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config libasound2-dev curl ca-certificates gnupg python3 python3-venv
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config libasound2-dev curl ca-certificates gnupg python3 python3-venv python3-dev
   elif command -v dnf >/dev/null; then
-    as_root dnf install -y -q gcc gcc-c++ make pkgconf-pkg-config alsa-lib-devel curl ca-certificates python3
+    as_root dnf install -y -q gcc gcc-c++ make pkgconf-pkg-config alsa-lib-devel curl ca-certificates python3 python3-devel
   else
     warn "No apt or dnf: install a C compiler, pkg-config, the ALSA headers, curl and python3 (with venv) yourself."
   fi
@@ -84,8 +84,9 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
     TOOLS="$(mktemp -d)"
     export_model() {
       python3 -m venv "$TOOLS/env"
-      "$TOOLS/env/bin/pip" install -q --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
-      "$TOOLS/env/bin/pip" install -q --no-cache-dir asteroid onnx onnxruntime numpy
+      # torch and torchaudio together from the CPU index (a mismatched torchaudio does not load)
+      "$TOOLS/env/bin/pip" install -q --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchaudio
+      "$TOOLS/env/bin/pip" install -q --no-cache-dir asteroid onnx onnxruntime numpy requests huggingface_hub
       HF_HOME="$TOOLS/hf" TORCH_HOME="$TOOLS/torch" VESPER_MODEL_CACHE_DIR="$MODELS" "$TOOLS/env/bin/python" "$REPO/crates/vad-gate/export_convtasnet.py"
     }
     if export_model; then echo "✅ $SPLIT_MODEL"; else warn "The voice splitter model was not made: VESPER runs without splitting voices. Run this script again to retry."; fi
