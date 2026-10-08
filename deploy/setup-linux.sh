@@ -69,6 +69,7 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
   # $MODELS (size + SHA-256 checked) and the binaries look there at run time.
   step "Building (the first build takes a while)"
   export VESPER_MODEL_CACHE_DIR="$MODELS"
+  command -v sccache >/dev/null || export RUSTC_WRAPPER=""   # .cargo/config.toml asks for sccache; build without it
   cd "$REPO"
   cargo build --release --locked -p vesperd --no-default-features --features remote,voice-split
   cargo build --release --locked -p vesper-portal
