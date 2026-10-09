@@ -129,6 +129,8 @@ fn enroll(backbone: &Backbone, cmd: impl FnOnce(crate::backbone::Reply) -> Cmd) 
 /// usage. `/api/calls/<id>`: one call's record (transcript), latency, usage
 /// and its events in plain words (`?all=1`: the quiet ones too).
 /// `/api/calls/<id>/state?seq=N`: the call's whole state right after event N.
+/// `/api/calls/<id>/timeline`: its events as `{t, type, data}` for the
+/// pipeline timeline (without the per-frame ones the recording shows).
 /// `/api/calls/live`: the live call's latency and usage;
 /// `/api/calls/live/events?after=N`: its events after N, in plain words.
 fn api(traces: Option<Arc<Store>>, live: tokio::sync::watch::Receiver<Option<crate::backbone::Live>>) -> vesper_observe::Api {
@@ -182,6 +184,17 @@ fn api(traces: Option<Arc<Store>>, live: tokio::sync::watch::Receiver<Option<cra
             }
             rest => {
                 let rest = rest.trim_start_matches('/');
+                if let Some(id) = rest.strip_suffix("/timeline") {
+                    let id: uuid::Uuid = id.parse().ok()?;
+                    const SHOWN_BY_THE_RECORDING: [&str; 5] = ["vad_frame", "playback_queued", "assistant_token", "user_hearing", "llm_token_count"];
+                    let rows = traces.as_ref()?.events(&id.to_string(), 0).ok()?;
+                    let events: Vec<serde_json::Value> = rows
+                        .iter()
+                        .filter(|r| !SHOWN_BY_THE_RECORDING.contains(&r["event"]["type"].as_str().unwrap_or_default()))
+                        .map(|r| serde_json::json!({ "t": r["t_ms"], "type": r["event"]["type"], "data": r["event"]["data"] }))
+                        .collect();
+                    return Some(serde_json::json!({ "events": events }));
+                }
                 if let Some(id) = rest.strip_suffix("/state") {
                     let id: uuid::Uuid = id.parse().ok()?;
                     return traces.as_ref()?.state_at(&id.to_string(), arg("seq")?.parse().ok()?).ok().flatten();

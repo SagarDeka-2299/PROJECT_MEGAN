@@ -43,30 +43,58 @@ html { overflow-x: clip; } /* the blurred backdrop bleeds past the edges by desi
 @media (prefers-color-scheme: dark) { .atmos { opacity: 0.12; } }
 @keyframes drift { to { transform: translate(8vmax, 6vmax) scale(1.1); } }
 
-.wrap { position: relative; z-index: 1; max-width: 1360px; margin: 0 auto; padding: 0 28px 48px; }
-header { display: flex; align-items: center; gap: 16px; height: 72px; }
-.brand { font: 300 30px/1 var(--display); letter-spacing: -0.3px; }
-.brand em { font-style: italic; color: var(--muted); font-size: 18px; margin-left: 10px; letter-spacing: 0; }
+.wrap { position: relative; z-index: 1; max-width: 1600px; margin: 0 auto; padding: 0 24px 24px; }
+header { display: flex; align-items: center; gap: 12px; height: 64px; }
+.brand { font: 300 28px/1 var(--display); letter-spacing: -0.3px; white-space: nowrap; }
+.brand em { font-style: italic; color: var(--muted); font-size: 17px; margin-left: 8px; letter-spacing: 0; }
 .spacer { flex: 1; }
 .pill { display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; border-radius: 999px; background: var(--card); border: 1px solid var(--hairline); font: 500 13px/1 var(--sans); color: var(--body); box-shadow: var(--shadow); white-space: nowrap; }
+#meName { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted-soft); }
 .dot.live { background: var(--success); box-shadow: 0 0 0 4px color-mix(in srgb, var(--success) 18%, transparent); animation: pulse 2s infinite; }
 .dot.err { background: var(--error); }
 @keyframes pulse { 50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--success) 6%, transparent); } }
 
-.grid { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 20px; }
-.col { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
-.card { background: var(--card); border: 1px solid var(--hairline); border-radius: 16px; padding: 24px; box-shadow: var(--shadow); min-width: 0; }
-.eyebrow { font: 600 11.5px/1.4 var(--sans); letter-spacing: 0.96px; text-transform: uppercase; color: var(--muted); margin: 0 0 14px; display: flex; align-items: center; gap: 8px; }
-.eyebrow .aside { margin-left: auto; letter-spacing: 0.2px; text-transform: none; font-weight: 500; }
+/* Pages: Live · History · Voices · Config, switched in the header */
+.tabs { display: flex; gap: 2px; padding: 3px; margin-left: 16px; border-radius: 999px; background: var(--card); border: 1px solid var(--hairline); box-shadow: var(--shadow); overflow-x: auto; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tab { flex: none; height: 30px; padding: 0 16px; border-radius: 999px; border: 0; background: transparent; color: var(--body); font: 500 13px/1 var(--sans); cursor: pointer; white-space: nowrap; }
+.tab:hover { color: var(--ink); }
+.tab[aria-selected=true] { background: var(--ink-2); color: var(--canvas); }
+.tab:focus-visible { outline: 2px solid var(--ink-2); outline-offset: 2px; }
+.page { display: grid; gap: 16px; }
+.page[hidden] { display: none !important; }
+.card { background: var(--card); border: 1px solid var(--hairline); border-radius: 16px; padding: 18px 20px; box-shadow: var(--shadow); min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.eyebrow { font: 600 11.5px/1.4 var(--sans); letter-spacing: 0.96px; text-transform: uppercase; color: var(--muted); margin: 0 0 12px; display: flex; align-items: center; gap: 8px; flex: none; }
+.eyebrow .aside { margin-left: auto; letter-spacing: 0.2px; text-transform: none; font-weight: 500; display: inline-flex; align-items: center; gap: 8px; }
+.segs { display: inline-flex; gap: 4px; }
+.iconbtn { width: 26px; height: 26px; border-radius: 50%; border: 1px solid var(--hairline); background: transparent; color: var(--muted); cursor: pointer; font-size: 15px; line-height: 1; display: grid; place-items: center; }
+.iconbtn:hover { color: var(--ink); background: var(--strong); }
+[hidden] { display: none !important; }
 
-/* hero: the orb */
-.hero { display: grid; grid-template-columns: 240px 1fr; gap: 28px; align-items: center; padding: 28px 32px; overflow: hidden; }
-.orb-wrap { width: 220px; height: 220px; display: grid; place-items: center; }
-.orb { --s: 1; width: 176px; height: 176px; border-radius: 50%; position: relative; transform: scale(var(--s)); transition: transform 90ms linear, filter 600ms ease;
+/* Live: status, voices and the pipeline on the left; the conversation and the external agent on the right */
+.live { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr) auto; grid-template-areas: "status convo" "voices convo" "pipe convo" "pipe agent"; }
+#statusCard { grid-area: status; } #voicesCard { grid-area: voices; } #pipeCard { grid-area: pipe; } #convoCard { grid-area: convo; } #agentCard { grid-area: agent; }
+/* History: the conversations (closable), usage over latency, the conversation over its pipeline */
+.history { grid-template-columns: 260px 340px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "list mid convo" "list mid pipe"; }
+.history.nolist { grid-template-columns: 340px minmax(0, 1fr); grid-template-areas: "mid convo" "mid pipe"; }
+.history.nolist #callsCard { display: none; }
+#callsCard { grid-area: list; }
+.mid { grid-area: mid; display: flex; flex-direction: column; gap: 16px; min-height: 0; min-width: 0; }
+.voices2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); align-content: start; }
+#fillersCard { grid-column: 1 / -1; align-self: start; max-height: 100%; }
+#fillersCard .caps { overflow-y: auto; min-height: 0; }
+.config { grid-template-columns: minmax(0, 1fr) 360px; }
+.config.nolib { grid-template-columns: minmax(0, 1fr); }
+.config.nolib #libCard { display: none; }
+
+/* status: the orb, the phase, the call's chips */
+.status { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; gap: 16px; align-items: center; padding: 12px 20px; }
+.orb-wrap { width: 56px; height: 56px; display: grid; place-items: center; }
+.orb { --s: 1; width: 46px; height: 46px; border-radius: 50%; position: relative; transform: scale(var(--s)); transition: transform 90ms linear, filter 600ms ease;
   background: conic-gradient(from var(--a, 0deg), var(--c1), var(--c2), var(--c3), var(--c4), var(--c1));
-  box-shadow: inset 0 0 40px rgba(255,255,255,0.55), 0 30px 60px -20px color-mix(in srgb, var(--c2) 70%, transparent); animation: spin 18s linear infinite; }
-.orb::after { content: ''; position: absolute; inset: 10%; border-radius: 50%; background: radial-gradient(circle at 35% 30%, rgba(255,255,255,0.85), rgba(255,255,255,0) 60%); filter: blur(6px); }
+  box-shadow: inset 0 0 12px rgba(255,255,255,0.55), 0 10px 20px -10px color-mix(in srgb, var(--c2) 70%, transparent); animation: spin 18s linear infinite; }
+.orb::after { content: ''; position: absolute; inset: 10%; border-radius: 50%; background: radial-gradient(circle at 35% 30%, rgba(255,255,255,0.85), rgba(255,255,255,0) 60%); filter: blur(3px); }
 @property --a { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
 @keyframes spin { to { --a: 360deg; } }
 .orb[data-phase=listening] { --c1: var(--mint); --c2: var(--sky); --c3: var(--canvas-soft); --c4: var(--lavender); }
@@ -74,61 +102,86 @@ header { display: flex; align-items: center; gap: 16px; height: 72px; }
 .orb[data-phase=thinking] { --c1: var(--lavender); --c2: var(--rose); --c3: var(--sky); --c4: var(--lavender); animation-duration: 3s; }
 .orb[data-phase=speaking] { --c1: var(--peach); --c2: var(--rose); --c3: var(--mint); --c4: var(--peach); animation-duration: 8s; }
 .orb.offline { filter: grayscale(1) opacity(0.45); animation-play-state: paused; }
-.phase { font: 300 52px/1.05 var(--display); letter-spacing: -1.2px; margin: 0; }
-.sub { margin-top: 12px; color: var(--body); font-size: 16px; min-height: 24px; }
+.status-text { min-width: 0; }
+.phase { font: 300 28px/1.1 var(--display); letter-spacing: -0.5px; margin: 0; }
+.sub { margin-top: 3px; color: var(--body); font-size: 13.5px; min-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sub b { font-weight: 500; color: var(--ink-2); }
-.meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+.meta, .meta-live { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.meta { max-width: 340px; }
 .chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; background: var(--strong); color: var(--ink-2); font: 500 12.5px/1 var(--sans); white-space: nowrap; }
 .chip.soft { background: transparent; border: 1px solid var(--hairline); color: var(--muted); }
 .chip i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: 0.7; }
 
-/* waveforms */
-.waves { display: grid; grid-template-columns: 100px 1fr; row-gap: 10px; align-items: center; }
+/* waveforms: you, the other voices the splitter found (one above the line, one below), VESPER */
+.waves { display: grid; grid-template-columns: 92px 1fr; row-gap: 6px; align-items: center; }
 .who { font: 500 13px/1.3 var(--sans); color: var(--ink-2); }
-.who small { display: block; font-weight: 400; color: var(--muted); font-size: 12px; }
-canvas.wave { width: 100%; height: 64px; display: block; }
-
-/* pipeline */
-/* Pipeline: one row per stage, on the voices' time axis (newest on the right) */
-.tl { display: grid; grid-template-columns: 100px 1fr; grid-auto-rows: 32px; }
-.tl .lane { display: flex; flex-direction: column; justify-content: center; min-width: 0; padding-right: 8px; }
-.tl .lane .name { font: 500 12.5px/1.2 var(--sans); color: var(--ink-2); }
-.tl .lane .state { font-size: 11px; line-height: 1.3; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tl .lane.on .state { color: var(--ink-2); }
-.tl canvas { grid-column: 2; grid-row: 1 / -1; width: 100%; height: 100%; display: block; }
-canvas.wave.sm { height: 36px; }
+.who small { display: block; font-weight: 400; color: var(--muted); font-size: 11.5px; }
 .who.dim { color: var(--muted); }
-/* Tabs: the live call, and everything kept */
-.tabs { display: flex; gap: 6px; margin: 0 0 20px; overflow-x: auto; scrollbar-width: none; padding: 2px; }
-.tabs::-webkit-scrollbar { display: none; }
-.tab { flex: none; white-space: nowrap; }
-.page[hidden] { display: none !important; }
-.page.narrow { max-width: 760px; display: flex; flex-direction: column; gap: 20px; }
-.grid.history { grid-template-columns: 300px minmax(0, 1fr); align-items: start; }
-.grid.halves { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+canvas.wave { width: 100%; height: 40px; display: block; }
+canvas.wave.split { height: 32px; }
+
+/* pipeline: a row per stage on the voices' time axis (Live), or the whole call (History) */
+.pview { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.tl { flex: 1; min-height: 0; overflow: hidden; display: grid; grid-template-columns: 92px 1fr; grid-template-rows: repeat(12, minmax(0, 1fr)); }
+.tl .lane { display: flex; flex-direction: column; justify-content: center; min-width: 0; padding-right: 8px; container-type: size; }
+@container (max-height: 27px) { .tl .lane .state { display: none; } }
+.tl .lane .name { font: 500 12px/1.15 var(--sans); color: var(--ink-2); }
+.tl .lane .state { font-size: 10.5px; line-height: 1.25; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tl .lane.on .state { color: var(--ink-2); }
+.tl canvas { grid-column: 2; width: 100%; height: 100%; min-height: 0; display: block; }
+.history .tl canvas { cursor: pointer; }
+.logbar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin: -2px 0 6px; flex: none; }
+
 /* History: the saved conversations, newest first */
-.calls { padding: 20px 12px 12px; position: sticky; top: 12px; }
-.calls .eyebrow { padding: 0 12px; }
-.calllist { display: flex; flex-direction: column; gap: 2px; max-height: calc(100vh - 220px); overflow-y: auto; }
-.callitem { text-align: left; border: 0; background: transparent; border-radius: 10px; padding: 10px 12px; cursor: pointer; color: var(--ink-2); font: 500 13.5px/1.35 var(--sans); }
+.calls { padding: 18px 10px 10px; }
+.calls .eyebrow { padding: 0 10px; }
+.calllist { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
+.callitem { flex: none; text-align: left; border: 0; background: transparent; border-radius: 10px; padding: 9px 10px; cursor: pointer; color: var(--ink-2); font: 500 13.5px/1.35 var(--sans); }
 .callitem:hover { background: var(--strong); }
 .callitem[aria-selected=true] { background: color-mix(in srgb, var(--lavender) 35%, var(--card)); }
 .callitem:focus-visible { outline: 2px solid var(--ink-2); outline-offset: -2px; }
 .callitem .nm { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .callitem .mt { display: block; font: 400 12px/1.4 var(--sans); color: var(--muted); margin-top: 2px; }
-/* Forms on the pages still to come */
-.form { display: grid; gap: 14px; margin-top: 16px; }
+.latency { flex: 1; }
+.latbody { flex: 1; min-height: 0; overflow-y: auto; padding-right: 4px; }
+.mid .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.mid .stat { padding: 9px 12px; }
+.mid .stat .n { font-size: 21px; }
+.mid .mod { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.mid .mod .name { grid-column: 1 / -1; }
+
+/* external agent, compact: it acts on the live call */
+.minis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
+.mini { min-width: 0; padding: 7px 10px; border-radius: 10px; background: var(--canvas-soft); border: 1px solid var(--hairline); }
+.mini b { display: block; font: 300 19px/1.15 var(--display); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mini span { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent .controls { margin-top: 10px; gap: 8px; }
+.agent .btn, .agent .row input { height: 34px; }
+.agent .btn { padding: 0 14px; font-size: 13.5px; }
+
+/* Voices */
+#voiceCard .voice-body { align-content: start; }
+
+/* Config: the agent's chat and the library */
+.chatlog { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding-right: 6px; }
+.sugs { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 18px; }
+.sug { border: 1px solid var(--hairline); background: var(--canvas-soft); border-radius: 999px; padding: 8px 14px; font: 500 13px/1.2 var(--sans); color: var(--ink-2); cursor: pointer; }
+.sug:hover { background: var(--strong); }
+.composer { flex: none; display: flex; gap: 10px; align-items: flex-end; margin-top: 12px; }
+.composer textarea { flex: 1; min-width: 0; resize: none; font: 400 14.5px/1.45 var(--sans); padding: 10px 14px; border-radius: 14px; border: 1px solid var(--hairline-strong); background: var(--card); color: var(--ink); outline: none; }
+.composer textarea:focus { border-color: var(--ink-2); }
+.lib > .segs { flex: none; }
+.libpane { flex: 1; min-height: 0; overflow-y: auto; margin-top: 14px; }
+details.manual { margin-top: 12px; border: 1px solid var(--hairline); border-radius: 12px; padding: 10px 14px; }
+details.manual summary { cursor: pointer; font: 500 13.5px/1.4 var(--sans); color: var(--ink-2); }
+.form { display: grid; gap: 12px; margin-top: 14px; }
 .form label { display: grid; gap: 6px; font: 500 12.5px/1.3 var(--sans); color: var(--ink-2); }
 .form select, .form textarea, .form input[type=text], .form input[type=url], .form input[type=password] { font: 400 14px/1.4 var(--sans); padding: 9px 12px; border-radius: 10px; border: 1px solid var(--hairline); background: var(--canvas-soft); color: var(--ink); resize: vertical; }
 .form :disabled { opacity: 0.6; cursor: not-allowed; }
 code { font: 400 12.5px/1 var(--mono); background: var(--strong); padding: 2px 5px; border-radius: 5px; }
-.tab { height: 36px; padding: 0 16px; border-radius: 999px; border: 1px solid var(--hairline); background: var(--card); color: var(--body); font: 500 13.5px/1 var(--sans); cursor: pointer; box-shadow: var(--shadow); }
-.tab[aria-selected=true] { background: var(--ink-2); color: var(--canvas); border-color: var(--ink-2); }
-.tab:focus-visible { outline: 2px solid var(--ink-2); outline-offset: 2px; }
-.grid[hidden] { display: none; }
 
 /* conversation */
-.convo { display: flex; flex-direction: column; gap: 14px; height: 440px; overflow-y: auto; padding-right: 6px; scroll-behavior: smooth; }
+.convo { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 14px; overflow-y: auto; padding-right: 6px; scroll-behavior: smooth; }
 .msg { max-width: 92%; }
 .msg .who2 { font: 600 11px/1 var(--sans); letter-spacing: 0.9px; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; display: flex; gap: 8px; align-items: center; }
 .msg .body { padding: 12px 16px; border-radius: 16px; font-size: 15px; line-height: 1.55; color: var(--ink-2); white-space: pre-wrap; word-wrap: break-word; }
@@ -148,15 +201,16 @@ code { font: 400 12.5px/1 var(--mono); background: var(--strong); padding: 2px 5
 
 /* latency */
 .lat-top { display: flex; align-items: baseline; gap: 10px; }
-.lat-top .n { font: 300 56px/1 var(--display); letter-spacing: -1.5px; }
+.lat-top .n { font: 300 40px/1 var(--display); letter-spacing: -1px; }
 .lat-top .u { color: var(--muted); }
 .lat-top .l { color: var(--muted); margin-left: auto; font-size: 13px; }
-.bars { margin-top: 18px; display: grid; gap: 10px; }
+.bars { margin-top: 14px; display: grid; gap: 10px; }
 .bar { display: grid; grid-template-columns: 96px 1fr 64px; align-items: center; gap: 10px; font-size: 13px; color: var(--body); }
 .bar .track { height: 8px; border-radius: 999px; background: var(--strong); overflow: hidden; }
 .bar .fill { height: 100%; width: 0; border-radius: 999px; transition: width 500ms cubic-bezier(.2,.7,.2,1); }
 .bar .v { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink-2); }
-.hist { display: flex; align-items: flex-end; gap: 4px; height: 44px; margin-top: 18px; }
+.hist { display: flex; align-items: flex-end; gap: 4px; height: 36px; margin-top: 14px; }
+.hist:empty { display: none; }
 .hist span { flex: 0 0 18px; border-radius: 4px 4px 2px 2px; background: linear-gradient(var(--lavender), var(--sky)); opacity: 0.9; }
 
 /* agent */
@@ -186,7 +240,6 @@ header .btn { height: 34px; }
 .btn.end:hover { background: color-mix(in srgb, var(--error) 85%, #000); }
 .note { font-size: 12.5px; color: var(--muted); }
 .voice-body { display: grid; gap: 12px; }
-.voice-body [hidden] { display: none !important; }
 /* Waveform player (audio-waveform-card): ink play circle, rounded bars, the
    played part in the pastel gradient; click the wave to seek. */
 .player { display: flex; align-items: center; gap: 12px; padding: 10px 14px 10px 10px; border: 1px solid var(--hairline); border-radius: 16px; background: var(--card); }
@@ -199,17 +252,18 @@ header .btn { height: 34px; }
 /* The whole call: you on the top lane, VESPER on the bottom; the turn being
    heard is ringed in its speaker's colour; click a turn to hear it. */
 .callplayer { margin-bottom: 8px; }
-.callplayer[hidden], .lanekey[hidden] { display: none; } /* their display: flex would beat `hidden` */
 .callplayer canvas { height: 56px; }
+.callplayer.three canvas { height: 76px; }
 .lanekey { display: flex; gap: 16px; margin: 0 0 14px 4px; font: 500 12px/1 var(--sans); color: var(--muted); }
 .lanekey i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
 .lanekey .you { background: var(--you); }
 .lanekey .vesper { background: var(--vesper); }
+.lanekey .split { background: linear-gradient(90deg, var(--lavender), var(--mint)); }
 .msg[data-from] .body { cursor: pointer; transition: box-shadow 150ms; }
 .msg.you.now .body { box-shadow: 0 0 0 2px var(--you); }
 .msg.vesper.now .body { box-shadow: 0 0 0 2px var(--vesper); }
 .msg.floating .body { border: 1px dashed color-mix(in srgb, var(--you) 70%, var(--hairline)); }
-.fillers { border-top: 1px solid var(--hairline); padding-top: 16px; display: grid; gap: 12px; }
+.fillers { gap: 12px; }
 /* Fillers as capsules, each with its remove button */
 .caps { display: flex; flex-wrap: wrap; gap: 8px; }
 .cap { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 4px 0 14px; border-radius: 999px; background: var(--strong); border: 1px solid var(--hairline); font: 500 13.5px/1 var(--sans); color: var(--ink-2); }
@@ -242,7 +296,7 @@ header .btn { height: 34px; }
 .rec-box.done .rec-track:not(.rec-level) > div { background: var(--success); }
 
 /* event log */
-.log { color: var(--body); height: 420px; overflow-y: auto; }
+.log { flex: 1; min-height: 0; color: var(--body); overflow-y: auto; }
 .log { font: 13px/1.5 var(--sans); }
 .log .turn { position: sticky; top: 0; z-index: 1; background: var(--card); padding: 10px 0 6px; font: 600 11px/1.4 var(--sans); letter-spacing: 0.9px; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--hairline); }
 .log .ev { display: grid; grid-template-columns: 52px 92px minmax(0, 1fr) 14px; gap: 10px; align-items: baseline; padding: 7px 4px; border-bottom: 1px solid var(--hairline); cursor: pointer; border-radius: 6px; }
@@ -269,7 +323,7 @@ header .btn { height: 34px; }
 .mod .name small { display: block; font: 400 11.5px/1.3 var(--sans); color: var(--muted); }
 .mod .k { font-size: 11.5px; color: var(--muted); }
 .mod .v { font: 300 20px/1.15 var(--display); font-variant-numeric: tabular-nums; color: var(--ink); }
-.mods-head { margin-top: 22px; }
+.mods-head { margin: 18px 0 0; }
 /* latency by input length (System 1's whole reply comes at once) */
 .mod .groups { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: 10px; padding-top: 8px; border-top: 1px solid var(--hairline); }
 .mod .groups > .k { grid-column: 1 / -1; }
@@ -283,24 +337,41 @@ header .btn { height: 34px; }
 .toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 20px); opacity: 0; padding: 10px 16px; border-radius: 999px; background: var(--ink-2); color: var(--canvas); font-size: 13.5px; transition: all 250ms; z-index: 5; pointer-events: none; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
-@media (max-width: 1080px) { .grid, .grid.history, .grid.halves { grid-template-columns: 1fr; } .calls { position: static; } .calllist { max-height: 320px; } }
-@media (max-width: 960px) {
-  header .pill.hide-sm { display: none; }
-  .addr { width: 150px; }
+/* Big screens: each page is exactly one screen; its cards scroll inside. */
+@media (min-width: 1081px) and (min-height: 620px) {
+  .wrap { height: 100vh; display: flex; flex-direction: column; }
+  .page { flex: 1; min-height: 0; }
+}
+/* Small or short screens: the page scrolls, so the inner scrollers get a height. */
+@media (max-width: 1080px), (max-height: 619px) {
+  .convo { flex: none; height: 52vh; min-height: 300px; }
+  .tl { flex: none; height: 400px; }
+  .log { flex: none; height: 400px; }
+  .calllist { flex: none; max-height: 260px; }
+  .chatlog { flex: none; height: 55vh; min-height: 320px; }
+  .latbody, .libpane { overflow: visible; }
+}
+@media (max-width: 1080px) {
+  .live, .history, .history.nolist, .voices2, .config { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+  .live { grid-template-areas: "status" "voices" "convo" "pipe" "agent"; }
+  .history { grid-template-areas: "list" "convo" "pipe" "mid"; }
+  .history.nolist { grid-template-areas: "convo" "pipe" "mid"; }
+  header { flex-wrap: wrap; height: auto; padding: 12px 0; row-gap: 10px; }
+  .tabs { order: 10; flex: 1 1 100%; margin-left: 0; }
+  .tab { flex: 1; }
 }
 @media (max-width: 640px) {
-  .wrap { padding: 0 16px 32px; }
-  .hero { grid-template-columns: 1fr; justify-items: center; text-align: center; padding: 24px 16px; }
-  .meta { justify-content: center; }
-  .phase { font-size: 40px; }
-  .tab { padding: 0 12px; }
-  .waves, .tl { grid-template-columns: 84px 1fr; }
-  header .pill.hide-sm, .brand em { display: none; }
-  header { gap: 10px; }
-  .brand { font-size: 24px; }
+  .wrap { padding: 0 16px 24px; }
+  .brand { font-size: 24px; } .brand em { display: none; }
   header .btn { padding: 0 14px; }
-  header { flex-wrap: wrap; height: auto; padding: 14px 0; }
-  .addr { order: 9; flex: 1 1 100%; }
+  .addr, #me { order: 9; flex: 1 1 100%; justify-content: space-between; }
+  .status { grid-template-columns: 48px minmax(0, 1fr); padding: 12px 14px; }
+  .status .meta { grid-column: 1 / -1; justify-content: flex-start; max-width: none; }
+  .phase { font-size: 24px; }
+  .sub { white-space: normal; }
+  .waves, .tl { grid-template-columns: 76px 1fr; }
+  .minis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .card { padding: 16px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 </style>
@@ -310,102 +381,103 @@ header .btn { height: 34px; }
 <div class="wrap">
   <header>
     <div class="brand">VESPER<em>live</em></div>
+    <nav class="tabs" role="tablist" aria-label="Pages">
+      <button class="tab" role="tab" id="tabLive" data-tab="live" aria-selected="true" aria-controls="page-live">Live</button>
+      <button class="tab" role="tab" id="tabHistory" data-tab="history" aria-selected="false" aria-controls="page-history">History</button>
+      <button class="tab" role="tab" id="tabVoices" data-tab="voices" aria-selected="false" aria-controls="page-voices">Voices</button>
+      <button class="tab" role="tab" id="tabConfig" data-tab="config" aria-selected="false" aria-controls="page-config">Config</button>
+    </nav>
     <div class="spacer"></div>
-    <span class="pill hide-sm" id="timer">00:00</span>
-    <span class="pill hide-sm" id="turns">0 turns</span>
     <input class="addr" id="backbone" aria-label="vesperd address" title="vesperd's remote door (Enter to connect)" spellcheck="false" autocomplete="off">
     <span class="pill" id="me" hidden><span id="meName">signed in</span><button class="link" id="signOut" type="button">Sign out</button></span>
     <span class="pill"><span class="dot" id="dot"></span><span id="conn">connecting</span></span>
     <button class="btn primary" id="callBtn" disabled>Start call</button>
   </header>
 
-  <nav class="tabs" role="tablist" aria-label="Pages">
-    <button class="tab" role="tab" id="tabLive" data-tab="live" aria-selected="true" aria-controls="page-live">Live</button>
-    <button class="tab" role="tab" id="tabHistory" data-tab="history" aria-selected="false" aria-controls="page-history">History</button>
-    <button class="tab" role="tab" id="tabUsage" data-tab="usage" aria-selected="false" aria-controls="page-usage">Usage</button>
-    <button class="tab" role="tab" id="tabVoice" data-tab="voice" aria-selected="false" aria-controls="page-voice">Your voice</button>
-    <button class="tab" role="tab" id="tabAgentvoice" data-tab="agentvoice" aria-selected="false" aria-controls="page-agentvoice">VESPER's voice</button>
-    <button class="tab" role="tab" id="tabTools" data-tab="tools" aria-selected="false" aria-controls="page-tools">Tools</button>
-  </nav>
+  <main class="page live" id="page-live" role="tabpanel" aria-labelledby="tabLive">
+    <section class="card status" id="statusCard" aria-live="polite">
+      <div class="orb-wrap"><div class="orb offline" id="orb" data-phase="listening"></div></div>
+      <div class="status-text"><h1 class="phase" id="phase">Waiting for a call</h1><div class="sub" id="sub"></div></div>
+      <div class="meta"><span class="chip soft" id="timer">00:00</span><span class="chip soft" id="turns">0 turns</span><span id="meta" class="meta-live"></span></div>
+    </section>
 
-  <div class="grid page" id="page-live" role="tabpanel" aria-labelledby="tabLive">
-    <div class="col">
-      <section class="card hero" aria-live="polite">
-        <div class="orb-wrap"><div class="orb offline" id="orb" data-phase="listening"></div></div>
-        <div>
-          <h1 class="phase" id="phase">Waiting for a call</h1>
-          <div class="sub" id="sub"></div>
-          <div class="meta" id="meta"></div>
-        </div>
-      </section>
+    <section class="card" id="voicesCard">
+      <p class="eyebrow">Voices <span class="aside note" id="levels"></span></p>
+      <div class="waves">
+        <div class="who">You<small id="youState">quiet</small></div><canvas class="wave" id="waveYou"></canvas>
+        <div class="who dim">Others<small id="splitState">not split</small></div><canvas class="wave split" id="waveSplit" aria-label="the other voices the splitter found: one above the line, one below"></canvas>
+        <div class="who">VESPER<small id="vesState">quiet</small></div><canvas class="wave" id="waveVes"></canvas>
+      </div>
+    </section>
 
-      <section class="card">
-        <p class="eyebrow">Voices <span class="aside" id="levels"></span></p>
-        <div class="waves">
-          <div class="who">You<small id="youState">quiet</small></div><canvas class="wave" id="waveYou"></canvas>
-          <div class="who">VESPER<small id="vesState">quiet</small></div><canvas class="wave" id="waveVes"></canvas>
-          <div class="who dim">Voice 2<small id="o1State">not split</small></div><canvas class="wave sm" id="waveO1" aria-label="the second voice the splitter found"></canvas>
-          <div class="who dim">Voice 3<small id="o2State">not split</small></div><canvas class="wave sm" id="waveO2" aria-label="the third voice the splitter found"></canvas>
-        </div>
-      </section>
-
-      <section class="card">
-        <p class="eyebrow">Pipeline <span class="aside">what the waveforms do not show · same time axis</span></p>
-        <div class="tl" id="tl"><canvas id="tlCanvas" aria-label="pipeline timeline"></canvas></div>
-      </section>
-    </div>
-    <div class="col" id="liveSide">
-      <section class="card" id="convoCard">
-        <p class="eyebrow">Conversation <span class="aside"><span class="note" id="convoAside"></span></span></p>
-        <div class="player callplayer" id="callPlayer" hidden></div>
-        <div class="lanekey" id="callKey" hidden><span><i class="you"></i>You</span><span><i class="vesper"></i>VESPER</span></div>
-        <div class="convo" id="convo"><div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div></div>
-      </section>
-
-      <section class="card" id="eventsCard">
-        <p class="eyebrow">Events <span class="aside"><span class="note" id="evCount">0 events</span><button class="seg" id="evAll" title="also show mic levels, tokens and other per-frame changes">every frame</button></span></p>
+    <section class="card" id="pipeCard">
+      <p class="eyebrow">Pipeline <span class="aside"><span class="note" id="pipeAside">same time axis as the voices</span><span class="segs"><button class="seg on" data-pview="timeline" aria-pressed="true">Timeline</button><button class="seg" data-pview="events" aria-pressed="false">Events</button></span></span></p>
+      <div class="pview" id="tlView"><div class="tl" id="tl"><canvas id="tlCanvas" aria-label="pipeline timeline"></canvas></div></div>
+      <div class="pview" id="logView" hidden>
+        <div class="logbar"><span class="note" id="evCount">0 events</span><button class="seg" id="evAll" title="also show mic levels, tokens and other per-frame changes">every frame</button></div>
         <div class="log" id="log" aria-label="events of the conversation"></div>
-      </section>
-    </div>
-  </div>
+      </div>
+    </section>
 
-  <div class="grid page history" id="page-history" role="tabpanel" aria-labelledby="tabHistory" hidden>
-    <section class="card calls">
-      <p class="eyebrow">Conversations <span class="aside note" id="callCount"></span></p>
+    <section class="card" id="convoCard">
+      <p class="eyebrow"><button class="seg" id="listOpen" hidden aria-controls="callsCard">☰ Conversations</button>Conversation <span class="aside"><span class="note" id="convoAside"></span></span></p>
+      <div class="player callplayer" id="callPlayer" hidden></div>
+      <div class="lanekey" id="callKey" hidden><span><i class="you"></i>You</span><span id="keySplit" hidden><i class="split"></i>Others (split)</span><span><i class="vesper"></i>VESPER</span></div>
+      <div class="convo" id="convo"><div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div></div>
+    </section>
+
+    <section class="card agent" id="agentCard">
+      <p class="eyebrow">External agent <span class="aside" id="ctlState">observe only</span></p>
+      <div class="minis">
+        <div class="mini"><b id="sQueued">0</b><span>queued</span></div>
+        <div class="mini"><b id="sDelivered">0</b><span>delivered</span></div>
+        <div class="mini"><b id="sInterrupts">0</b><span>interrupts</span></div>
+        <div class="mini"><b id="sCache">0</b><span>cached</span></div>
+        <div class="mini"><b id="sRoutes">0 · 0</b><span>as-is · context</span></div>
+        <div class="mini"><b id="sFillers">0</b><span>fillers</span></div>
+      </div>
+        <div class="controls" id="controls">
+          <div class="row"><input id="txt" placeholder="An event, or words for VESPER to say" aria-label="Text for an event or speech"><button class="btn" data-op="insert_event">Insert event</button><button class="btn" data-op="insert_speech">Say it</button></div>
+          <div class="row"><input id="q" placeholder="Question the user may ask" aria-label="Question"><input id="a" placeholder="Prepared answer" aria-label="Prepared answer"><button class="btn" data-op="cache_answer">Cache</button></div>
+          <div class="row"><button class="btn primary" data-op="interrupt">Interrupt VESPER</button><button class="btn" data-op="insert_sound">Play a chime</button><span class="spacer"></span><button class="btn" data-op="clear_cache">Clear cache</button></div>
+          <div class="note" id="ctlNote"></div>
+        </div>
+    </section>
+  </main>
+
+  <main class="page history" id="page-history" role="tabpanel" aria-labelledby="tabHistory" hidden>
+    <section class="card calls" id="callsCard">
+      <p class="eyebrow">Conversations <span class="aside"><span class="note" id="callCount"></span><button class="iconbtn" id="listClose" aria-label="Hide the conversations">×</button></span></p>
       <div class="calllist" id="callList" role="listbox" aria-label="Saved conversations"></div>
     </section>
-    <div class="col" id="histMain"></div>
-  </div>
-
-  <div class="grid page halves" id="page-usage" role="tabpanel" aria-labelledby="tabUsage" hidden>
-    <div class="col" id="usageCol">
+    <div class="mid">
       <section class="card" id="usageCard">
-        <p class="eyebrow">Usage <span class="aside note" id="usageAside">all time</span></p>
+        <p class="eyebrow">Usage <span class="aside segs"><button class="seg on" data-scope="call">this call</button><button class="seg" data-scope="total">all time</button></span></p>
         <div class="stats" id="usage">
           <div class="stat"><div class="k">LLM tokens in · out</div><div class="n" id="uLlm">—</div></div>
+          <div class="stat"><div class="k">LLM cost</div><div class="n" id="uCost">—</div></div>
           <div class="stat"><div class="k">STT audio</div><div class="n" id="uStt">—</div></div>
           <div class="stat"><div class="k">TTS audio</div><div class="n" id="uTts">—</div></div>
-          <div class="stat"><div class="k">LLM cost</div><div class="n" id="uCost">—</div></div>
           <div class="stat"><div class="k">system 1 calls</div><div class="n" id="uJudge">—</div></div>
           <div class="stat"><div class="k">provider calls</div><div class="n" id="uCalls">—</div></div>
         </div>
       </section>
-    </div>
-    <div class="col">
-      <section class="card" id="latencyCard">
-        <p class="eyebrow">Latency <span class="aside" id="latAside">all time</span></p>
-        <div class="lat-top"><span class="n" id="latN">—</span><span class="u" id="latU"></span><span class="l">from you stopping to VESPER's first sound</span></div>
-        <div class="bars" id="bars"></div>
-        <div class="hist" id="hist" aria-label="response time per turn"></div>
-        <div class="mods-head"><p class="eyebrow" style="margin:0">Per module <span class="aside">all time</span></p></div>
-        <div class="mods" id="mods"></div>
+      <section class="card latency" id="latencyCard">
+        <p class="eyebrow">Latency <span class="aside segs"><button class="seg on" data-lscope="call">this call</button><button class="seg" data-lscope="total">all time</button></span></p>
+        <div class="latbody">
+          <div class="lat-top"><span class="n" id="latN">—</span><span class="u" id="latU"></span><span class="l" id="latAside"></span></div>
+          <div class="bars" id="bars"></div>
+          <div class="hist" id="hist" aria-label="response time per turn"></div>
+          <p class="eyebrow mods-head">Per module</p>
+          <div class="mods" id="mods"></div>
+        </div>
       </section>
     </div>
-  </div>
+  </main>
 
-  <div class="page narrow" id="page-voice" role="tabpanel" aria-labelledby="tabVoice" hidden>
-      <section class="card" id="voiceCard">
-        <p class="eyebrow">Your voice <span class="aside"><span class="pill" id="voiceState">not enrolled</span></span></p>
+  <main class="page voices2" id="page-voices" role="tabpanel" aria-labelledby="tabVoices" hidden>
+    <section class="card" id="voiceCard">
+      <p class="eyebrow">Your voice <span class="aside"><span class="pill" id="voiceState">not enrolled</span></span></p>
         <div class="voice-body">
           <p class="note" id="voiceNote">Record or upload at least 8 s of your voice. Once saved, only your voice starts turns and interrupts VESPER.</p>
           <div id="voiceSaved" hidden>
@@ -428,73 +500,77 @@ header .btn { height: 34px; }
             <div class="player" id="voicePreviewPlayer"></div>
             <div class="row" style="margin-top:10px"><span class="note" id="voiceLen"></span><span class="spacer"></span><button class="btn" id="voiceCancel">Cancel</button><button class="btn primary" id="voiceSave">Save</button></div>
           </div>
-          <div class="fillers">
-            <p class="eyebrow">Fillers <span class="aside"><span class="pill" id="fillerCount">0 fillers</span></span></p>
-            <p class="note" id="fillerNote" style="margin:0">Said over VESPER, these keep it talking. Add one and it is spoken in your cloned voice; fillers you say in calls are learned.</p>
-            <div class="caps" id="fillerList"></div>
-            <form class="row" id="fillerForm">
-              <input type="text" id="fillerText" placeholder="e.g. Yeah sure" aria-label="New filler" maxlength="24">
-              <button class="btn primary" id="fillerAdd">Add</button>
-            </form>
+        </div>
+    </section>
+
+    <section class="card" id="agentVoiceCard">
+      <p class="eyebrow">VESPER's voice <span class="aside"><span class="chip soft">coming soon</span></span></p>
+      <p class="note">Choose how VESPER sounds and hear it before a call. For now the voice is set in <code>config.toml</code> under <code>[tts]</code>.</p>
+      <div class="form">
+        <label>Voice<select disabled><option>The voice in config.toml</option></select></label>
+        <label>Speed<input type="range" min="0.5" max="1.5" step="0.05" value="1" disabled></label>
+        <label>Try a sentence<input type="text" placeholder="Hello, I am VESPER." disabled></label>
+        <div class="row"><button class="btn" disabled>Preview</button><span class="spacer"></span><button class="btn primary" disabled>Use this voice</button></div>
+      </div>
+    </section>
+    <section class="card fillers" id="fillersCard">
+      <p class="eyebrow">Fillers <span class="aside"><span class="pill" id="fillerCount">0 fillers</span></span></p>
+      <p class="note" id="fillerNote" style="margin:0">Said over VESPER, these keep it talking. Add one and it is spoken in your cloned voice; fillers you say in calls are learned.</p>
+      <div class="caps" id="fillerList"></div>
+      <form class="row" id="fillerForm">
+        <input type="text" id="fillerText" placeholder="e.g. Yeah sure" aria-label="New filler" maxlength="24">
+        <button class="btn primary" id="fillerAdd">Add</button>
+      </form>
+    </section>
+  </main>
+
+  <main class="page config" id="page-config" role="tabpanel" aria-labelledby="tabConfig" hidden>
+    <section class="card chat" id="cfgCard">
+      <p class="eyebrow">Config agent <span class="aside"><span class="chip soft">coming soon</span><button class="seg on" id="libToggle" aria-pressed="true" aria-controls="libCard">Library</button></span></p>
+      <div class="chatlog" id="cfgLog">
+        <div class="empty" id="cfgEmpty">
+          <div class="big">Set VESPER up by chatting</div>
+          Ask for a tool, connect an MCP server or teach a skill; the agent builds it and adds it to your VESPER.
+          <div class="sugs">
+            <button type="button" class="sug">Make a tool that checks tomorrow's weather</button>
+            <button type="button" class="sug">Connect my calendar's MCP server</button>
+            <button type="button" class="sug">Add a skill for booking a table</button>
           </div>
         </div>
-      </section>
-  </div>
+      </div>
+      <form class="composer" id="cfgForm">
+        <textarea id="cfgText" rows="2" placeholder="Tell the config agent what VESPER should be able to do…" aria-label="Message to the config agent"></textarea>
+        <button class="btn primary" id="cfgSend">Send</button>
+      </form>
+    </section>
 
-  <div class="page narrow" id="page-agentvoice" role="tabpanel" aria-labelledby="tabAgentvoice" hidden>
-      <section class="card" id="agentVoiceCard">
-        <p class="eyebrow">VESPER's voice <span class="aside"><span class="chip soft">coming soon</span></span></p>
-        <p class="note">Choose how VESPER sounds and hear it before a call. For now the voice is set in <code>config.toml</code> under <code>[tts]</code>.</p>
-        <div class="form">
-          <label>Voice<select disabled><option>The voice in config.toml</option></select></label>
-          <label>Speed<input type="range" min="0.5" max="1.5" step="0.05" value="1" disabled></label>
-          <label>Try a sentence<input type="text" placeholder="Hello, I am VESPER." disabled></label>
-          <div class="row"><button class="btn" disabled>Preview</button><span class="spacer"></span><button class="btn primary" disabled>Use this voice</button></div>
-        </div>
-      </section>
-  </div>
-
-  <div class="page narrow" id="page-tools" role="tabpanel" aria-labelledby="tabTools" hidden>
-      <section class="card" id="toolMakeCard">
-        <p class="eyebrow">Make a tool with an agent <span class="aside"><span class="chip soft">coming soon</span></span></p>
-        <p class="note">Say what the tool should do; an agent writes it, tests it and adds it for VESPER to use in calls.</p>
-        <div class="form">
-          <label>What should it do?<textarea rows="4" placeholder="e.g. Look up tomorrow's weather for a city" disabled></textarea></label>
-          <div class="row"><span class="spacer"></span><button class="btn primary" disabled>Make the tool</button></div>
-        </div>
-      </section>
-
-      <section class="card" id="toolMcpCard">
-        <p class="eyebrow">Connect an MCP server <span class="aside"><span class="chip soft">coming soon</span></span></p>
-        <p class="note">Give VESPER the tools of an existing MCP server.</p>
-        <div class="form">
-          <label>Name<input type="text" placeholder="e.g. calendar" disabled></label>
-          <label>Server URL<input type="url" placeholder="https://example.com/mcp" disabled></label>
-          <label>Access token (optional)<input type="password" placeholder="Bearer token" disabled></label>
-          <div class="row"><span class="spacer"></span><button class="btn primary" disabled>Connect</button></div>
-        </div>
-        <p class="eyebrow" style="margin:20px 0 8px">Connected</p>
-        <p class="note" style="margin:0">No MCP servers connected.</p>
-      </section>
-
-      <section class="card" id="agentCard">
-        <p class="eyebrow">External agent <span class="aside" id="ctlState">observe only</span></p>
-        <div class="stats">
-          <div class="stat"><div class="k">queued</div><div class="n" id="sQueued">0</div></div>
-          <div class="stat"><div class="k">delivered</div><div class="n" id="sDelivered">0</div></div>
-          <div class="stat"><div class="k">interrupts</div><div class="n" id="sInterrupts">0</div></div>
-          <div class="stat"><div class="k">cached answers</div><div class="n" id="sCache">0</div></div>
-          <div class="stat"><div class="k">as-is · context</div><div class="n" id="sRoutes">0 · 0</div></div>
-          <div class="stat"><div class="k">fillers</div><div class="n" id="sFillers">0</div></div>
-        </div>
-        <div class="controls" id="controls">
-          <div class="row"><input id="txt" placeholder="An event, or words for VESPER to say" aria-label="Text for an event or speech"><button class="btn" data-op="insert_event">Insert event</button><button class="btn" data-op="insert_speech">Say it</button></div>
-          <div class="row"><input id="q" placeholder="Question the user may ask" aria-label="Question"><input id="a" placeholder="Prepared answer" aria-label="Prepared answer"><button class="btn" data-op="cache_answer">Cache</button></div>
-          <div class="row"><button class="btn primary" data-op="interrupt">Interrupt VESPER</button><button class="btn" data-op="insert_sound">Play a chime</button><span class="spacer"></span><button class="btn" data-op="clear_cache">Clear cache</button></div>
-          <div class="note" id="ctlNote"></div>
-        </div>
-      </section>
-  </div>
+    <section class="card lib" id="libCard">
+      <p class="eyebrow">Library <span class="aside"><button class="iconbtn" id="libClose" aria-label="Hide the library">×</button></span></p>
+      <div class="segs" role="tablist" aria-label="Library">
+        <button class="seg on" role="tab" data-lib="tools" aria-selected="true">Tools</button>
+        <button class="seg" role="tab" data-lib="mcp" aria-selected="false">MCP servers</button>
+        <button class="seg" role="tab" data-lib="skills" aria-selected="false">Skills</button>
+      </div>
+      <div class="libpane" data-pane="tools">
+        <p class="note">No tools yet. Ask the config agent for one, or add one by hand.</p>
+        <details class="manual"><summary>Add a tool by hand</summary>
+          <div class="form"><label>Name<input type="text" placeholder="e.g. weather" disabled></label><label>What it does<textarea rows="3" placeholder="When VESPER should use it, and what it returns" disabled></textarea></label><label>Endpoint URL<input type="url" placeholder="https://…" disabled></label><div class="row"><span class="spacer"></span><button class="btn primary" disabled>Save tool</button></div></div>
+        </details>
+      </div>
+      <div class="libpane" data-pane="mcp" hidden>
+        <p class="note">No MCP servers connected.</p>
+        <details class="manual"><summary>Connect a server by hand</summary>
+          <div class="form"><label>Name<input type="text" placeholder="e.g. calendar" disabled></label><label>Server URL<input type="url" placeholder="https://example.com/mcp" disabled></label><label>Access token (optional)<input type="password" placeholder="Bearer token" disabled></label><div class="row"><span class="spacer"></span><button class="btn primary" disabled>Connect</button></div></div>
+        </details>
+      </div>
+      <div class="libpane" data-pane="skills" hidden>
+        <p class="note">No skills yet.</p>
+        <details class="manual"><summary>Write a skill by hand</summary>
+          <div class="form"><label>Name<input type="text" placeholder="e.g. booking a table" disabled></label><label>Instructions<textarea rows="5" placeholder="How VESPER should go about it" disabled></textarea></label><div class="row"><span class="spacer"></span><button class="btn primary" disabled>Save skill</button></div></div>
+        </details>
+      </div>
+    </section>
+  </main>
 </div>
 <div class="toast" id="toast" role="status"></div>
 
@@ -520,14 +596,30 @@ const ROW = Object.fromEntries(ROWS.map(([id], i) => [id, i]));
 const tlEl = $('tl');
 tlEl.insertAdjacentHTML('afterbegin', ROWS.map(([id, name], i) => `<div class="lane" id="tr-${id}" style="grid-row:${i + 1}"><span class="name">${name}</span><span class="state" id="ts-${id}">idle</span></div>`).join(''));
 $('tlCanvas').style.gridRow = `1 / ${ROWS.length + 1}`;
-const tl = { spans: [], marks: [], open: {}, t: performance.now() };
+// Two timelines: the live call's (on the page's clock, sliding with the voices)
+// and a saved call's (its events replayed through the same rules on the call's
+// clock; drawn whole). `tl` is the one being filled.
+const liveTl = { spans: [], marks: [], open: {}, t: performance.now() };
+let tl = liveTl, tlClock = null, pastTl = null;
+const tnow = () => tlClock ?? now();
 // A span per row at a time: opening another closes the one before.
-function spanOpen(row, label) { const o = tl.open[row]; if (o && o.label === label) return o; spanClose(row); const s = { row, a: now(), b: null, last: now(), label }; tl.open[row] = s; tl.spans.push(s); return s; }
-function spanClose(row, label) { const s = tl.open[row]; if (!s) return; s.b = now(); if (label) s.label = label; delete tl.open[row]; }
+function spanOpen(row, label) { const o = tl.open[row]; if (o && o.label === label) return o; spanClose(row); const s = { row, a: tnow(), b: null, last: tnow(), label }; tl.open[row] = s; tl.spans.push(s); return s; }
+function spanClose(row, label) { const s = tl.open[row]; if (!s) return; s.b = tnow(); if (label) s.label = label; delete tl.open[row]; }
 // A span kept open by a stream of events; it closes `gap` ms after the last.
-function touch(row, label, gap = 300) { const s = tl.open[row] && tl.open[row].label === label ? tl.open[row] : spanOpen(row, label); s.last = now(); s.gap = gap; }
-function mark(row, label, kind = '') { tl.marks.push({ row, t: now(), label, kind }); }
-function tlReset() { tl.spans = []; tl.marks = []; tl.open = {}; }
+function touch(row, label, gap = 300) { const s = tl.open[row] && tl.open[row].label === label ? tl.open[row] : spanOpen(row, label); s.last = tnow(); s.gap = gap; }
+function mark(row, label, kind = '') { tl.marks.push({ row, t: tnow(), label, kind }); }
+function tlReset() { liveTl.spans = []; liveTl.marks = []; liveTl.open = {}; }
+// A saved call's timeline from its events (`/api/calls/<id>/timeline`).
+function buildPast(events, endMs) {
+  const t = { spans: [], marks: [], open: {} }, keep = tl;
+  tl = t;
+  for (const e of events) { tlClock = e.t; tlEvent(e.type, e.data); }
+  tl = keep; tlClock = null;
+  for (const s of Object.values(t.open)) s.b = s.gap ? s.last : Math.max(s.last, endMs);
+  t.open = {};
+  t.end = Math.max(endMs, 1000, ...t.spans.map((s) => s.b), ...t.marks.map((m) => m.t));
+  return t;
+}
 const quote = (t, n = 28) => `“${t.length > n ? t.slice(0, n) + '…' : t}”`;
 function tlEvent(type, data) {
   switch (type) {
@@ -537,7 +629,7 @@ function tlEvent(type, data) {
     case 'asr_busy': if (data) spanOpen('asr', 'transcribing'); else spanClose('asr'); break;
     case 'user_hearing': if (data) touch('asr', 'streaming words', 600); break;
     case 'user_transcript': mark('asr', quote(data)); break;
-    case 'silence_countdown': spanOpen('turn', 'silence timer').label = 'silence timer'; tl.open.turn.left = data.remaining_ms; break;
+    case 'silence_countdown': touch('turn', 'silence timer', 400); tl.open.turn.left = data.remaining_ms; break;
     case 'turn_judged': mark('turn', data.complete ? 'judge: done' : data.garbled ? 'judge: unclear' : `judge: not done${data.filler ? ' · ' + quote(data.filler, 14) : ''}`); break;
     case 'turn_judge_failed': mark('turn', 'judge failed / timed out', 'bad'); break;
     case 'gate_fired': spanClose('turn'); mark('turn', data.path === 'fast' ? 'ended by the judge' : 'silence timeout', data.path === 'fast' ? '' : 'warn'); mark('context', 'compose prompt'); break;
@@ -567,22 +659,31 @@ function tlEvent(type, data) {
     case 'events_shed': mark('fault', `${data.count} events dropped`, 'warn'); break;
   }
 }
+$('tlCanvas').onclick = (e) => { if (view === 'live' || !pastTl) return; const r = e.currentTarget.getBoundingClientRect(); callPlayer.seek(((e.clientX - r.left) / r.width) * pastTl.end / 1000); };
 // The window both the waveforms and the pipeline show: a bar per 40 ms.
 const SLOT = 40, windowOf = (w) => Math.min(240, Math.floor(w / 4)) * SLOT;
+// Grid lines at least ~70 px apart, on a round number of seconds.
+const tickMs = (span, w) => ([1, 2, 5, 10, 15, 30, 60, 120, 300, 600].find((s) => (w * s * 1000) / span >= 70) || 1200) * 1000;
 function drawTimeline() {
   const c = $('tlCanvas'), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
   if (!w || !h) return;
   if (c.width !== w * dpr || c.height !== h * dpr) { c.width = w * dpr; c.height = h * dpr; }
   const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
-  if (inCall) tl.t = now(); // between calls the timeline stands still
-  const t1 = tl.t, span = windowOf(w), t0 = t1 - span, rh = h / ROWS.length, x = (t) => ((t - t0) / span) * w;
-  // Close streamed spans that went quiet; forget what scrolled out.
-  for (const [row, s] of Object.entries(tl.open)) if (s.gap && t1 - s.last > s.gap) { s.b = s.last; delete tl.open[row]; }
-  tl.spans = tl.spans.filter((s) => s.b == null || s.b > t0 - 1000); tl.marks = tl.marks.filter((m) => m.t > t0 - 1000);
+  const past = view !== 'live', tl = past ? pastTl : liveTl, rh = h / ROWS.length;
   g.strokeStyle = cssVar('--hairline'); g.lineWidth = 1;
   for (let i = 1; i < ROWS.length; i++) { g.beginPath(); g.moveTo(0, Math.round(i * rh) + 0.5); g.lineTo(w, Math.round(i * rh) + 0.5); g.stroke(); }
+  if (!tl) { for (const [id] of ROWS) { $('ts-' + id).textContent = '—'; $('tr-' + id).classList.remove('on'); } return; }
+  let t0, t1;
+  if (past) { t0 = 0; t1 = tl.end; } else {
+    if (inCall) tl.t = now(); // between calls the timeline stands still
+    t1 = tl.t; t0 = t1 - windowOf(w);
+    // Close streamed spans that went quiet; forget what scrolled out.
+    for (const [row, s] of Object.entries(tl.open)) if (s.gap && t1 - s.last > s.gap) { s.b = s.last; delete tl.open[row]; }
+    tl.spans = tl.spans.filter((s) => s.b == null || s.b > t0 - 1000); tl.marks = tl.marks.filter((m) => m.t > t0 - 1000);
+  }
+  const span = t1 - t0, x = (t) => ((t - t0) / span) * w, step = past ? tickMs(span, w) : 1000;
   g.globalAlpha = 0.5;
-  for (let s = Math.ceil(t0 / 1000) * 1000; s < t1; s += 1000) { g.beginPath(); g.moveTo(Math.round(x(s)) + 0.5, 0); g.lineTo(Math.round(x(s)) + 0.5, h); g.stroke(); }
+  for (let s = Math.ceil(t0 / step) * step; s < t1; s += step) { g.beginPath(); g.moveTo(Math.round(x(s)) + 0.5, 0); g.lineTo(Math.round(x(s)) + 0.5, h); g.stroke(); }
   g.globalAlpha = 1; g.font = `500 11px ${cssVar('--sans')}`; g.textBaseline = 'middle';
   const ink = cssVar('--ink-2'), bad = cssVar('--error'), ok = cssVar('--success');
   for (const s of tl.spans) {
@@ -593,15 +694,20 @@ function drawTimeline() {
     g.beginPath(); g.roundRect(a, y, Math.max(3, b - a), bh, 4); g.fill(); g.globalAlpha = 1;
     s.box = [x(s.a), b, y, bh];
   }
-  const room = {}, ends = []; // per row: where the last label ended (a label never covers another)
-  for (const m of tl.marks) {
-    const i = ROW[m.row], [, , hue] = ROWS[i], mx = x(m.t), y = i * rh + rh / 2;
-    if (mx < -6 || mx > w) continue; // scrolled out: its label would hang off the left edge
+  // Diamonds first; then each label, if it fits before the next diamond on its row.
+  const shown = tl.marks.map((m) => ({ m, i: ROW[m.row], mx: x(m.t) })).filter((d) => d.mx >= -6 && d.mx <= w).sort((a, b) => a.mx - b.mx);
+  const xs = {}; for (const d of shown) (xs[d.i] ||= []).push(d.mx);
+  const nextAfter = (i, at) => (xs[i] || []).find((v) => v > at + 1) ?? w + 4;
+  for (const { m, i, mx } of shown) {
+    const [, , hue] = ROWS[i], y = i * rh + rh / 2;
     g.fillStyle = m.kind === 'bad' ? bad : m.kind === 'ok' ? ok : m.kind === 'warn' ? cssVar('--vesper') : cssVar(hue);
     g.beginPath(); g.moveTo(mx, y - 5); g.lineTo(mx + 5, y); g.lineTo(mx, y + 5); g.lineTo(mx - 5, y); g.closePath(); g.fill();
-    const tw = g.measureText(m.label).width;
+  }
+  const room = {}, ends = []; // per row: where the last label ended (a label never covers another)
+  for (const { m, i, mx } of shown) {
+    const y = i * rh + rh / 2, tw = g.measureText(m.label).width;
     let end = mx + 6;
-    if (mx + 8 > (room[i] ?? -1e9) && mx + 8 + tw < w + 4) { g.fillStyle = ink; g.fillText(m.label, mx + 8, y); end = room[i] = mx + 14 + tw; }
+    if (mx + 8 > (room[i] ?? -1e9) && mx + 14 + tw < nextAfter(i, mx)) { g.fillStyle = ink; g.fillText(m.label, mx + 8, y); end = room[i] = mx + 14 + tw; }
     ends.push([i, mx, end]);
   }
   for (const s of tl.spans) {
@@ -609,8 +715,18 @@ function drawTimeline() {
     const [start, b, y, bh] = s.box, a = Math.max(0, start), i = ROW[s.row]; s.box = null;
     // The silence timer shows what is left of it.
     const text = s.left != null && s.b == null ? `${s.label} · ${(s.left / 1000).toFixed(1)} s` : s.label;
-    const from = Math.max(a + 6, ...ends.filter(([r, mx]) => r === i && mx >= start - 6 && mx <= b).map(([, , e]) => e));
-    if (b - from > 34) { g.save(); g.beginPath(); g.rect(from, y, b - from, bh); g.clip(); g.fillStyle = ink; g.fillText(text, from, y + bh / 2); g.restore(); }
+    const from = Math.max(a + 6, ...ends.filter(([r, mx]) => r === i && mx >= start - 6 && mx <= b).map(([, , e]) => e)), to = Math.min(b, nextAfter(i, from) - 6);
+    if (to - from > 34) { g.save(); g.beginPath(); g.rect(from, y, to - from, bh); g.clip(); g.fillStyle = ink; g.fillText(text, from, y + bh / 2); g.restore(); }
+  }
+  // A saved call: where the recording is, and how much each row did.
+  if (past) {
+    if (callPlayer.peaks) { g.fillStyle = ink; g.fillRect(Math.round(x(callPlayer.audio.currentTime * 1000)), 0, 1.5, h); }
+    for (const [id] of ROWS) {
+      const n = tl.spans.filter((s) => s.row === id).length + tl.marks.filter((m) => m.row === id).length, text = n ? `${n}×` : '—';
+      const el = $('ts-' + id); if (el.textContent !== text) el.textContent = text;
+      $('tr-' + id).classList.remove('on');
+    }
+    return;
   }
   // Each row's name tells its state now: the open span, else the latest thing on it.
   for (const [id] of ROWS) {
@@ -622,8 +738,8 @@ function drawTimeline() {
   }
 }
 
-// ── waveforms: 1 sample / 40 ms, drawn every frame. With the voice split on,
-// two more lanes: the voices that are not yours ──
+// ── waveforms: 1 sample / 40 ms, drawn every frame: you, the other voices the
+// splitter found (one lane: the louder above the line, the other below), VESPER ──
 const hist = { you: new Array(240).fill(0), ves: new Array(240).fill(0), o1: new Array(240).fill(0), o2: new Array(240).fill(0) };
 let lvlYou = 0, lvlVes = 0, vesAt = 0, lvlO1 = 0, lvlO2 = 0, splitAt = -1e9;
 setInterval(() => {
@@ -652,12 +768,27 @@ function drawWave(canvas, data, color) {
     g.beginPath(); g.roundRect(x, mid - bh / 2, bw * 0.6, bh, r); g.fill();
   }
 }
+function drawSplit(canvas, top, bottom) {
+  const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return;
+  if (canvas.width !== w * dpr) { canvas.width = w * dpr; canvas.height = h * dpr; }
+  const g = canvas.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  const n = Math.min(top.length, Math.floor(w / 4)), bw = w / n, mid = h / 2, lv = (v) => Math.min(1, Math.sqrt((v || 0) / 0.2));
+  g.fillStyle = cssVar('--hairline-strong'); g.fillRect(0, mid - 0.5, w, 1);
+  const a = cssVar('--lavender'), b = cssVar('--mint');
+  for (let i = 0; i < n; i++) {
+    const x = i * bw + bw * 0.2, up = lv(top[top.length - n + i]) * (mid - 2), down = lv(bottom[bottom.length - n + i]) * (mid - 2);
+    g.globalAlpha = 0.25 + 0.75 * (i / n);
+    if (up > 0.5) { g.fillStyle = a; g.fillRect(x, mid - up, bw * 0.6, up); }
+    if (down > 0.5) { g.fillStyle = b; g.fillRect(x, mid, bw * 0.6, down); }
+  }
+  g.globalAlpha = 1;
+}
 const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 function frame() {
   drawWave($('waveYou'), hist.you, cssVar('--you'));
   drawWave($('waveVes'), hist.ves, cssVar('--vesper'));
-  drawWave($('waveO1'), hist.o1, cssVar('--lavender'));
-  drawWave($('waveO2'), hist.o2, cssVar('--mint'));
+  drawSplit($('waveSplit'), hist.o1, hist.o2);
   drawTimeline();
   const orb = $('orb'), level = snap && snap.phase === 'speaking' ? lvlVes : lvlYou;
   orb.style.setProperty('--s', (1 + Math.min(0.14, Math.sqrt(level / 0.2) * 0.14)).toFixed(3));
@@ -798,8 +929,7 @@ function laneStates() {
   const t = now(), playing = t - vesAt < 250 && lvlVes > 0.002, split = t - splitAt < 400;
   $('vesState').textContent = playing ? 'speaking' : 'quiet';
   $('youState').textContent = snap.user.speaking ? 'speaking' : 'quiet';
-  $('o1State').textContent = split ? (lvlO1 > 0.004 ? 'heard' : 'quiet') : splitAt > 0 ? 'quiet' : 'not split';
-  $('o2State').textContent = split ? (lvlO2 > 0.004 ? 'heard' : 'quiet') : splitAt > 0 ? 'quiet' : 'not split';
+  $('splitState').textContent = split ? (Math.max(lvlO1, lvlO2) > 0.004 ? 'heard' : 'quiet') : splitAt > 0 ? 'quiet' : 'not split';
 }
 
 // ── controls ─────────────────────────────────────────────────────────────
@@ -1012,7 +1142,8 @@ class Wave {
   }
 }
 
-// The whole call's recording (stereo: you left, VESPER right) as two lanes;
+// The whole call's recording (stereo: you left, VESPER right) as two lanes,
+// three when the voice split ran (the other voices, from their saved levels);
 // `onTime(ms)` follows playback so the transcript can ring the turn heard.
 class CallPlayer {
   constructor(el, onTime) {
@@ -1026,6 +1157,8 @@ class CallPlayer {
     new ResizeObserver(() => this.draw()).observe(this.canvas);
   }
   hide() { this.audio.pause(); this.set(false); this.el.hidden = $('callKey').hidden = true; this.peaks = null; this.url = null; }
+  // `levels`: [{t (ms), v}] of the voices that were not yours.
+  setSplit(levels) { this.split = levels.length ? levels : null; this.splitBins = null; this.el.classList.toggle('three', !!this.split); $('keySplit').hidden = !this.split; this.draw(); }
   async load(url) {
     this.hide();
     const token = this.url = url;
@@ -1056,8 +1189,14 @@ class CallPlayer {
     if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
     const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
     const bw = 2, gap = 1, n = Math.floor((w + gap) / (bw + gap)), played = this.duration ? this.audio.currentTime / this.duration : 0;
-    const laneH = (h - 6) / 2;
-    [[this.peaks[0], cssVar('--you'), 0], [this.peaks[1], cssVar('--vesper'), laneH + 6]].forEach(([p, color, y0]) => {
+    if (this.split && !this.splitBins && this.duration) {
+      const bins = new Array(this.peaks[0].length).fill(0), n0 = bins.length;
+      for (const { t, v } of this.split) { const i = Math.floor((t / 1000 / this.duration) * n0); if (i >= 0 && i < n0) bins[i] = Math.max(bins[i], Math.min(1, Math.sqrt(v / 0.2))); }
+      this.splitBins = bins;
+    }
+    const lanes = [[this.peaks[0], cssVar('--you')], ...(this.splitBins ? [[this.splitBins, cssVar('--lavender')]] : []), [this.peaks[1], cssVar('--vesper')]];
+    const laneH = (h - 6 * (lanes.length - 1)) / lanes.length;
+    lanes.map(([p, color], k) => [p, color, k * (laneH + 6)]).forEach(([p, color, y0]) => {
       g.fillStyle = color;
       for (let i = 0; i < n; i++) {
         const v = p.length ? p[Math.floor((i / n) * p.length)] : 0, bh = Math.max(1.5, v * (laneH - 2)), f = (i + 0.5) / n;
@@ -1262,7 +1401,7 @@ function setControl(on) {
 }
 
 // ── usage (from vesperd's trace store) ───────────────────────────────────
-let usage = null, usageScope = 'total';
+let usage = null, usageScope = 'call';
 const tokens = (n) => (n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n));
 // Audio time: seconds → minutes → hours, whichever reads best.
 const clock = (ms) => { const s = ms / 1000; return s < 60 ? `${s.toFixed(1)} s` : s < 3600 ? `${(s / 60).toFixed(1)} min` : `${(s / 3600).toFixed(2)} h`; };
@@ -1279,6 +1418,12 @@ function renderUsage() {
   $('uCalls').textContent = String(llm.requests + stt.requests + tts.requests + judge.requests + embed.requests);
 }
 
+document.querySelectorAll('[data-scope]').forEach((b) => b.addEventListener('click', () => {
+  usageScope = b.dataset.scope;
+  document.querySelectorAll('[data-scope]').forEach((x) => x.classList.toggle('on', x === b));
+  renderUsage();
+}));
+
 // ── conversations: live, or a past one (vesperd's /api/calls) ─────────────
 const api = async (path) => { try { const r = await fetch(`${httpBase()}/api/${path}`, { cache: 'no-store' }); return r.ok ? await r.json() : null; } catch { return null; } };
 const lat = { live: null, total: null };
@@ -1288,7 +1433,7 @@ async function loadCalls() {
   const d = await api('calls');
   if (!d) return;
   calls = d.calls || []; lat.total = d.latency;
-  liveLatency();
+  if (view !== 'live') drawLat();
   drawCalls();
   if (tab === 'history' && (view === 'none' || !calls.some((c) => c.id === view))) show(calls[0] ? calls[0].id : 'none');
   renderMods();
@@ -1296,12 +1441,24 @@ async function loadCalls() {
 // Without timed turns: the providers' averages (ASR, LLM first token, first
 // audio); turn detection and the whole response need the turn's events.
 const averages = (l) => l ? { asr: l.stt && Math.round(l.stt.avg_ms), llm_first_token: l.llm && l.llm.first_byte_ms && Math.round(l.llm.first_byte_ms), first_audio: l.tts && l.tts.first_byte_ms && Math.round(l.tts.first_byte_ms) } : {};
-// The Usage page's latency: every call so far (providers' averages).
-function liveLatency() { drawLatency(averages(lat.total), []); $('latAside').textContent = 'all time · provider averages'; }
+// History's latency: the picked call's turns (the last one, and each turn's
+// response time), or every call's provider averages.
+let latScope = 'call';
+function drawLat() {
+  if (latScope === 'total' || !past) { drawLatency(averages(lat.total), []); $('latAside').textContent = 'all calls · provider averages'; return; }
+  const turns = past.record.latencies || [];
+  if (turns.length) { drawLatency(turns[turns.length - 1], turns.map((l) => l.response).filter((v) => v != null)); $('latAside').textContent = `last of ${turns.length} answered turn${turns.length === 1 ? '' : 's'} · you stopping → first sound`; }
+  else { drawLatency(averages(past.latency), []); $('latAside').textContent = 'turns not timed in this call · provider averages'; }
+}
+document.querySelectorAll('[data-lscope]').forEach((b) => b.addEventListener('click', () => {
+  latScope = b.dataset.lscope;
+  document.querySelectorAll('[data-lscope]').forEach((x) => x.classList.toggle('on', x === b));
+  drawLat(); renderMods();
+}));
 async function show(id) {
   view = id;
   if (id === 'none') { // History, with no saved call yet
-    past = null; callPlayer.hide(); evReset(null);
+    past = null; pastTl = null; callPlayer.hide(); evReset(null); drawLat();
     convo.innerHTML = '<div class="empty"><div class="big">No saved calls yet</div>A call is kept here once it ends.</div>';
     $('convoAside').textContent = '';
   } else if (id === 'live') {
@@ -1310,10 +1467,11 @@ async function show(id) {
     if (msgs.length) renderConvo(); else { convo.innerHTML = '<div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div>'; $('convoAside').textContent = ''; }
     if (!inCall && ev.call && ev.call !== 'live') evReset(null);
     evPoll();
-    liveLatency();
   } else {
     convo.innerHTML = '<div class="empty">Loading…</div>';
+    pastTl = null; callPlayer.setSplit([]);
     drawCalls();
+    const timeline = api(`calls/${id}/timeline`);
     const d = await api(`calls/${id}`);
     if (view !== id) return; // another was picked meanwhile
     if (!d) { convo.innerHTML = '<div class="empty"><div class="big">Not found</div>That call is no longer saved.</div>'; return; }
@@ -1321,6 +1479,13 @@ async function show(id) {
     renderPast();
     if (d.recording) callPlayer.load(`${httpBase()}${d.recording}`); else callPlayer.hide();
     evPast(id, d);
+    drawLat();
+    const t = await timeline;
+    if (view !== id || !t) return renderMods(), renderUsage();
+    const end = ((d.record.ended_at && d.record.started_at) ? (new Date(d.record.ended_at) - new Date(d.record.started_at)) : 0) || (callPlayer.duration || 0) * 1000;
+    pastTl = buildPast(t.events, end);
+    const mine = (e) => e.data.user ?? e.data.levels.indexOf(Math.max(...e.data.levels));
+    callPlayer.setSplit(t.events.filter((e) => e.type === 'voices_split').map((e) => ({ t: e.t, v: Math.max(0, ...e.data.levels.filter((_, i) => i !== mine(e))) })));
   }
   renderMods(); renderUsage();
 }
@@ -1350,25 +1515,20 @@ function drawCalls() {
 }
 $('callList').onclick = (e) => { const b = e.target.closest('[data-call]'); if (b) show(b.dataset.call); };
 
-// ── pages: Live (only the call in progress; cleared when it ends), History,
-// Usage, Your voice, VESPER's voice, Tools. The conversation and events cards
-// show the live call on Live and the picked call on History; usage shows that
-// call on History and all time on Usage. ──
-const PAGES = ['live', 'history', 'usage', 'voice', 'agentvoice', 'tools'];
+// ── pages: Live (only the call in progress; cleared when it ends), History
+// (a saved call: its conversation, pipeline, usage and latency), Voices,
+// Config. The conversation and pipeline cards move between Live and History. ──
+const PAGES = ['live', 'history', 'voices', 'config'];
 let tab = 'live';
 function setTab(t) {
   tab = t;
   for (const b of document.querySelectorAll('.tab')) b.setAttribute('aria-selected', String(b.dataset.tab === t));
   for (const p of PAGES) $('page-' + p).hidden = p !== t;
-  $('liveSide').append($('convoCard'), $('eventsCard')); $('usageCol').append($('usageCard'));
-  usageScope = t === 'history' ? 'call' : 'total';
-  $('usageAside').textContent = t === 'history' ? 'this conversation' : 'all time';
-  if (t === 'history') {
-    $('histMain').append($('convoCard'), $('eventsCard'), $('usageCard'));
-    show(calls.some((c) => c.id === view) ? view : calls[0] ? calls[0].id : 'none');
-    loadCalls();
-  } else if (t === 'live') show('live');
-  else { if (t === 'usage') { liveLatency(); renderMods(); loadCalls(); } renderUsage(); }
+  if (t !== 'live' && t !== 'history') return;
+  $('page-' + t).append($('convoCard'), $('pipeCard'));
+  $('listOpen').hidden = !(t === 'history' && $('page-history').classList.contains('nolist'));
+  $('pipeAside').textContent = t === 'history' ? 'the whole call · click to jump there' : 'same time axis as the voices';
+  if (t === 'history') { show(calls.some((c) => c.id === view) ? view : calls[0] ? calls[0].id : 'none'); loadCalls(); } else show('live');
 }
 document.querySelectorAll('.tab').forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
 // Arrow keys move between the pages (the tablist pattern).
@@ -1377,6 +1537,40 @@ $('tabLive').parentElement.addEventListener('keydown', (e) => {
   const next = PAGES[(PAGES.indexOf(tab) + (e.key === 'ArrowRight' ? 1 : PAGES.length - 1)) % PAGES.length];
   setTab(next); $('tab' + next[0].toUpperCase() + next.slice(1)).focus();
 });
+// History's list of conversations closes, giving the rest its room.
+function setList(open) { $('page-history').classList.toggle('nolist', !open); $('listOpen').hidden = open || tab !== 'history'; }
+$('listClose').onclick = () => setList(false);
+$('listOpen').onclick = () => setList(true);
+// The pipeline card: its timeline, or its events in plain words.
+document.querySelectorAll('[data-pview]').forEach((b) => (b.onclick = () => {
+  const events = b.dataset.pview === 'events';
+  document.querySelectorAll('[data-pview]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', String(x === b)); });
+  $('tlView').hidden = events; $('logView').hidden = !events;
+}));
+
+// ── Config: the config agent's chat (not connected yet) and the library ──
+function cfgSay(kind, text) {
+  const empty = $('cfgEmpty'); if (empty) empty.remove();
+  const m = document.createElement('div'); m.className = `msg ${kind}`;
+  m.innerHTML = `<div class="who2">${kind === 'you' ? 'You' : 'Config agent'}</div><div class="body"></div>`;
+  m.querySelector('.body').textContent = text;
+  $('cfgLog').append(m); $('cfgLog').scrollTop = $('cfgLog').scrollHeight;
+}
+$('cfgForm').onsubmit = (e) => {
+  e.preventDefault();
+  const text = $('cfgText').value.trim(); if (!text) return;
+  cfgSay('you', text); $('cfgText').value = '';
+  cfgSay('vesper', 'The config agent is not connected yet (coming soon), so nothing was changed.');
+};
+$('cfgText').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('cfgForm').requestSubmit(); } };
+document.querySelectorAll('.sug').forEach((b) => (b.onclick = () => { $('cfgText').value = b.textContent; $('cfgText').focus(); }));
+function setLib(open) { $('page-config').classList.toggle('nolib', !open); $('libToggle').classList.toggle('on', open); $('libToggle').setAttribute('aria-pressed', String(open)); }
+$('libToggle').onclick = () => setLib($('page-config').classList.contains('nolib'));
+$('libClose').onclick = () => setLib(false);
+document.querySelectorAll('[data-lib]').forEach((b) => (b.onclick = () => {
+  document.querySelectorAll('[data-lib]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', String(x === b)); });
+  document.querySelectorAll('[data-pane]').forEach((p) => (p.hidden = p.dataset.pane !== b.dataset.lib));
+}));
 // The live view starts empty again when a call ends (the call is in History).
 function resetLive() {
   for (const k in hist) hist[k].fill(0);
@@ -1468,11 +1662,11 @@ function byInput(groups) {
     + `<div class="gv">${ms(g.avg_ms)} <span class="gk">(${ms(g.p95_ms)})</span></div><div class="gk">${ktok(g.min_tokens)}–${ktok(g.max_tokens)}</div></div>`).join('') + '</div>';
 }
 function renderMods() {
-  const data = lat.total;
+  const data = latScope === 'total' ? lat.total : past && past.latency;
   const rows = MODULES.filter(([k]) => data && data[k]);
   $('mods').innerHTML = rows.length ? rows.map(([k, name, hue, cells, groups]) => `<div class="mod"><div class="name"><i style="background:${hue}"></i><div>${name}<small>${data[k].requests} call${data[k].requests === 1 ? '' : 's'}${groups ? '' : ` · p50 ${ms(data[k].p50_ms)}`}</small></div></div>`
     + cells(data[k]).map(([kk, v]) => `<div><div class="k">${kk}</div><div class="v">${v}</div></div>`).join('') + (groups ? byInput(data[k].by_input || []) : '') + '</div>').join('')
-    : '<div class="note">No provider calls recorded yet.</div>';
+    : `<div class="note">${latScope === 'total' ? 'No provider calls recorded yet.' : 'No provider calls recorded for this call.'}</div>`;
 }
 
 
@@ -1529,7 +1723,7 @@ function connect(delay = 0) {
   }, delay);
 }
 setControl(false);
-liveLatency(); renderMods();
+drawLat(); renderMods();
 connect();
 })();
 </script>
