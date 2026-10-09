@@ -32,6 +32,10 @@ pub trait VectorStore: Send + Sync + 'static {
     async fn update(&self, collection: &str, id: u64, payload: Value) -> anyhow::Result<()>;
     /// Every item of `collection` as `(id, payload)`, oldest first.
     async fn list(&self, collection: &str) -> anyhow::Result<Vec<(u64, Value)>>;
+    /// Items `ids`' vectors, as the store holds them (a quantising store
+    /// gives them back decoded: what its search scores against). Unknown
+    /// ids are left out.
+    async fn vectors(&self, collection: &str, ids: &[u64]) -> anyhow::Result<HashMap<u64, Vec<f32>>>;
 }
 
 /// Exact search over vectors held in memory.
@@ -74,6 +78,11 @@ impl VectorStore for MemoryStore {
             item.2 = payload;
         }
         Ok(())
+    }
+
+    async fn vectors(&self, collection: &str, ids: &[u64]) -> anyhow::Result<HashMap<u64, Vec<f32>>> {
+        let items = self.items.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(items.get(collection).into_iter().flatten().filter(|(id, _, _)| ids.contains(id)).map(|(id, v, _)| (*id, v.clone())).collect())
     }
 
     async fn list(&self, collection: &str) -> anyhow::Result<Vec<(u64, Value)>> {

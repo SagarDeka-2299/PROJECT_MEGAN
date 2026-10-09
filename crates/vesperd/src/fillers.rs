@@ -71,9 +71,6 @@ fn phrase_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn floats(v: &Value) -> Vec<f32> {
-    v.as_array().map(|a| a.iter().filter_map(Value::as_f64).map(|x| x as f32).collect()).unwrap_or_default()
-}
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -114,12 +111,12 @@ impl Fillers {
     /// Keep `pcm` (vector `v`) as an actual sound of `phrase`.
     async fn keep_actual(&self, phrase: u64, text: &str, source: &str, pcm: &[f32], v: &[f32]) -> anyhow::Result<()> {
         let ms = voiced_ms(pcm, RATE);
-        let id = self.store.insert(ACTUALS, v, json!({ "vector_type": "actual", "phrase_id": phrase, "text": text, "source": source, "ms": ms, "vector": v })).await?;
+        let id = self.store.insert(ACTUALS, v, json!({ "vector_type": "actual", "phrase_id": phrase, "text": text, "source": source, "ms": ms })).await?;
         self.longest.fetch_max(ms, Ordering::Relaxed);
         if let Some(dir) = &self.audio {
             std::fs::create_dir_all(dir)?;
             std::fs::write(dir.join(format!("{id}.wav")), vesper::audio::wav(pcm, RATE))?;
-            let p = json!({ "vector_type": "actual", "phrase_id": phrase, "text": text, "source": source, "ms": ms, "vector": v, "audio_url": format!("/voice/fillers/{id}.wav") });
+            let p = json!({ "vector_type": "actual", "phrase_id": phrase, "text": text, "source": source, "ms": ms, "audio_url": format!("/voice/fillers/{id}.wav") });
             self.store.update(ACTUALS, id, p).await?;
         }
         Ok(())
@@ -129,17 +126,18 @@ impl Fillers {
     async fn new_phrase(&self, text: &str, source: &str, pcm: &[f32], v: &[f32]) -> anyhow::Result<u64> {
         let phrase = phrase_id();
         self.keep_actual(phrase, text, source, pcm, v).await?;
-        self.store.insert(CENTROIDS, v, json!({ "vector_type": "centroid", "phrase_id": phrase, "text": text, "source": source, "bar": self.start, "moves": 1, "vector": v })).await?;
+        self.store.insert(CENTROIDS, v, json!({ "vector_type": "centroid", "phrase_id": phrase, "text": text, "source": source, "bar": self.start, "moves": 1 })).await?;
         info!(target: "fillers", %text, source, bar = self.start, "🫧 new filler phrase");
         Ok(phrase)
     }
 
     /// Move phrase `row`'s centroid toward `pull` and away from each of
     /// `push`, then fit its bar: every actual reaches it, no negative does
-    /// (that wins), within [`BARS`].
+    /// (that wins), within [`BARS`]. The stored vectors are the store's (in
+    /// turbovec: decoded from 4 bits, what its search scores against).
     async fn adjust(&self, (id, mut p): (u64, Value), pull: Option<&[f32]>, push: &[Vec<f32>], why: &str) -> anyhow::Result<()> {
         let phrase = p["phrase_id"].as_u64().unwrap_or_default();
-        let mut c = floats(&p["vector"]);
+        let mut c = self.store.vectors(CENTROIDS, &[id]).await?.remove(&id).ok_or_else(|| anyhow::anyhow!("filler phrase {phrase}: its centroid has no vector"))?;
         let mut moves = p["moves"].as_u64().unwrap_or(1);
         if let Some(a) = pull {
             moves += 1;
@@ -150,8 +148,10 @@ impl Fillers {
             c.iter_mut().zip(n).for_each(|(x, y)| *x -= PUSH * (y - *x));
         }
         let c = unit(c);
-        let actuals: Vec<Vec<f32>> = self.store.list(ACTUALS).await?.into_iter().filter(|(_, a)| a["phrase_id"].as_u64() == Some(phrase)).map(|(_, a)| floats(&a["vector"])).collect();
-        let negatives: Vec<Vec<f32>> = self.store.list(NEGATIVES).await?.into_iter().map(|(_, n)| floats(&n["vector"])).collect();
+        let actual_ids: Vec<u64> = self.store.list(ACTUALS).await?.into_iter().filter(|(_, a)| a["phrase_id"].as_u64() == Some(phrase)).map(|(id, _)| id).collect();
+        let actuals: Vec<Vec<f32>> = self.store.vectors(ACTUALS, &actual_ids).await?.into_values().collect();
+        let negative_ids: Vec<u64> = self.store.list(NEGATIVES).await?.into_iter().map(|(id, _)| id).collect();
+        let negatives: Vec<Vec<f32>> = self.store.vectors(NEGATIVES, &negative_ids).await?.into_values().collect();
         let was = p["bar"].as_f64().map_or(self.start, |b| b as f32);
         let loosest = actuals.iter().map(|a| dot(a, &c)).fold(1.0, f32::min);
         let mut bar = was.min(loosest).clamp(BARS.0, BARS.1);
@@ -160,7 +160,9 @@ impl Fillers {
             bar = (speech + GAP).clamp(BARS.0, BARS.1);
         }
         let outside = actuals.iter().filter(|a| dot(a, &c) < bar).count();
-        p["vector"] = json!(c);
+        if let Some(o) = p.as_object_mut() {
+            o.remove("vector"); // vectors live in the store's index only
+        }
         p["bar"] = json!(bar);
         p["moves"] = json!(moves);
         // The store indexes the centroid's vector: replace the row.
@@ -226,10 +228,12 @@ impl FillerBank for Fillers {
             return Ok(true);
         }
         // Real speech: kept as such; every centroid it got into moves off it.
-        self.store.insert(NEGATIVES, &v, json!({ "vector_type": "negative", "said": said, "matched_phrase": matched.id, "vector": v })).await?;
-        for (id, p) in self.store.list(CENTROIDS).await? {
+        self.store.insert(NEGATIVES, &v, json!({ "vector_type": "negative", "said": said, "matched_phrase": matched.id })).await?;
+        let centroids = self.store.list(CENTROIDS).await?;
+        let vectors = self.store.vectors(CENTROIDS, &centroids.iter().map(|(id, _)| *id).collect::<Vec<_>>()).await?;
+        for (id, p) in centroids {
             let bar = p["bar"].as_f64().unwrap_or(1.0) as f32;
-            if dot(&floats(&p["vector"]), &v) >= bar {
+            if vectors.get(&id).is_some_and(|c| dot(c, &v) >= bar) {
                 self.adjust((id, p), None, std::slice::from_ref(&v), "real speech got in").await?;
             }
         }
@@ -373,14 +377,21 @@ mod tests {
     }
 
     async fn bank() -> (Fillers, Arc<dyn VectorStore>) {
-        let store: Arc<dyn VectorStore> = Arc::new(vesper::traits::MemoryStore::default());
+        // The real store: vectors in turbovec (4-bit), learning on them decoded.
+        let path = std::env::temp_dir().join(format!("vesper-fillers-test-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.with_extension("tvim"));
+        let store = vesper_store::Store::open(&path).unwrap().scoped("test");
         let mut bank = Fillers::new(store.clone(), 0.8).unwrap();
         bank.audio = None; // not the user's data dir
         (bank, store)
     }
 
-    async fn centroid(store: &Arc<dyn VectorStore>, text: &str) -> Value {
-        store.list(CENTROIDS).await.unwrap().into_iter().find(|(_, p)| p["text"] == text).unwrap().1
+    /// Phrase `text`'s centroid: its payload and its vector (as the store holds it).
+    async fn centroid(store: &Arc<dyn VectorStore>, text: &str) -> (Value, Vec<f32>) {
+        let (id, p) = store.list(CENTROIDS).await.unwrap().into_iter().find(|(_, p)| p["text"] == text).unwrap();
+        assert!(p.get("vector").is_none(), "no vector in the payload");
+        (p, store.vectors(CENTROIDS, &[id]).await.unwrap().remove(&id).unwrap())
     }
 
     #[tokio::test]
@@ -397,9 +408,9 @@ mod tests {
         // phrase; every actual reaches the bar.
         let (id, _) = bank.phrases().await.unwrap().remove(0);
         bank.learn(&okay2, "ok", Some(id)).await.unwrap();
-        let c = centroid(&store, "Okay.").await;
+        let (c, cv) = centroid(&store, "Okay.").await;
         assert_eq!((store.list(CENTROIDS).await.unwrap().len(), store.list(ACTUALS).await.unwrap().len()), (1, 2), "one phrase, two actual sounds");
-        let (cv, bar) = (floats(&c["vector"]), c["bar"].as_f64().unwrap() as f32);
+        let bar = c["bar"].as_f64().unwrap() as f32;
         assert!((BARS.0..=BARS.1).contains(&bar));
         for a in [&okay, &okay2] {
             let v = bank.vector_of(a).await.unwrap();
@@ -410,9 +421,9 @@ mod tests {
         let m = FillerMatch { id: c["phrase_id"].as_u64().unwrap(), text: "Okay.".into(), score: 0.95 };
         assert!(!bank.confirm(&m, &speech, "what time is it").await.unwrap());
         assert_eq!(store.list(NEGATIVES).await.unwrap().len(), 1);
-        let c = centroid(&store, "Okay.").await;
+        let (c, cv) = centroid(&store, "Okay.").await;
         let v = bank.vector_of(&speech).await.unwrap();
-        assert!(dot(&v, &floats(&c["vector"])) < c["bar"].as_f64().unwrap() as f32 || c["bar"].as_f64().unwrap() as f32 == BARS.1, "real speech is kept out");
+        assert!(dot(&v, &cv) < c["bar"].as_f64().unwrap() as f32 || c["bar"].as_f64().unwrap() as f32 == BARS.1, "real speech is kept out");
 
         // Removing the phrase removes it all.
         assert_eq!(list(&store).await.unwrap()[0]["sounds"], 2);
