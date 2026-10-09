@@ -55,15 +55,10 @@ pub struct TurnRecord {
     pub interrupted: bool,
 }
 
-/// Told the conversation-so-far prompt (no current turn) when it changes.
-pub type ChangeHook = Arc<dyn Fn(ChatPrompt) + Send + Sync>;
-
 enum Msg {
     Commit(TurnRecord),
     /// Where compaction is reported (the session's events).
     Attach(crate::events::Events),
-    /// Told the history prompt whenever it changes (and once now).
-    OnChange(ChangeHook),
     /// `user: None` composes the history only (no current turn).
     Compose { user: Option<String>, reply: oneshot::Sender<ChatPrompt> },
 }
@@ -78,7 +73,6 @@ struct Engine {
     /// In-flight compaction: resolves to (turns folded, summary result).
     compacting: Option<JoinHandle<(usize, anyhow::Result<String>)>>,
     events: Option<crate::events::Events>,
-    on_change: Option<ChangeHook>,
 }
 
 fn render(t: &TurnRecord) -> Vec<String> {
@@ -142,14 +136,6 @@ impl Engine {
         self.emit(crate::events::SessionEvent::CompactionStarted { turns: n });
     }
 
-    /// The history prompt changed: tell the hook (it warms the LLM's prompt
-    /// cache for the next request).
-    async fn changed(&self) {
-        if let Some(hook) = &self.on_change {
-            hook(self.compose(None).await);
-        }
-    }
-
     fn emit(&self, ev: crate::events::SessionEvent) {
         if let Some(events) = &self.events {
             events.emit(ev);
@@ -180,13 +166,8 @@ impl Engine {
                     Some(Msg::Commit(turn)) => {
                         self.working.push_back(turn);
                         self.maybe_compact();
-                        self.changed().await; // the old context until compaction is done
                     }
                     Some(Msg::Attach(events)) => self.events = Some(events),
-                    Some(Msg::OnChange(hook)) => {
-                        self.on_change = Some(hook);
-                        self.changed().await;
-                    }
                     Some(Msg::Compose { user, reply }) => {
                         let _ = reply.send(self.compose(user.as_deref()).await);
                     }
@@ -195,13 +176,7 @@ impl Engine {
                 done = async { self.compacting.as_mut().unwrap().await }, if self.compacting.is_some() => {
                     self.compacting = None;
                     match done {
-                        Ok((n, r)) => {
-                            let ok = r.is_ok();
-                            self.compacted(n, r);
-                            if ok {
-                                self.changed().await; // the compacted context, warmed while the reply may still be playing
-                            }
-                        }
+                        Ok((n, r)) => self.compacted(n, r),
                         Err(e) => warn!(target: "context", "summarizer task failed: {e}"),
                     }
                 }
@@ -226,7 +201,6 @@ impl std::fmt::Debug for Msg {
         f.write_str(match self {
             Msg::Commit(_) => "Commit",
             Msg::Attach(_) => "Attach",
-            Msg::OnChange(_) => "OnChange",
             Msg::Compose { .. } => "Compose",
         })
     }
@@ -270,7 +244,6 @@ impl ContextEngine {
             summarizer,
             compacting: None,
             events: None,
-            on_change: None,
         };
         tokio::spawn(actor.run(rx));
         Ok(Self { tx })
@@ -280,14 +253,6 @@ impl ContextEngine {
     pub fn attach(&self, events: crate::events::Events) {
         if self.tx.try_send(Msg::Attach(events)).is_err() {
             warn!(target: "context", "attach dropped — actor is busy or gone");
-        }
-    }
-
-    /// Call `hook` with the history prompt now and whenever it changes (a
-    /// turn settled, a compaction done).
-    pub fn on_change(&self, hook: ChangeHook) {
-        if self.tx.try_send(Msg::OnChange(hook)).is_err() {
-            warn!(target: "context", "on_change dropped — actor is busy or gone");
         }
     }
 
@@ -379,9 +344,6 @@ mod tests {
         let h = ContextEngine::spawn_with(cfg, Arc::new(Concat), Vec::new()).unwrap();
         let (events, mut rx) = crate::events::Events::channel(16);
         h.attach(events);
-        let changes: Arc<std::sync::Mutex<Vec<usize>>> = Arc::default();
-        let log = changes.clone();
-        h.on_change(Arc::new(move |p: ChatPrompt| log.lock().unwrap().push(p.messages.len())));
         for i in 0..5 {
             h.commit(turn(i)).await;
         }
@@ -392,9 +354,6 @@ mod tests {
             seen.push(format!("{ev:?}"));
         }
         assert_eq!(seen, ["CompactionStarted { turns: 2 }", "CompactionDone { turns: 2, ok: true }"], "compaction reported");
-        // Told at the start, after each turn (the old context while compaction
-        // runs), and once more with the compacted context.
-        assert_eq!(*changes.lock().unwrap(), [0, 2, 4, 6, 8, 10, 6], "history prompt sizes as it changed");
         assert!(p.system.contains("[4 lines]"), "summary missing: {}", p.system);
         assert!(p.system.contains("question 0"), "recall missing");
         assert!(!p.messages.iter().any(|m| m.content == "answer 0"), "compacted turn still verbatim");

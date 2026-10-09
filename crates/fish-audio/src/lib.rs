@@ -252,9 +252,8 @@ impl SpeechSynth for FishTts {
         }
         let url = format!("{}/tts/live", self.base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1));
         let request = json_to_msgpack(&self.request(""));
-        let (http, base, model, at) = (self.http.clone(), self.base.clone(), self.model.clone(), url.clone());
-        let new_trace: live::Tracer = std::sync::Arc::new(move || http.session(Task::Tts, "fish", &base, &model).opened("text/uri-list", at.as_bytes()));
-        let session = live::open(&url, &self.api_key, &self.model, request, self.sample_rate, out, new_trace).await?;
+        let trace = self.http.session(Task::Tts, "fish", &self.base, &self.model).opened("text/uri-list", url.as_bytes());
+        let session = live::open(&url, &self.api_key, &self.model, request, self.sample_rate, out, trace).await?;
         Ok(Some(Box::new(session)))
     }
 

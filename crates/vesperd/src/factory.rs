@@ -16,9 +16,6 @@ pub struct Built {
     pub backends: Backends,
     /// The engine context summaries run on.
     pub summarizer: Arc<dyn ThinkingEngine>,
-    /// Local models loaded for the call: `(module, what, ms)`, reported once
-    /// the session is up (the timeline shows them before the call).
-    pub prepared: Vec<(&'static str, String, u64)>,
 }
 
 /// Build every backend (no network I/O happens here).
@@ -51,8 +48,6 @@ pub fn build(cfg: &AppConfig, http: &Http, vectors: Option<&Arc<vesper_store::St
         None => (None, None),
     };
     let store = vectors.map(|s| s.scoped(USER));
-    let mut prepared = Vec::new();
-    let started = std::time::Instant::now();
     let fillers: Option<Arc<dyn vesper::traits::FillerBank>> = match &store {
         Some(store) if cfg.fillers.enabled => crate::fillers::Fillers::new(store.clone(), cfg.fillers.threshold)
             .map(|f| Arc::new(f) as _)
@@ -60,18 +55,7 @@ pub fn build(cfg: &AppConfig, http: &Http, vectors: Option<&Arc<vesper_store::St
             .ok(),
         _ => None,
     };
-    if fillers.is_some() {
-        prepared.push(("filler", "filler sound embedder (local model) loaded + warmed up".to_string(), started.elapsed().as_millis() as u64));
-    }
-    let started = std::time::Instant::now();
-    let vad = build_vad(cfg)?;
-    let what = match gate(cfg) {
-        Some(g) if g.split => "voice gate (CAM++) + voice splitter (local models) loaded + warmed up",
-        Some(_) => "voice gate (CAM++, local model) loaded + warmed up",
-        None => "VAD (local model) loaded + warmed up",
-    };
-    prepared.push(("vad", what.to_string(), started.elapsed().as_millis() as u64));
-    Ok(Built { summarizer, prepared, backends: Backends { vad, stt, llm, tts, turn_judge, embedder, answer_check, store, fillers } })
+    Ok(Built { summarizer, backends: Backends { vad: build_vad(cfg)?, stt, llm, tts, turn_judge, embedder, answer_check, store, fillers } })
 }
 
 /// Primary then fallbacks as `(provider, model, voice override)`.

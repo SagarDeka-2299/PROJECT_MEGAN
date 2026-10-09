@@ -96,7 +96,6 @@ impl VoiceGate {
     pub fn new(cfg: &GateConfig) -> anyhow::Result<Self> {
         let mut model = CamPlus::new(&cfg.model, cfg.num_threads as usize)?;
         let voiceprint = voiceprint::load(&vesper::model_path::expand_tilde(cfg.voiceprint.trim()), &mut model)?;
-        model.embed(&[0.01; WINDOW], f32::NEG_INFINITY, 0)?; // the first run is the slow one: not on a live hop
         #[cfg(feature = "split")]
         let splitter = match cfg.split.then(|| split::Splitter::new(4)) {
             Some(Ok(s)) => Some(Mutex::new(s)),

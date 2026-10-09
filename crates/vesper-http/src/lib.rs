@@ -298,10 +298,6 @@ fn sse_lines(buf: &mut Vec<u8>, chunk: &[u8], span: &mut Span, audio: Option<Aud
 pub fn usage_of(json: &serde_json::Value) -> Usage {
     let u = &json["usage"];
     let n = |keys: &[&str]| keys.iter().find_map(|k| u[k].as_u64());
-    // Prompt tokens served from the provider's prompt cache (OpenAI / OpenRouter shape).
-    if let (Some(cached), Some(prompt)) = (u["prompt_tokens_details"]["cached_tokens"].as_u64(), n(&["prompt_tokens"])) {
-        tracing::info!(target: "llm", prompt, cached, "🧊 prompt cache: {cached} of {prompt} prompt tokens");
-    }
     Usage {
         input_tokens: n(&["prompt_tokens", "input_tokens"]),
         output_tokens: n(&["completion_tokens", "output_tokens"]),

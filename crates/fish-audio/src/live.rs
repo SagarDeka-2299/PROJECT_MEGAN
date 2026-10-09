@@ -24,24 +24,8 @@ pub struct FishLive {
     sink: SplitSink<Socket, Message>,
     /// Reads the audio until `finish`; its result is the session's.
     reader: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
-    /// The current reply's record (from its first text) and the text sent in it.
-    reply: Arc<Mutex<Option<(Session, String)>>>,
-    /// A new record, for each reply over the connection.
-    new_trace: Tracer,
-}
-
-/// Makes the record of one reply over a live connection.
-pub(crate) type Tracer = Arc<dyn Fn() -> Session + Send + Sync>;
-
-/// Close a reply's record: the characters it sent, and how it ended.
-fn close_record(rec: Option<(Session, String)>, result: Result<(), &anyhow::Error>) {
-    if let Some((mut trace, said)) = rec {
-        trace.usage(Usage { chars: Some(said.chars().count() as u64), ..Usage::default() });
-        match result {
-            Ok(()) => trace.finish(Ok(said.as_bytes())),
-            Err(e) => trace.finish(Err(e)),
-        }
-    }
+    /// The text sent, for the trace.
+    said: Arc<Mutex<String>>,
 }
 
 impl Drop for FishLive {
@@ -74,15 +58,15 @@ fn field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
 
 /// Open a live session: connect, send `start` (`request`: the voice and
 /// format), and read its audio into `out` until it finishes.
-pub(crate) async fn open(url: &str, key: &str, model: &str, request: Value, rate: u32, out: mpsc::Sender<Voiced>, new_trace: Tracer) -> anyhow::Result<FishLive> {
+pub(crate) async fn open(url: &str, key: &str, model: &str, request: Value, rate: u32, out: mpsc::Sender<Voiced>, mut trace: Session) -> anyhow::Result<FishLive> {
     let mut req = url.into_client_request()?;
     req.headers_mut().insert("Authorization", format!("Bearer {key}").parse()?);
     req.headers_mut().insert("model", model.parse()?);
     let (ws, _) = tokio_tungstenite::connect_async(req).await.map_err(|e| transient(anyhow::anyhow!("live TTS connect: {e}")))?;
     let (mut sink, mut stream) = ws.split();
     sink.send(Message::binary(pack(vec![("event", "start".into()), ("request", request)]))).await?;
-    let reply: Arc<Mutex<Option<(Session, String)>>> = Arc::default();
-    let rec = reply.clone();
+    let said: Arc<Mutex<String>> = Arc::default();
+    let text = said.clone();
     let reader = tokio::spawn(async move {
         let mut odd: Option<u8> = None; // a sample split across two events
         let result = loop {
@@ -100,34 +84,31 @@ pub(crate) async fn open(url: &str, key: &str, model: &str, request: Value, rate
                     if pcm.len() % 2 == 1 {
                         odd = pcm.pop();
                     }
-                    if let Some((trace, _)) = rec.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-                        trace.message(&msg);
-                        trace.audio_out(&pcm, rate);
-                    }
+                    trace.message(&msg);
+                    trace.audio_out(&pcm, rate);
                     if out.send(Voiced { pcm: i16_bytes_to_f32(&pcm), words: Vec::new() }).await.is_err() {
                         break Ok(()); // nobody listens any more (barge-in)
                     }
                 }
                 "finish" => {
-                    if let Some((trace, _)) = rec.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-                        trace.message(&msg);
-                    }
+                    trace.message(&msg);
                     break match field(&v, "reason").and_then(Value::as_str) {
                         Some("error") => Err(anyhow::anyhow!("live TTS finished with an error")),
                         _ => Ok(()),
                     };
                 }
-                _ => {
-                    if let Some((trace, _)) = rec.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-                        trace.message(&msg);
-                    }
-                }
+                _ => trace.message(&msg),
             }
         };
-        close_record(rec.lock().unwrap_or_else(|p| p.into_inner()).take(), result.as_ref().map(|_| ()));
+        let said = text.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        trace.usage(Usage { chars: Some(said.chars().count() as u64), ..Usage::default() });
+        match &result {
+            Ok(()) => trace.finish(Ok(said.as_bytes())),
+            Err(e) => trace.finish(Err(e)),
+        }
         result
     });
-    Ok(FishLive { sink, reader: Some(reader), reply, new_trace })
+    Ok(FishLive { sink, reader: Some(reader), said })
 }
 
 #[async_trait]
@@ -137,9 +118,7 @@ impl LiveSpeech for FishLive {
             return Ok(());
         }
         self.sink.send(Message::binary(pack(vec![("event", "text".into()), ("text", text.into())]))).await?;
-        // A reply's record starts with its first text (not when the connection opened).
-        let mut reply = self.reply.lock().unwrap_or_else(|p| p.into_inner());
-        reply.get_or_insert_with(|| ((self.new_trace)(), String::new())).1.push_str(text);
+        self.said.lock().unwrap_or_else(|p| p.into_inner()).push_str(text);
         Ok(())
     }
 

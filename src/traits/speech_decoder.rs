@@ -40,23 +40,6 @@ pub trait SpeechDecoder: Send + Sync + 'static {
     fn hearing(&self) -> Option<tokio::sync::watch::Receiver<String>> {
         None
     }
-
-    /// A provider with a live connection: what happens to it, from the
-    /// start (taken once; `None`: no live connection).
-    fn links(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Link>> {
-        None
-    }
-}
-
-/// What happened to a live connection (see [`SpeechDecoder::links`]).
-#[derive(Debug, Clone, PartialEq)]
-pub enum Link {
-    /// It opened (again), after trying this long.
-    Open(std::time::Duration),
-    /// Opening it failed after this long (it is tried again).
-    Failed(std::time::Duration, String),
-    /// The open connection was lost (a new one is being opened).
-    Lost(String),
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────

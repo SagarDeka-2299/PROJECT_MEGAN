@@ -131,8 +131,8 @@ fn enroll(backbone: &Backbone, cmd: impl FnOnce(crate::backbone::Reply) -> Cmd) 
 /// A call's events for the pipeline timeline, `{t, type, data}` in time
 /// order, all on the call's clock (the recording's). The per-frame ones
 /// become spans: speech (`vad_segment`) and audio sent to the speaker
-/// (`playback_segment`), each `{end, lag}`; everything else goes as it came
-/// (as the live view gets it). Speech and split hops are placed where their
+/// (`playback_segment`), each `{end, lag}`; streaming words become the moment
+/// they start (`hearing_start`). Speech and split hops are placed where their
 /// audio is (`MicStarted` + `audio_ms`), not when the VAD decided; `lag` is
 /// how much later it decided. Tokens are left out.
 fn timeline(rows: &[serde_json::Value]) -> Vec<serde_json::Value> {
@@ -142,7 +142,7 @@ fn timeline(rows: &[serde_json::Value]) -> Vec<serde_json::Value> {
     // (start, end, lag at the start)
     type Run = Option<(i64, i64, i64)>;
     let (mut speech, mut play): (Run, Run) = (None, None);
-    let mut mic = None::<i64>;
+    let (mut hearing, mut mic) = (false, None::<i64>);
     let span = |out: &mut Vec<serde_json::Value>, kind: &str, s: Option<(i64, i64, i64)>| {
         if let Some((a, b, lag)) = s {
             out.push(serde_json::json!({ "t": a, "type": kind, "data": { "end": b + FRAME_MS, "lag": lag } }));
@@ -173,6 +173,13 @@ fn timeline(rows: &[serde_json::Value]) -> Vec<serde_json::Value> {
                 out.push(serde_json::json!({ "t": at, "type": ty, "data": d }));
             }
             "vad_frame" | "assistant_token" | "llm_token_count" => {}
+            "user_hearing" => {
+                let now = data.as_str().is_some_and(|s| !s.is_empty());
+                if now && !hearing {
+                    out.push(serde_json::json!({ "t": t, "type": "hearing_start", "data": null }));
+                }
+                hearing = now;
+            }
             _ => out.push(serde_json::json!({ "t": t, "type": ty, "data": data })),
         }
     }
@@ -287,7 +294,7 @@ mod tests {
             row(1_200, serde_json::json!({ "type": "playback_queued", "data": { "bytes": 640, "total_so_far": 640, "level": 0.1 } })),
         ];
         let got: Vec<(i64, String)> = timeline(&rows).iter().map(|e| (e["t"].as_i64().unwrap(), e["type"].as_str().unwrap().to_string())).collect();
-        let want = [(100, "vad_segment"), (150, "user_hearing"), (170, "user_hearing"), (1_000, "vad_segment"), (1_100, "user_transcript"), (1_200, "playback_segment")];
+        let want = [(100, "vad_segment"), (150, "hearing_start"), (1_000, "vad_segment"), (1_100, "user_transcript"), (1_200, "playback_segment")];
         assert_eq!(got, want.map(|(t, k)| (t, k.to_string())));
         assert_eq!(timeline(&rows)[0]["data"]["end"], 160, "the first span ends a frame after its last frame");
     }

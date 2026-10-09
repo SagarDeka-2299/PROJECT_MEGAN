@@ -51,26 +51,6 @@ struct ChatRequest<'a> {
     stream: bool,
     stream_options: StreamOptions,
     temperature: f32,
-    /// OpenRouter's sticky-routing key: every request of a call reaches the
-    /// same provider, so its prompt cache (warmed ahead) is reused.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session_id: Option<&'a str>,
-    #[serde(flatten)]
-    extra: &'a Extra,
-}
-
-/// A warm-up: the same request, cut to one token and not streamed.
-#[derive(Serialize)]
-struct WarmRequest<'a> {
-    model: &'a str,
-    messages: Vec<Msg<'a>>,
-    stream: bool,
-    max_tokens: u32,
-    temperature: f32,
-    /// OpenRouter's sticky-routing key: every request of a call reaches the
-    /// same provider, so its prompt cache (warmed ahead) is reused.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session_id: Option<&'a str>,
     #[serde(flatten)]
     extra: &'a Extra,
 }
@@ -97,8 +77,6 @@ pub struct OpenAiLlm {
     endpoint: Endpoint,
     temperature: f32,
     extra: Extra,
-    /// One per call, sent to OpenRouter only (other APIs may reject the field).
-    session_id: Option<String>,
 }
 
 impl OpenAiLlm {
@@ -107,10 +85,6 @@ impl OpenAiLlm {
             endpoint: Endpoint::new("LLM", &cfg.base_url, &cfg.api_key, &cfg.model, http)?,
             temperature: cfg.temperature,
             extra: cfg.extra.clone(),
-            session_id: cfg.base_url.contains("openrouter.ai").then(|| {
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-                format!("vesper-{:x}-{:x}", now.as_millis(), now.subsec_nanos() ^ std::process::id())
-            }),
         })
     }
 }
@@ -118,8 +92,12 @@ impl OpenAiLlm {
 #[async_trait]
 impl ThinkingEngine for OpenAiLlm {
     async fn generate(&self, prompt: &ChatPrompt) -> anyhow::Result<TokenStream> {
-        let messages = messages(prompt);
-        let body = ChatRequest { model: &self.endpoint.model, messages, stream: true, stream_options: StreamOptions { include_usage: true }, temperature: self.temperature, session_id: self.session_id.as_deref(), extra: &self.extra };
+        let mut messages = Vec::with_capacity(prompt.messages.len() + 1);
+        if !prompt.system.is_empty() {
+            messages.push(Msg { role: "system", content: &prompt.system });
+        }
+        messages.extend(prompt.messages.iter().map(|m| Msg { role: m.role.as_str(), content: &m.content }));
+        let body = ChatRequest { model: &self.endpoint.model, messages, stream: true, stream_options: StreamOptions { include_usage: true }, temperature: self.temperature, extra: &self.extra };
         // Ask for the usage in the final chunk (the transport records it).
         let chunks = self.endpoint.call(Task::Llm, "LLM", "chat/completions").json(&body)?.stream().await?;
         let mut lines = SseLines::default();
@@ -131,25 +109,6 @@ impl ThinkingEngine for OpenAiLlm {
             });
         Ok(Box::pin(tokens))
     }
-
-    /// Providers with automatic prefix caching (OpenAI, DeepSeek, … — via
-    /// OpenRouter, which routes the next request to the same provider) keep
-    /// this prompt's prefix for the real request.
-    async fn warm(&self, prompt: &ChatPrompt) -> anyhow::Result<()> {
-        let body = WarmRequest { model: &self.endpoint.model, messages: messages(prompt), stream: false, max_tokens: 1, temperature: self.temperature, session_id: self.session_id.as_deref(), extra: &self.extra };
-        self.endpoint.call(Task::Warm, "LLM warm-up", "chat/completions").json(&body)?.send().await?;
-        Ok(())
-    }
-}
-
-/// `prompt` as chat messages: the system block first, then the turns.
-fn messages(prompt: &ChatPrompt) -> Vec<Msg<'_>> {
-    let mut out = Vec::with_capacity(prompt.messages.len() + 1);
-    if !prompt.system.is_empty() {
-        out.push(Msg { role: "system", content: &prompt.system });
-    }
-    out.extend(prompt.messages.iter().map(|m| Msg { role: m.role.as_str(), content: &m.content }));
-    out
 }
 
 /// Incremental SSE `data:` parser. Buffers raw bytes and only decodes complete

@@ -94,7 +94,7 @@ impl SileroVad {
             "✅ Silero VAD ready (v6.2.1 ONNX bundled, ~2.22 MiB)"
         );
 
-        let vad = Self {
+        Ok(Self {
             inner: Arc::new(Mutex::new(SileroState {
                 session,
                 state,
@@ -106,15 +106,7 @@ impl SileroVad {
             threshold: cfg.threshold,
             frame_samples,
             context_size,
-        };
-        // The first run is the slow one: done now, not on the call's first frame.
-        {
-            let mut state = vad.inner.lock().unwrap_or_else(|p| p.into_inner());
-            state.buffer.resize(frame_samples, 0.0);
-            state.infer(frame_samples, context_size)?;
-        }
-        vad.reset();
-        Ok(vad)
+        })
     }
 
     /// Reset LSTM state + context tail. Call between unrelated audio sessions

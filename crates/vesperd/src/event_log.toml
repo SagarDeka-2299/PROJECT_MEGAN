@@ -186,12 +186,6 @@ text = "Your microphone's audio started arriving"
 text = "Sentence {{ data.sentence_idx }}'s words start going to the voice as the LLM writes them"
 quiet = true
 
-["event.prepared"]
-text = "{% if data.ok %}Ready: {{ data.what }} ({{ data.ms }} ms){% else %}Not ready: {{ data.what }} failed after {{ data.ms }} ms{% endif %}"
-
-["event.disconnected"]
-text = "Disconnected: {{ data.what }} (opening a new one)"
-
 ["event.turn_judging"]
 text = "Asking system 1 whether your turn is over"
 

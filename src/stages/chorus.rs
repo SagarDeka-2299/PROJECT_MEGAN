@@ -209,7 +209,7 @@ async fn synth_turn(
         let (result, played) = tokio::join!(synth, play);
         let Some((samples, cached, pieces)) = played else { return }; // Echo is gone
         if samples > 0 {
-            ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: idx, samples, cached, ago_ms: 0 });
+            ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: idx, samples, cached });
         }
         match result {
             // The sentence stays in the ledger as unspoken — never silently lost.
@@ -391,7 +391,7 @@ async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Tts, run: u64, sentences: &
     let why = match result {
         Ok(()) if !open && unsent.is_empty() => {
             if samples > 0 {
-                ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: *idx, samples, cached: false, ago_ms: 0 });
+                ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: *idx, samples, cached: false });
             }
             return Live::Done;
         }

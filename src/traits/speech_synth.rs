@@ -77,7 +77,6 @@ pub trait LiveSpeech: Send {
     /// No more text: the rest of the audio follows, then the stream closes.
     /// An error: the session failed (some of the text may be unvoiced).
     async fn finish(self: Box<Self>) -> anyhow::Result<()>;
-
 }
 
 /// One streamed piece of a sentence's speech.
