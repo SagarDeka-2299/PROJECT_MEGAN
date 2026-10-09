@@ -303,7 +303,6 @@ impl Bus {
             on_air: self.on_air.clone(),
             check: self.check.clone(),
             fillers: self.fillers.clone(),
-            voice: self.tts.clone(),
         }
     }
 

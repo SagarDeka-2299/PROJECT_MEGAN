@@ -69,9 +69,6 @@ pub struct ScribeIo {
     /// The answer being delivered, and system 1 to weigh it when paused.
     pub on_air: OnAir,
     pub check: Arc<Check>,
-    /// The voice: its live connection is checked (reopened if closed) while
-    /// system 1 decides, so the reply finds it open.
-    pub voice: Arc<crate::resilience::Tts>,
 }
 
 pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<Stt>, judge: Judge, context: ContextEngine) {
@@ -523,7 +520,6 @@ mod tests {
             fillers: None,
             on_air: Arc::default(),
             check: Arc::new(crate::resilience::Check::new(None)),
-            voice: Arc::new(crate::resilience::Tts::new(Vec::new(), &ctx.spec, ctx.events.clone())),
         };
         let slot = io.slot.clone();
         let stt = Arc::new(Stt::new(vec![Arc::new(asr)], &spec, events));
@@ -654,7 +650,6 @@ mod tests {
             fillers: None,
             on_air: Arc::default(),
             check: Arc::new(crate::resilience::Check::new(None)),
-            voice: Arc::new(crate::resilience::Tts::new(Vec::new(), &ctx.spec, ctx.events.clone())),
         };
         let slot = io.slot.clone();
         let stt = Arc::new(Stt::new(vec![Arc::new(Fixed(Some("tell me what you need, done")))], &spec, events));
@@ -688,7 +683,6 @@ mod tests {
             fillers: None,
             on_air: Arc::default(),
             check: Arc::new(crate::resilience::Check::new(None)),
-            voice: Arc::new(crate::resilience::Tts::new(Vec::new(), &ctx.spec, ctx.events.clone())),
         };
         let slot = io.slot.clone();
         let stt = Arc::new(Stt::new(vec![Arc::new(Fixed(Some("okay")))], &spec, events));
@@ -739,7 +733,6 @@ mod tests {
             fillers: Some(Arc::new(NoFiller)),
             on_air: Arc::default(),
             check: Arc::new(crate::resilience::Check::new(None)),
-            voice: Arc::new(crate::resilience::Tts::new(Vec::new(), &ctx.spec, ctx.events.clone())),
         };
         let slot = io.slot.clone();
         let stt = Arc::new(Stt::new(vec![Arc::new(Fixed(Some("what time is it")))], &spec, events));
