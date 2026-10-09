@@ -95,10 +95,6 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
     // Mic samples the VAD has returned so far: the audio time of what comes next.
     let mut heard: u64 = 0;
     let mut mic_started = false;
-    // When the agent was last audible: speech the VAD reports up to its lag
-    // later may have begun over the agent (and may be a filler).
-    let mut audible_at: Option<Instant> = None;
-    let over_grace = Duration::from_millis(u64::from(vad.lag_ms()) + 150);
     let ms_of = |samples: u64| samples * 1000 / u64::from(spec.input_sample_rate_hz.max(1));
     // A sound over the assistant being checked against the fillers before it
     // is paused: where it starts in `speech`.
@@ -144,9 +140,6 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                 }
                 // The audio Pulse works on, with the VAD's verdicts (the voice gate's a hop at a time).
                 vad.assistant_speaking(ctx.halt.is_turn_active());
-                if ctx.halt.is_audible() {
-                    audible_at = Some(Instant::now());
-                }
                 let pieces = match vad.filter(&chunk).await {
                     Ok(v) => {
                         vad_failures = 0;
@@ -181,9 +174,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         // with a filler bank and the agent speaking, it may still
                         // turn out to be a filler.
                         if spec.resume_after_noise {
-                            // Over the agent, or a new sound reported just after it went quiet.
-                            let over_agent = ctx.halt.is_audible() || (!talking && audible_at.is_some_and(|t| t.elapsed() < over_grace));
-                            if probe.is_none() && io.fillers.is_some() && over_agent && !ctx.halt.is_held() {
+                            if probe.is_none() && io.fillers.is_some() && ctx.halt.is_audible() && !ctx.halt.is_held() {
                                 probe = Some(speech.len());
                             }
                             if probe.is_none() {
@@ -236,10 +227,8 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         preroll.drain(..extra);
                     } else {
                         // The sound over the agent ended: a filler keeps it talking.
-                        // It began over the agent, so it is checked even if the
-                        // answer played out meanwhile ("okay" at its very end).
                         if let Some(from) = probe.take() {
-                            if !ctx.halt.is_held() {
+                            if ctx.halt.is_turn_active() && !ctx.halt.is_held() {
                                 let heard = &speech[from.min(speech.len())..];
                                 let hit = match &io.fillers {
                                     Some(bank) => bank.matches(heard).await.unwrap_or_else(|e| {
@@ -260,7 +249,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                                     }
                                     (talking, deadline, pause_since) = (false, None, None);
                                     if ctx.events.current_phase() == Phase::HearingUser {
-                                        ctx.events.phase(if ctx.halt.is_turn_active() { Phase::Speaking } else { Phase::Listening });
+                                        ctx.events.phase(Phase::Speaking);
                                     }
                                     continue;
                                 }
@@ -513,55 +502,6 @@ mod tests {
         assert!(!ctx.halt.is_held() && ctx.halt.is_turn_active(), "a filler neither pauses nor cuts the agent");
         let seg = seg_rx.try_recv().expect("the filler goes to Scribe, to be kept in the conversation");
         assert!(seg.filler.is_some() && !seg.pcm.is_empty() && !seg.end_of_turn, "…marked a filler, never a new query");
-        ctx.halt.decommission();
-    }
-
-    #[tokio::test]
-    async fn a_filler_begun_over_the_agent_counts_even_if_its_answer_ends_first() {
-        // "Okay" at the very end of an answer: the answer plays out before the word does.
-        let (ctx, vad_tx, mut seg_rx, mut io, vad) = rig(Spec { pause_flush_ms: 60, speech_pad_after_ms: 0, silence_timeout_ms: 2_000, ..Spec::default() });
-        io.fillers = Some(Arc::new(Bank(true)));
-        ctx.halt.begin_turn();
-        ctx.halt.audible();
-        tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, Arc::default())));
-        for i in 0..5 {
-            if i == 3 {
-                ctx.halt.end_turn(); // the answer played out mid-word
-            }
-            vad_tx.send(vec![0.3; 480]).unwrap();
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        for _ in 0..10 {
-            vad_tx.send(vec![0.0; 480]).unwrap();
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        let seg = seg_rx.try_recv().expect("the sound goes to Scribe");
-        assert!(seg.filler.is_some() && !seg.end_of_turn, "still a filler (kept in the conversation), not a new query");
-        assert_ne!(ctx.events.current_phase(), Phase::Speaking, "the answer is over: not back to speaking");
-        ctx.halt.decommission();
-    }
-
-    #[tokio::test]
-    async fn a_filler_the_vad_reports_just_after_the_answer_still_counts() {
-        // The VAD decides late: the answer is over when the "okay" is reported.
-        let (ctx, vad_tx, mut seg_rx, mut io, vad) = rig(Spec { pause_flush_ms: 60, speech_pad_after_ms: 0, silence_timeout_ms: 2_000, ..Spec::default() });
-        io.fillers = Some(Arc::new(Bank(true)));
-        ctx.halt.begin_turn();
-        ctx.halt.audible();
-        tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, Arc::default())));
-        vad_tx.send(vec![0.0; 480]).unwrap(); // quiet while the answer plays
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        ctx.halt.end_turn();
-        for _ in 0..4 {
-            vad_tx.send(vec![0.3; 480]).unwrap();
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        for _ in 0..10 {
-            vad_tx.send(vec![0.0; 480]).unwrap();
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        let seg = seg_rx.try_recv().expect("the sound goes to Scribe");
-        assert!(seg.filler.is_some() && !seg.end_of_turn, "a filler, not a new query");
         ctx.halt.decommission();
     }
 
