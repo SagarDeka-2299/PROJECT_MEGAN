@@ -150,6 +150,9 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         vec![(chunk, false)]
                     }
                 };
+                if let Some((levels, user)) = vad.take_split() {
+                    ctx.events.emit(SessionEvent::VoicesSplit { levels, user });
+                }
                 for (chunk, is_speech) in pieces {
                     ctx.events.emit(SessionEvent::VadFrame { is_speech, rms: rms(&chunk) });
 

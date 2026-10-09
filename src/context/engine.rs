@@ -57,6 +57,8 @@ pub struct TurnRecord {
 
 enum Msg {
     Commit(TurnRecord),
+    /// Where compaction is reported (the session's events).
+    Attach(crate::events::Events),
     /// `user: None` composes the history only (no current turn).
     Compose { user: Option<String>, reply: oneshot::Sender<ChatPrompt> },
 }
@@ -70,6 +72,7 @@ struct Engine {
     summarizer: Arc<dyn Summarizer>,
     /// In-flight compaction: resolves to (turns folded, summary result).
     compacting: Option<JoinHandle<(usize, anyhow::Result<String>)>>,
+    events: Option<crate::events::Events>,
 }
 
 fn render(t: &TurnRecord) -> Vec<String> {
@@ -130,9 +133,17 @@ impl Engine {
         batch.extend(self.working.iter().take(n).flat_map(render));
         let summarizer = self.summarizer.clone();
         self.compacting = Some(tokio::spawn(async move { (n, summarizer.summarize(&batch).await) }));
+        self.emit(crate::events::SessionEvent::CompactionStarted { turns: n });
+    }
+
+    fn emit(&self, ev: crate::events::SessionEvent) {
+        if let Some(events) = &self.events {
+            events.emit(ev);
+        }
     }
 
     fn compacted(&mut self, n: usize, result: anyhow::Result<String>) {
+        self.emit(crate::events::SessionEvent::CompactionDone { turns: n, ok: result.is_ok() });
         match result {
             Ok(summary) => {
                 for t in self.working.drain(..n) {
@@ -156,6 +167,7 @@ impl Engine {
                         self.working.push_back(turn);
                         self.maybe_compact();
                     }
+                    Some(Msg::Attach(events)) => self.events = Some(events),
                     Some(Msg::Compose { user, reply }) => {
                         let _ = reply.send(self.compose(user.as_deref()).await);
                     }
@@ -188,6 +200,7 @@ impl std::fmt::Debug for Msg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Msg::Commit(_) => "Commit",
+            Msg::Attach(_) => "Attach",
             Msg::Compose { .. } => "Compose",
         })
     }
@@ -230,9 +243,17 @@ impl ContextEngine {
             recall: Recall::default(),
             summarizer,
             compacting: None,
+            events: None,
         };
         tokio::spawn(actor.run(rx));
         Ok(Self { tx })
+    }
+
+    /// Report compaction to `events` (a session's), from now on.
+    pub fn attach(&self, events: crate::events::Events) {
+        if self.tx.try_send(Msg::Attach(events)).is_err() {
+            warn!(target: "context", "attach dropped — actor is busy or gone");
+        }
     }
 
     /// Record a settled turn.
@@ -321,11 +342,18 @@ mod tests {
     async fn head_compaction_folds_into_summary_and_recall() {
         let cfg = ContextConfig { working_set_max_turns: 4, head_compact_turns: 2, ..Default::default() };
         let h = ContextEngine::spawn_with(cfg, Arc::new(Concat), Vec::new()).unwrap();
+        let (events, mut rx) = crate::events::Events::channel(16);
+        h.attach(events);
         for i in 0..5 {
             h.commit(turn(i)).await;
         }
         settle().await;
         let p = h.compose("question 0 again").await;
+        let mut seen = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            seen.push(format!("{ev:?}"));
+        }
+        assert_eq!(seen, ["CompactionStarted { turns: 2 }", "CompactionDone { turns: 2, ok: true }"], "compaction reported");
         assert!(p.system.contains("[4 lines]"), "summary missing: {}", p.system);
         assert!(p.system.contains("question 0"), "recall missing");
         assert!(!p.messages.iter().any(|m| m.content == "answer 0"), "compacted turn still verbatim");

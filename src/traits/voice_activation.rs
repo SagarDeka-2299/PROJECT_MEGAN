@@ -33,6 +33,12 @@ pub trait VoiceActivation: Send + Sync + 'static {
     async fn filter(&self, chunk: &[f32]) -> anyhow::Result<Vec<(Vec<f32>, bool)>> {
         Ok(vec![(chunk.to_vec(), self.is_speech(chunk).await?)])
     }
+
+    /// The voices the last [`Self::filter`] split the mic into, if it did:
+    /// each voice's level and which is the user's (taken once).
+    fn take_split(&self) -> Option<(Vec<f32>, Option<usize>)> {
+        None
+    }
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────

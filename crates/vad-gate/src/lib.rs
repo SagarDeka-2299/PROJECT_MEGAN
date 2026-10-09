@@ -88,6 +88,8 @@ struct Shared {
     splitter: Option<Mutex<split::Splitter>>,
     /// Real time vs audio heard: (first chunk, samples, baseline lateness).
     pace: Mutex<(Option<Instant>, u64, f64)>,
+    /// The last split's voices (their level over the hop) and the user's, until taken.
+    last_split: Mutex<Option<(Vec<f32>, Option<usize>)>>,
 }
 
 impl VoiceGate {
@@ -125,6 +127,7 @@ impl VoiceGate {
                 #[cfg(feature = "split")]
                 splitter,
                 pace: Mutex::new((None, 0, 0.0)),
+                last_split: Mutex::new(None),
             }),
             buf: Mutex::new((vec![0.0; WINDOW], Vec::with_capacity(2 * HOP))),
         })
@@ -203,6 +206,9 @@ impl Shared {
             }
         }
         tracing::debug!(target: "vad_gate", best = ?best.map(|b| format!("{:.2}", b.0)), ms = t.elapsed().as_millis() as u64, "voices split");
+        let levels = voices.iter().map(|v| vesper::audio::wave::rms(&v[window.len() - HOP..])).collect();
+        let user = best.filter(|(s, _)| *s >= threshold).map(|(_, i)| i);
+        *self.last_split.lock().unwrap_or_else(|p| p.into_inner()) = Some((levels, user));
         Ok(match best {
             Some((s, i)) if s >= threshold => (true, Some(voices[i][window.len() - HOP..].to_vec())),
             _ => (false, None),
@@ -265,6 +271,10 @@ impl VoiceActivation for VoiceGate {
 
     fn assistant_speaking(&self, on: bool) {
         self.shared.assistant_speaking.store(on, Ordering::Relaxed);
+    }
+
+    fn take_split(&self) -> Option<(Vec<f32>, Option<usize>)> {
+        self.shared.last_split.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 }
 

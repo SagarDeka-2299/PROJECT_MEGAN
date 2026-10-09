@@ -135,6 +135,14 @@ pub enum SessionEvent {
     /// conversation splits around it — `None` when that point is not exactly
     /// known (no word timings): the aside then goes after the answer.
     Aside { said: String, heard: Option<String>, ago_ms: u64 },
+    /// The voice gate split the mic into voices (one hop): each voice's
+    /// level, and which one is the user's (`None`: none was).
+    VoicesSplit { levels: Vec<f32>, user: Option<usize> },
+    /// The context engine began folding its oldest `turns` into the rolling
+    /// summary (in the background; the conversation goes on)…
+    CompactionStarted { turns: usize },
+    /// …and finished (`ok: false`: it failed and is retried next turn).
+    CompactionDone { turns: usize, ok: bool },
     /// `count` telemetry events were dropped just before this (the consumer
     /// fell behind): a recording shows exactly where it has a gap.
     EventsShed { count: u64 },
@@ -154,6 +162,7 @@ impl SessionEvent {
                 | SessionEvent::TtsSynthesized { .. }
                 | SessionEvent::AsrBusy(_)
                 | SessionEvent::UserHearing(_)
+                | SessionEvent::VoicesSplit { .. }
         )
     }
 }

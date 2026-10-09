@@ -104,6 +104,7 @@ impl NexusSession {
         let halt = Arc::new(Halt::new());
         let (events, events_rx) = Events::channel(spec.event_queue_capacity);
         let ctx = Ctx::new(spec, halt.clone(), events.clone());
+        context.attach(events.clone());
 
         let (bus, output_rx) = Bus::new(&ctx, backends, context);
         let prewarm = {

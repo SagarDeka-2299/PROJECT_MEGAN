@@ -175,6 +175,16 @@ quiet = true
 text = "{{ 'Speech' if data.is_speech else 'Quiet' }}, level {{ data.rms|round(3) }}"
 quiet = true
 
+["event.voices_split"]
+text = "Voices split: {% for l in data.levels %}{{ l|round(3) }}{% if not loop.last %}, {% endif %}{% endfor %}{% if data.user is not none %} — yours is voice {{ data.user + 1 }}{% else %} — none is yours{% endif %}"
+quiet = true
+
+["event.compaction_started"]
+text = "Summarising the oldest {{ data.turns }} turns in the background"
+
+["event.compaction_done"]
+text = "{% if data.ok %}Folded {{ data.turns }} turns into the summary{% else %}Summarising failed — retried next turn{% endif %}"
+
 ["event.*"]
 text = "{{ type|replace('_', ' ') }}"
 quiet = true

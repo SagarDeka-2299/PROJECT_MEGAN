@@ -83,19 +83,27 @@ header { display: flex; align-items: center; gap: 16px; height: 72px; }
 .chip i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: 0.7; }
 
 /* waveforms */
-.waves { display: grid; grid-template-columns: 76px 1fr; row-gap: 10px; align-items: center; }
+.waves { display: grid; grid-template-columns: 100px 1fr; row-gap: 10px; align-items: center; }
 .who { font: 500 13px/1.3 var(--sans); color: var(--ink-2); }
 .who small { display: block; font-weight: 400; color: var(--muted); font-size: 12px; }
 canvas.wave { width: 100%; height: 64px; display: block; }
 
 /* pipeline */
-.pipe { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-@media (min-width: 1360px) { .pipe { grid-template-columns: repeat(8, minmax(0, 1fr)); } }
-.stage { min-width: 0; padding: 12px 12px 10px; border-radius: 12px; border: 1px solid var(--hairline); background: var(--canvas-soft); transition: background 250ms, border-color 250ms, transform 250ms; }
-.stage .name { font: 500 12.5px/1.3 var(--sans); color: var(--ink-2); }
-.stage .state { font-size: 12px; color: var(--muted); margin-top: 4px; min-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.stage.on { background: color-mix(in srgb, var(--hue, var(--sky)) 32%, var(--card)); border-color: color-mix(in srgb, var(--hue, var(--sky)) 70%, var(--hairline)); transform: translateY(-2px); }
-.stage.on .state { color: var(--ink-2); }
+/* Pipeline: one row per stage, on the voices' time axis (newest on the right) */
+.tl { display: grid; grid-template-columns: 100px 1fr; grid-auto-rows: 32px; }
+.tl .lane { display: flex; flex-direction: column; justify-content: center; min-width: 0; padding-right: 8px; }
+.tl .lane .name { font: 500 12.5px/1.2 var(--sans); color: var(--ink-2); }
+.tl .lane .state { font-size: 11px; line-height: 1.3; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tl .lane.on .state { color: var(--ink-2); }
+.tl canvas { grid-column: 2; grid-row: 1 / -1; width: 100%; height: 100%; display: block; }
+canvas.wave.sm { height: 36px; }
+.who.dim { color: var(--muted); }
+/* Tabs: the live call, and everything kept */
+.tabs { display: flex; gap: 6px; margin: 0 0 20px; }
+.tab { height: 36px; padding: 0 16px; border-radius: 999px; border: 1px solid var(--hairline); background: var(--card); color: var(--body); font: 500 13.5px/1 var(--sans); cursor: pointer; box-shadow: var(--shadow); }
+.tab[aria-selected=true] { background: var(--ink-2); color: var(--canvas); border-color: var(--ink-2); }
+.tab:focus-visible { outline: 2px solid var(--ink-2); outline-offset: 2px; }
+.grid[hidden] { display: none; }
 
 /* conversation */
 .convo { display: flex; flex-direction: column; gap: 14px; height: 440px; overflow-y: auto; padding-right: 6px; scroll-behavior: smooth; }
@@ -263,7 +271,8 @@ header .btn { height: 34px; }
   .hero { grid-template-columns: 1fr; justify-items: center; text-align: center; padding: 24px 16px; }
   .meta { justify-content: center; }
   .phase { font-size: 40px; }
-  .pipe { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tab { flex: 1; padding: 0 10px; }
+  .waves, .tl { grid-template-columns: 84px 1fr; }
   header .pill.hide-sm, .brand em { display: none; }
   header { gap: 10px; }
   .brand { font-size: 24px; }
@@ -288,7 +297,12 @@ header .btn { height: 34px; }
     <button class="btn primary" id="callBtn" disabled>Start call</button>
   </header>
 
-  <div class="grid">
+  <nav class="tabs" role="tablist" aria-label="Views">
+    <button class="tab" role="tab" id="tabLive" data-tab="live" aria-selected="true" aria-controls="tab-live">Live call</button>
+    <button class="tab" role="tab" id="tabHistory" data-tab="history" aria-selected="false" aria-controls="tab-history">History &amp; voice</button>
+  </nav>
+
+  <div class="grid" id="tab-live" role="tabpanel" aria-labelledby="tabLive">
     <div class="col">
       <section class="card hero" aria-live="polite">
         <div class="orb-wrap"><div class="orb offline" id="orb" data-phase="listening"></div></div>
@@ -304,14 +318,66 @@ header .btn { height: 34px; }
         <div class="waves">
           <div class="who">You<small id="youState">quiet</small></div><canvas class="wave" id="waveYou"></canvas>
           <div class="who">VESPER<small id="vesState">quiet</small></div><canvas class="wave" id="waveVes"></canvas>
+          <div class="who dim">Voice 2<small id="o1State">not split</small></div><canvas class="wave sm" id="waveO1" aria-label="the second voice the splitter found"></canvas>
+          <div class="who dim">Voice 3<small id="o2State">not split</small></div><canvas class="wave sm" id="waveO2" aria-label="the third voice the splitter found"></canvas>
         </div>
       </section>
 
       <section class="card">
-        <p class="eyebrow">Pipeline <span class="aside">context → cache → brain → speech</span></p>
-        <div class="pipe" id="pipe"></div>
+        <p class="eyebrow">Pipeline <span class="aside">what the waveforms do not show · same time axis</span></p>
+        <div class="tl" id="tl"><canvas id="tlCanvas" aria-label="pipeline timeline"></canvas></div>
+      </section>
+    </div>
+
+    <div class="col" id="liveSide">
+      <section class="card" id="convoCard">
+        <p class="eyebrow">Conversation <span class="aside"><span class="note" id="convoAside"></span><select class="pick" id="callPick" aria-label="Show a conversation"><option value="live">Live</option></select></span></p>
+        <div class="player callplayer" id="callPlayer" hidden></div>
+        <div class="lanekey" id="callKey" hidden><span><i class="you"></i>You</span><span><i class="vesper"></i>VESPER</span></div>
+        <div class="convo" id="convo"><div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div></div>
       </section>
 
+      <section class="card" id="eventsCard">
+        <p class="eyebrow">Events <span class="aside"><span class="note" id="evCount">0 events</span><button class="seg" id="evAll" title="also show mic levels, tokens and other per-frame changes">every frame</button></span></p>
+        <div class="log" id="log" aria-label="events of the conversation"></div>
+      </section>
+
+      <section class="card" id="usageCard">
+        <p class="eyebrow">Usage <span class="aside"><button class="seg on" data-scope="call">this call</button><button class="seg" data-scope="total">all time</button></span></p>
+        <div class="stats" id="usage">
+          <div class="stat"><div class="k">LLM tokens in · out</div><div class="n" id="uLlm">—</div></div>
+          <div class="stat"><div class="k">STT audio</div><div class="n" id="uStt">—</div></div>
+          <div class="stat"><div class="k">TTS audio</div><div class="n" id="uTts">—</div></div>
+          <div class="stat"><div class="k">LLM cost</div><div class="n" id="uCost">—</div></div>
+          <div class="stat"><div class="k">system 1 calls</div><div class="n" id="uJudge">—</div></div>
+          <div class="stat"><div class="k">provider calls</div><div class="n" id="uCalls">—</div></div>
+        </div>
+      </section>
+
+      <section class="card" id="agentCard">
+        <p class="eyebrow">External agent <span class="aside" id="ctlState">observe only</span></p>
+        <div class="stats">
+          <div class="stat"><div class="k">queued</div><div class="n" id="sQueued">0</div></div>
+          <div class="stat"><div class="k">delivered</div><div class="n" id="sDelivered">0</div></div>
+          <div class="stat"><div class="k">interrupts</div><div class="n" id="sInterrupts">0</div></div>
+          <div class="stat"><div class="k">cached answers</div><div class="n" id="sCache">0</div></div>
+          <div class="stat"><div class="k">as-is · context</div><div class="n" id="sRoutes">0 · 0</div></div>
+          <div class="stat"><div class="k">fillers</div><div class="n" id="sFillers">0</div></div>
+        </div>
+        <div class="controls" id="controls">
+          <div class="row"><input id="txt" placeholder="An event, or words for VESPER to say" aria-label="Text for an event or speech"><button class="btn" data-op="insert_event">Insert event</button><button class="btn" data-op="insert_speech">Say it</button></div>
+          <div class="row"><input id="q" placeholder="Question the user may ask" aria-label="Question"><input id="a" placeholder="Prepared answer" aria-label="Prepared answer"><button class="btn" data-op="cache_answer">Cache</button></div>
+          <div class="row"><button class="btn primary" data-op="interrupt">Interrupt VESPER</button><button class="btn" data-op="insert_sound">Play a chime</button><span class="spacer"></span><button class="btn" data-op="clear_cache">Clear cache</button></div>
+          <div class="note" id="ctlNote"></div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+
+  <div class="grid" id="tab-history" role="tabpanel" aria-labelledby="tabHistory" hidden>
+    <div class="col" id="histMain"></div>
+    <div class="col" id="histSide">
       <section class="card">
         <p class="eyebrow">Latency <span class="aside" id="latAside">last turn · per turn below</span></p>
         <div class="lat-top"><span class="n" id="latN">—</span><span class="u" id="latU"></span><span class="l">from you stopping to VESPER's first sound</span></div>
@@ -321,7 +387,7 @@ header .btn { height: 34px; }
         <div class="mods" id="mods"></div>
       </section>
 
-      <section class="card">
+      <section class="card" id="voiceCard">
         <p class="eyebrow">Your voice <span class="aside"><span class="pill" id="voiceState">not enrolled</span></span></p>
         <div class="voice-body">
           <p class="note" id="voiceNote">Record or upload at least 8 s of your voice. Once saved, only your voice starts turns and interrupts VESPER.</p>
@@ -357,51 +423,6 @@ header .btn { height: 34px; }
         </div>
       </section>
     </div>
-
-    <div class="col">
-      <section class="card">
-        <p class="eyebrow">Conversation <span class="aside"><span class="note" id="convoAside"></span><select class="pick" id="callPick" aria-label="Show a conversation"><option value="live">Live</option></select></span></p>
-        <div class="player callplayer" id="callPlayer" hidden></div>
-        <div class="lanekey" id="callKey" hidden><span><i class="you"></i>You</span><span><i class="vesper"></i>VESPER</span></div>
-        <div class="convo" id="convo"><div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div></div>
-      </section>
-
-      <section class="card">
-        <p class="eyebrow">Events <span class="aside"><span class="note" id="evCount">0 events</span><button class="seg" id="evAll" title="also show mic levels, tokens and other per-frame changes">every frame</button></span></p>
-        <div class="log" id="log" aria-label="events of the conversation"></div>
-      </section>
-
-      <section class="card">
-        <p class="eyebrow">Usage <span class="aside"><button class="seg on" data-scope="call">this call</button><button class="seg" data-scope="total">all time</button></span></p>
-        <div class="stats" id="usage">
-          <div class="stat"><div class="k">LLM tokens in · out</div><div class="n" id="uLlm">—</div></div>
-          <div class="stat"><div class="k">STT audio</div><div class="n" id="uStt">—</div></div>
-          <div class="stat"><div class="k">TTS audio</div><div class="n" id="uTts">—</div></div>
-          <div class="stat"><div class="k">LLM cost</div><div class="n" id="uCost">—</div></div>
-          <div class="stat"><div class="k">system 1 calls</div><div class="n" id="uJudge">—</div></div>
-          <div class="stat"><div class="k">provider calls</div><div class="n" id="uCalls">—</div></div>
-        </div>
-      </section>
-
-      <section class="card">
-        <p class="eyebrow">External agent <span class="aside" id="ctlState">observe only</span></p>
-        <div class="stats">
-          <div class="stat"><div class="k">queued</div><div class="n" id="sQueued">0</div></div>
-          <div class="stat"><div class="k">delivered</div><div class="n" id="sDelivered">0</div></div>
-          <div class="stat"><div class="k">interrupts</div><div class="n" id="sInterrupts">0</div></div>
-          <div class="stat"><div class="k">cached answers</div><div class="n" id="sCache">0</div></div>
-          <div class="stat"><div class="k">as-is · context</div><div class="n" id="sRoutes">0 · 0</div></div>
-          <div class="stat"><div class="k">fillers</div><div class="n" id="sFillers">0</div></div>
-        </div>
-        <div class="controls" id="controls">
-          <div class="row"><input id="txt" placeholder="An event, or words for VESPER to say" aria-label="Text for an event or speech"><button class="btn" data-op="insert_event">Insert event</button><button class="btn" data-op="insert_speech">Say it</button></div>
-          <div class="row"><input id="q" placeholder="Question the user may ask" aria-label="Question"><input id="a" placeholder="Prepared answer" aria-label="Prepared answer"><button class="btn" data-op="cache_answer">Cache</button></div>
-          <div class="row"><button class="btn primary" data-op="interrupt">Interrupt VESPER</button><button class="btn" data-op="insert_sound">Play a chime</button><span class="spacer"></span><button class="btn" data-op="clear_cache">Clear cache</button></div>
-          <div class="note" id="ctlNote"></div>
-        </div>
-      </section>
-
-    </div>
   </div>
 </div>
 <div class="toast" id="toast" role="status"></div>
@@ -410,11 +431,6 @@ header .btn { height: 34px; }
 (() => {
 const $ = (id) => document.getElementById(id);
 const PHASES = { listening: 'Listening', hearing_user: 'Hearing you', thinking: 'Thinking', speaking: 'Speaking' };
-const STAGES = [
-  ['vad', 'VAD', 'var(--sky)'], ['asr', 'ASR', 'var(--sky)'], ['judge', 'Turn judge', 'var(--lavender)'],
-  ['context', 'Context', 'var(--mint)'], ['cache', 'Semantic cache', 'var(--mint)'], ['brain', 'Brain', 'var(--lavender)'],
-  ['tts', 'TTS', 'var(--peach)'], ['play', 'Playback', 'var(--peach)'],
-];
 const fmt = (ms) => ms == null ? '—' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(2)} s`;
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -422,22 +438,133 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 let snap = null, control = false, inCall = false, callStart = 0, lastEventAt = 0, events = 0;
 const now = () => performance.now();
 
-// ── pipeline chips ────────────────────────────────────────────────────────
-const pipe = $('pipe');
-pipe.innerHTML = STAGES.map(([id, name, hue]) =>
-  `<div class="stage" id="st-${id}" style="--hue:${hue}"><div class="name">${name}</div><div class="state" id="ss-${id}">idle</div></div>`).join('');
-const stage = (id, on, text) => { $('st-' + id).classList.toggle('on', !!on); $('ss-' + id).textContent = text; };
-let pulses = {}; // stage id → until (ms), for one-shot events
-const flash = (id, ms = 900) => { pulses[id] = now() + ms; };
+// ── pipeline: what the waveforms do not show, on their time axis. A row per
+// stage; spans (busy, open until closed) and marks (one-off), from the events ──
+const ROWS = [
+  ['vad', 'VAD', '--sky'], ['split', 'Split', '--lavender'], ['asr', 'ASR', '--sky'], ['turn', 'Turn', '--lavender'],
+  ['filler', 'Fillers', '--mint'], ['context', 'Context', '--mint'], ['vector', 'Vectors', '--mint'], ['brain', 'Brain', '--lavender'],
+  ['agent', 'Back brain', '--rose'], ['tts', 'TTS', '--peach'], ['play', 'Playback', '--peach'], ['fault', 'Faults', '--error'],
+];
+const ROW = Object.fromEntries(ROWS.map(([id], i) => [id, i]));
+const tlEl = $('tl');
+tlEl.insertAdjacentHTML('afterbegin', ROWS.map(([id, name], i) => `<div class="lane" id="tr-${id}" style="grid-row:${i + 1}"><span class="name">${name}</span><span class="state" id="ts-${id}">idle</span></div>`).join(''));
+$('tlCanvas').style.gridRow = `1 / ${ROWS.length + 1}`;
+const tl = { spans: [], marks: [], open: {} };
+// A span per row at a time: opening another closes the one before.
+function spanOpen(row, label) { const o = tl.open[row]; if (o && o.label === label) return o; spanClose(row); const s = { row, a: now(), b: null, last: now(), label }; tl.open[row] = s; tl.spans.push(s); return s; }
+function spanClose(row, label) { const s = tl.open[row]; if (!s) return; s.b = now(); if (label) s.label = label; delete tl.open[row]; }
+// A span kept open by a stream of events; it closes `gap` ms after the last.
+function touch(row, label, gap = 300) { const s = tl.open[row] && tl.open[row].label === label ? tl.open[row] : spanOpen(row, label); s.last = now(); s.gap = gap; }
+function mark(row, label, kind = '') { tl.marks.push({ row, t: now(), label, kind }); }
+function tlReset() { tl.spans = []; tl.marks = []; tl.open = {}; }
+const quote = (t, n = 28) => `“${t.length > n ? t.slice(0, n) + '…' : t}”`;
+function tlEvent(type, data) {
+  switch (type) {
+    case 'vad_frame': if (data.is_speech) touch('vad', 'speech', 200); break;
+    case 'barge_in': mark('vad', 'barge-in', 'bad'); spanClose('filler', 'words → barge-in'); break;
+    case 'voices_split': touch('split', data.user == null ? 'none is yours' : `yours: voice ${data.user + 1}`, 400); break;
+    case 'asr_busy': if (data) spanOpen('asr', 'transcribing'); else spanClose('asr'); break;
+    case 'user_hearing': if (data) touch('asr', 'streaming words', 600); break;
+    case 'user_transcript': mark('asr', quote(data)); break;
+    case 'silence_countdown': spanOpen('turn', 'silence timer').label = 'silence timer'; tl.open.turn.left = data.remaining_ms; break;
+    case 'turn_judged': mark('turn', data.complete ? 'judge: done' : data.garbled ? 'judge: unclear' : `judge: not done${data.filler ? ' · ' + quote(data.filler, 14) : ''}`); break;
+    case 'turn_judge_failed': mark('turn', 'judge failed / timed out', 'bad'); break;
+    case 'gate_fired': spanClose('turn'); mark('turn', data.path === 'fast' ? 'ended by the judge' : 'silence timeout', data.path === 'fast' ? '' : 'warn'); mark('context', 'compose prompt'); break;
+    case 'filler_heard': mark('filler', `${quote(data.text, 14)} ${data.score.toFixed(2)} · before ASR · kept talking`, 'ok'); break;
+    case 'playback_held': spanOpen('filler', 'paused · transcribing the sound'); break;
+    case 'playback_resumed': spanClose('filler', 'no words → resumed'); mark('filler', 'no words → resumed'); break;
+    case 'aside': spanClose('filler', 'words → went on'); mark('filler', `${quote(data.said, 16)} · after ASR · went on`, 'ok'); break;
+    case 'compaction_started': spanOpen('context', `summarising ${data.turns} turns · async`); break;
+    case 'compaction_done': spanClose('context', data.ok ? `folded ${data.turns} turns` : 'summary failed'); if (!data.ok) mark('context', 'summary failed', 'bad'); break;
+    case 'cache_lookup': mark('vector', `cache ${{ as_is: 'as-is', as_context: 'as context', miss: 'miss' }[data.route]} ${data.score.toFixed(2)}`, data.route === 'miss' ? '' : 'ok'); break;
+    case 'state': if (data === 'thinking') spanOpen('brain', 'thinking'); else if (tl.open.brain && tl.open.brain.label === 'thinking') spanClose('brain'); break;
+    case 'llm_streaming': if (data) spanOpen('brain', 'writing'); else spanClose('brain'); break;
+    case 'llm_token_count': if (tl.open.brain) tl.open.brain.label = `writing · ${data} tokens`; break;
+    case 'insert_queued': mark('agent', `queued ${data.kind}`); break;
+    case 'insert_started': spanOpen('agent', data.kind === 'event' ? `event ${quote(data.text, 16)}` : `inserted ${data.kind}`); break;
+    case 'insert_delivered': spanClose('agent'); break;
+    case 'insert_dropped': spanClose('agent'); mark('agent', 'insert dropped', 'warn'); break;
+    case 'agent_interrupt': mark('agent', 'interrupt', 'bad'); break;
+    case 'cache_updated': mark('agent', `cache now ${data.entries}`); break;
+    case 'tts_active': spanOpen('tts', `sentence ${data.sentence_idx}`); break;
+    case 'tts_synthesized': spanClose('tts', data.cached ? `sentence ${data.sentence_idx} · cached` : null); break;
+    case 'playback_queued': touch('play', 'playing', 250); break;
+    case 'error': case 'fatal': mark('fault', String(data), 'bad'); break;
+    case 'warn': mark('fault', String(data), 'warn'); break;
+    case 'provider_failover': mark('fault', `${data.slot} failed over`, 'warn'); break;
+    case 'stage_restarted': mark('fault', `${data.stage} restarted`, 'warn'); break;
+    case 'events_shed': mark('fault', `${data.count} events dropped`, 'warn'); break;
+  }
+}
+// The window both the waveforms and the pipeline show: a bar per 40 ms.
+const SLOT = 40, windowOf = (w) => Math.min(240, Math.floor(w / 4)) * SLOT;
+function drawTimeline() {
+  const c = $('tlCanvas'), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (!w || !h) return;
+  if (c.width !== w * dpr || c.height !== h * dpr) { c.width = w * dpr; c.height = h * dpr; }
+  const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  const t1 = now(), span = windowOf(w), t0 = t1 - span, rh = h / ROWS.length, x = (t) => ((t - t0) / span) * w;
+  // Close streamed spans that went quiet; forget what scrolled out.
+  for (const [row, s] of Object.entries(tl.open)) if (s.gap && t1 - s.last > s.gap) { s.b = s.last; delete tl.open[row]; }
+  tl.spans = tl.spans.filter((s) => s.b == null || s.b > t0 - 1000); tl.marks = tl.marks.filter((m) => m.t > t0 - 1000);
+  g.strokeStyle = cssVar('--hairline'); g.lineWidth = 1;
+  for (let i = 1; i < ROWS.length; i++) { g.beginPath(); g.moveTo(0, Math.round(i * rh) + 0.5); g.lineTo(w, Math.round(i * rh) + 0.5); g.stroke(); }
+  g.globalAlpha = 0.5;
+  for (let s = Math.ceil(t0 / 1000) * 1000; s < t1; s += 1000) { g.beginPath(); g.moveTo(Math.round(x(s)) + 0.5, 0); g.lineTo(Math.round(x(s)) + 0.5, h); g.stroke(); }
+  g.globalAlpha = 1; g.font = `500 11px ${cssVar('--sans')}`; g.textBaseline = 'middle';
+  const ink = cssVar('--ink-2'), bad = cssVar('--error'), ok = cssVar('--success');
+  for (const s of tl.spans) {
+    const i = ROW[s.row], [, , hue] = ROWS[i], a = Math.max(0, x(s.a)), b = Math.min(w, x(s.b ?? t1));
+    if (b <= 0 || b - a < 1) continue;
+    const y = i * rh + rh * 0.2, bh = rh * 0.6;
+    g.fillStyle = cssVar(hue); g.globalAlpha = s.b == null ? 0.9 : 0.55;
+    g.beginPath(); g.roundRect(a, y, Math.max(3, b - a), bh, 4); g.fill(); g.globalAlpha = 1;
+    s.box = [x(s.a), b, y, bh];
+  }
+  const room = {}, ends = []; // per row: where the last label ended (a label never covers another)
+  for (const m of tl.marks) {
+    const i = ROW[m.row], [, , hue] = ROWS[i], mx = x(m.t), y = i * rh + rh / 2;
+    if (mx < -6 || mx > w) continue; // scrolled out: its label would hang off the left edge
+    g.fillStyle = m.kind === 'bad' ? bad : m.kind === 'ok' ? ok : m.kind === 'warn' ? cssVar('--vesper') : cssVar(hue);
+    g.beginPath(); g.moveTo(mx, y - 5); g.lineTo(mx + 5, y); g.lineTo(mx, y + 5); g.lineTo(mx - 5, y); g.closePath(); g.fill();
+    const tw = g.measureText(m.label).width;
+    let end = mx + 6;
+    if (mx + 8 > (room[i] ?? -1e9) && mx + 8 + tw < w + 4) { g.fillStyle = ink; g.fillText(m.label, mx + 8, y); end = room[i] = mx + 14 + tw; }
+    ends.push([i, mx, end]);
+  }
+  for (const s of tl.spans) {
+    if (!s.box) continue;
+    const [start, b, y, bh] = s.box, a = Math.max(0, start), i = ROW[s.row]; s.box = null;
+    // The silence timer shows what is left of it.
+    const text = s.left != null && s.b == null ? `${s.label} · ${(s.left / 1000).toFixed(1)} s` : s.label;
+    const from = Math.max(a + 6, ...ends.filter(([r, mx]) => r === i && mx >= start - 6 && mx <= b).map(([, , e]) => e));
+    if (b - from > 34) { g.save(); g.beginPath(); g.rect(from, y, b - from, bh); g.clip(); g.fillStyle = ink; g.fillText(text, from, y + bh / 2); g.restore(); }
+  }
+  // Each row's name tells its state now: the open span, else the latest thing on it.
+  for (const [id] of ROWS) {
+    const o = tl.open[id], m = tl.marks.findLast((x) => x.row === id), sp = tl.spans.findLast((x) => x.row === id);
+    const latest = m && (!sp || m.t >= sp.b) ? m.label : sp ? sp.label : null;
+    const text = o ? o.label : latest ? `last: ${latest}` : 'idle';
+    const el = $('ts-' + id); if (el.textContent !== text) { el.textContent = text; el.title = text; }
+    $('tr-' + id).classList.toggle('on', !!o);
+  }
+}
 
-// ── waveforms: 1 sample / 40 ms, drawn every frame ───────────────────────
-const hist = { you: new Array(240).fill(0), ves: new Array(240).fill(0) };
-let lvlYou = 0, lvlVes = 0, vesAt = 0;
+// ── waveforms: 1 sample / 40 ms, drawn every frame. With the voice split on,
+// two more lanes: the voices that are not yours ──
+const hist = { you: new Array(240).fill(0), ves: new Array(240).fill(0), o1: new Array(240).fill(0), o2: new Array(240).fill(0) };
+let lvlYou = 0, lvlVes = 0, vesAt = 0, lvlO1 = 0, lvlO2 = 0, splitAt = -1e9;
 setInterval(() => {
   if (now() - vesAt > 120) lvlVes *= 0.5; // no playback events → falls to silence
-  hist.you.push(lvlYou); hist.you.shift();
-  hist.ves.push(lvlVes); hist.ves.shift();
-}, 40);
+  if (now() - splitAt > 300) { lvlO1 *= 0.5; lvlO2 *= 0.5; } // a split covers a hop (250 ms)
+  for (const [k, v] of [['you', lvlYou], ['ves', lvlVes], ['o1', lvlO1], ['o2', lvlO2]]) { hist[k].push(v); hist[k].shift(); }
+}, SLOT);
+// The voices that are not the user's (not the loudest, when none is), loudest first.
+function onSplit(levels, user) {
+  const mine = user ?? levels.indexOf(Math.max(...levels));
+  const others = levels.filter((_, i) => i !== mine).sort((a, b) => b - a);
+  [lvlO1, lvlO2] = [others[0] || 0, others[1] || 0]; splitAt = now();
+}
 function drawWave(canvas, data, color) {
   const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
   if (canvas.width !== w * dpr) { canvas.width = w * dpr; canvas.height = h * dpr; }
@@ -456,9 +583,12 @@ const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValu
 function frame() {
   drawWave($('waveYou'), hist.you, cssVar('--you'));
   drawWave($('waveVes'), hist.ves, cssVar('--vesper'));
+  drawWave($('waveO1'), hist.o1, cssVar('--lavender'));
+  drawWave($('waveO2'), hist.o2, cssVar('--mint'));
+  drawTimeline();
   const orb = $('orb'), level = snap && snap.phase === 'speaking' ? lvlVes : lvlYou;
   orb.style.setProperty('--s', (1 + Math.min(0.14, Math.sqrt(level / 0.2) * 0.14)).toFixed(3));
-  if (snap) renderStages();
+  if (snap) laneStates();
   if (inCall) { const s = Math.max(0, Math.floor((Date.now() - callStart) / 1000)); $('timer').textContent = `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; }
   requestAnimationFrame(frame);
 }
@@ -500,13 +630,15 @@ const log = $('log');
 const QUIET = new Set(['vad_frame', 'silence_countdown', 'playback_queued', 'assistant_token', 'llm_token_count', 'user_hearing']);
 function onEvent(t, ev) {
   const { type, data } = ev; events++; lastEventAt = now();
+  tlEvent(type, data);
   switch (type) {
+    case 'voices_split': onSplit(data.levels, data.user); break;
     case 'vad_frame': lvlYou = data.is_speech ? data.rms : data.rms * 0.3; break;
     case 'playback_queued': lvlVes = data.level; vesAt = now(); break;
     case 'user_hearing': liveYou = data || ''; break;
-    case 'user_transcript': { liveYou = ''; const m = last('you'); if (m && !m.closed) m.text += ' ' + data; else push('you', data); flash('asr'); break; }
-    case 'gate_fired': { const m = last('you'); if (m) m.closed = true; flash('context', 1200); break; }
-    case 'cache_lookup': pendingTag = data.route === 'as_is' ? `cached answer · as-is ${data.score.toFixed(2)}` : data.route === 'as_context' ? `cache as context ${data.score.toFixed(2)}` : null; flash('cache', 1400); break;
+    case 'user_transcript': { liveYou = ''; const m = last('you'); if (m && !m.closed) m.text += ' ' + data; else push('you', data); break; }
+    case 'gate_fired': { const m = last('you'); if (m) m.closed = true; break; }
+    case 'cache_lookup': pendingTag = data.route === 'as_is' ? `cached answer · as-is ${data.score.toFixed(2)}` : data.route === 'as_context' ? `cache as context ${data.score.toFixed(2)}` : null; break;
     case 'assistant_token': { if (!reply() || reply().done) push('vesper', '', takeTag()); liveTokens += data; break; }
     case 'assistant_sentence': { let m = reply(); if (!m || m.done) m = push('vesper', '', takeTag()); m.text = (m.text ? m.text + ' ' : '') + data.trim(); liveTokens = ''; break; }
     case 'playback_held': flushPlayback(); break; // a resume resends from the cut
@@ -526,10 +658,9 @@ function onEvent(t, ev) {
       } else push('you', data.said, { closed: true, aside: true });
       break;
     }
-    case 'barge_in': { flushPlayback(); const m = reply(); if (m) { m.cut = true; m.done = true; } liveTokens = ''; flash('vad', 1200); break; }
+    case 'barge_in': { flushPlayback(); const m = reply(); if (m) { m.cut = true; m.done = true; } liveTokens = ''; break; }
     case 'insert_started': { const label = { event: `event · ${data.text}`, speech: 'inserted speech', sound: 'inserted sound' }[data.kind]; closeReply(); push('agent', `agent → ${label}`); break; }
     case 'agent_interrupt': push('agent', 'agent → interrupt'); break;
-    case 'turn_judged': flash('judge', 1500); break;
     case 'state': if (data === 'listening' || data === 'hearing_user') closeReply(); break;
   }
   if (view === 'live' && (!QUIET.has(type) || type === 'assistant_token' || type === 'user_hearing')) renderConvo();
@@ -591,21 +722,12 @@ function subline(s) {
   if (s.agent.queued) return `<b>${s.agent.queued}</b> insert${s.agent.queued === 1 ? '' : 's'} waiting for their turn.`;
   return 'Say something — VESPER is listening.';
 }
-function renderStages() {
-  const s = snap, t = now(), pulse = (id) => (pulses[id] || 0) > t;
-  const ph = s.phase, cache = s.cache.last && s.t_ms - s.cache.last.t_ms < 3000 ? s.cache.last : null;
-  stage('vad', s.user.speaking || pulse('vad'), s.user.speaking ? 'speech' : 'silence');
-  stage('asr', s.asr.busy || pulse('asr'), s.asr.busy ? 'transcribing' : s.latency.asr != null ? `last ${fmt(s.latency.asr)}` : 'idle');
-  const j = s.judge && s.t_ms - s.judge.t_ms < 4000 ? s.judge : null;
-  stage('judge', !!j || pulse('judge'), j ? { complete: 'complete → reply', not_done: j.filler ? `not done · “${j.filler}”` : 'not done', garbled: 'unclear · asked to repeat', failed: 'failed' }[j.outcome] : 'waiting');
-  stage('context', pulse('context'), pulse('context') ? 'composing' : 'idle');
-  stage('cache', pulse('cache'), cache ? { as_is: `as-is ${cache.score.toFixed(2)}`, as_context: `as context ${cache.score.toFixed(2)}`, miss: `miss ${cache.score.toFixed(2)}` }[cache.route] : `${s.cache.entries} prepared`);
-  stage('brain', s.llm.streaming, s.llm.streaming ? `${s.llm.tokens} tokens` : s.llm.tokens ? `done · ${s.llm.tokens}` : 'idle');
-  stage('tts', s.tts.busy, s.tts.busy ? `sentence ${s.tts.sentence}` : 'idle');
-  const playing = t - vesAt < 250 && lvlVes > 0.002;
-  stage('play', playing, playing ? 'playing' : 'idle');
+function laneStates() {
+  const t = now(), playing = t - vesAt < 250 && lvlVes > 0.002, split = t - splitAt < 400;
   $('vesState').textContent = playing ? 'speaking' : 'quiet';
-  $('youState').textContent = s.user.speaking ? 'speaking' : 'quiet';
+  $('youState').textContent = snap.user.speaking ? 'speaking' : 'quiet';
+  $('o1State').textContent = split ? (lvlO1 > 0.004 ? 'heard' : 'quiet') : splitAt > 0 ? 'quiet' : 'not split';
+  $('o2State').textContent = split ? (lvlO2 > 0.004 ? 'heard' : 'quiet') : splitAt > 0 ? 'quiet' : 'not split';
 }
 
 // ── controls ─────────────────────────────────────────────────────────────
@@ -1101,11 +1223,12 @@ async function loadCalls() {
   calls = d.calls || []; lat.total = d.latency;
   if (view === 'live') liveLatency();
   const pick = $('callPick'), keep = pick.value;
-  pick.innerHTML = `<option value="live">${inCall ? 'Live call' : 'Live'}</option>` + calls.map((c) => {
+  pick.innerHTML = calls.map((c) => {
     const words = (c.preview || 'no words').slice(0, 42) + ((c.preview || '').length > 42 ? '…' : '');
     return `<option value="${c.id}">${when(c.started_at)} · ${fmtTime(c.secs)} · ${esc(words)}</option>`;
   }).join('');
-  pick.value = [...pick.options].some((o) => o.value === keep) ? keep : 'live';
+  if ([...pick.options].some((o) => o.value === keep)) pick.value = keep;
+  if (tab === 'history' && (view === 'none' || !calls.some((c) => c.id === view))) show(calls[0] ? calls[0].id : 'none');
   renderMods();
 }
 // Without timed turns: the providers' averages (ASR, LLM first token, first
@@ -1118,15 +1241,21 @@ function liveLatency() {
 }
 async function show(id) {
   view = id;
-  if (id === 'live') {
+  if (id === 'none') { // History, with no saved call yet
+    past = null; callPlayer.hide(); evReset(null);
+    convo.innerHTML = '<div class="empty"><div class="big">No saved calls yet</div>A call is kept here once it ends.</div>';
+    $('convoAside').textContent = '';
+    drawLatency(averages(lat.total), []); $('latAside').textContent = 'no saved calls · all-time provider averages';
+  } else if (id === 'live') {
     past = null;
     callPlayer.hide();
-    if (msgs.length) renderConvo(); else convo.innerHTML = '<div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div>';
+    if (msgs.length) renderConvo(); else { convo.innerHTML = '<div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div>'; $('convoAside').textContent = ''; }
     if (!inCall && ev.call && ev.call !== 'live') evReset(null);
     evPoll();
     liveLatency();
   } else {
     convo.innerHTML = '<div class="empty">Loading…</div>';
+    $('callPick').value = id;
     const d = await api(`calls/${id}`);
     if (view !== id) return; // another was picked meanwhile
     if (!d) { convo.innerHTML = '<div class="empty"><div class="big">Not found</div>That call is no longer saved.</div>'; return; }
@@ -1156,6 +1285,38 @@ function renderPast() {
   $('convoAside').textContent = `${t.filter((e) => e.speaker === 'user').length} from you · ${t.filter((e) => e.speaker === 'assistant').length} replies`;
 }
 $('callPick').onchange = () => show($('callPick').value);
+
+// ── tabs: the live call (only it; cleared when it ends), and History & voice
+// (past calls, latency, your voice and fillers). The conversation, events and
+// usage cards move to whichever tab is open. ──
+let tab = 'live';
+function setTab(t) {
+  tab = t;
+  for (const b of document.querySelectorAll('.tab')) b.setAttribute('aria-selected', String(b.dataset.tab === t));
+  $('tab-live').hidden = t !== 'live'; $('tab-history').hidden = t !== 'history';
+  $('callPick').hidden = t !== 'history';
+  if (t === 'history') {
+    $('histMain').append($('convoCard'), $('eventsCard'));
+    $('histSide').insertBefore($('usageCard'), $('voiceCard'));
+    show(calls.some((c) => c.id === $('callPick').value) ? $('callPick').value : calls[0] ? calls[0].id : 'none');
+    loadCalls();
+  } else {
+    for (const id of ['convoCard', 'eventsCard', 'usageCard']) $('liveSide').insertBefore($(id), $('agentCard'));
+    show('live');
+  }
+}
+document.querySelectorAll('.tab').forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
+// Arrow keys move between the tabs (the tablist pattern).
+$('tabLive').parentElement.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const next = tab === 'live' ? 'history' : 'live'; setTab(next); $(next === 'live' ? 'tabLive' : 'tabHistory').focus();
+});
+// The live view starts empty again when a call ends (the call is in History).
+function resetLive() {
+  msgs = []; liveTokens = ''; liveYou = ''; pendingTag = null; latHist.length = 0; lat.live = null; tlReset();
+  lvlO1 = lvlO2 = 0; splitAt = -1e9;
+  if (view === 'live') { convo.innerHTML = '<div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div>'; $('convoAside').textContent = ''; evReset(null); }
+}
 // ── events: what changed, in plain words (vesperd renders them from its
 // templates); grouped by turn; click one for the whole state right after it ──
 const ev = { call: null, rows: [], last: 0, all: false, busy: false };
@@ -1197,12 +1358,6 @@ async function evPoll() {
   ev.last = d.last; evAppend(d.events);
 }
 setInterval(evPoll, 1000);
-// The call just ended: its last events, from the saved call.
-async function evFinish() {
-  const id = ev.call; if (!id || view !== 'live') return;
-  const d = await api(`calls/${id}${ev.all ? '?all=1' : ''}`);
-  if (d && view === 'live' && ev.call === id) { evReset(id); evAppend(d.events || []); }
-}
 // A past call's events (with the quiet ones when "every frame" is on).
 async function evPast(id, d) {
   if (ev.all || !d) d = await api(`calls/${id}${ev.all ? '?all=1' : ''}`);
@@ -1303,8 +1458,8 @@ function connect(delay = 0) {
       switch (f.kind) {
         case 'hello': setControl(f.control); break;
         case 'idle': inCall = false; status('no call yet', ''); setControl(control); if (snap) onSnapshot(snap); break;
-        case 'call_started': if (f.audio && audio) stream(f.audio); else closeAudio(); inCall = true; starting = false; callStart = Date.now(); status('live call', 'live'); msgs = []; liveTokens = ''; latHist.length = 0; lat.live = null; if (view === 'live') { convo.innerHTML = ''; evReset(null); } loadCalls(); setControl(control); break;
-        case 'call_ended': closeAudio(); inCall = false; status('call ended', ''); setControl(control); if (snap) onSnapshot(snap); setTimeout(() => { loadCalls(); evFinish(); }, 1500); break;
+        case 'call_started': if (f.audio && audio) stream(f.audio); else closeAudio(); inCall = true; starting = false; callStart = Date.now(); status('live call', 'live'); resetLive(); if (view === 'live') convo.innerHTML = ''; loadCalls(); setControl(control); break;
+        case 'call_ended': closeAudio(); inCall = false; status('call ended', ''); setControl(control); resetLive(); if (snap) onSnapshot(snap); setTimeout(loadCalls, 1500); break;
         case 'snapshot': onSnapshot(f.snapshot); break;
         case 'usage': usage = f.usage; renderUsage(); break;
         case 'voice': voiceAnswer(f.voice); break;
@@ -1316,6 +1471,7 @@ function connect(delay = 0) {
   }, delay);
 }
 setControl(false);
+$('callPick').hidden = true;
 liveLatency(); renderMods();
 connect();
 })();

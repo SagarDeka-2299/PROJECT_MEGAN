@@ -425,6 +425,10 @@ impl Vad {
     pub async fn filter(&self, chunk: &[f32]) -> anyhow::Result<Vec<(Vec<f32>, bool)>> {
         self.inner.filter(chunk).await
     }
+
+    pub fn take_split(&self) -> Option<(Vec<f32>, Option<usize>)> {
+        self.inner.take_split()
+    }
 }
 
 /// Attempts per system 1 call. System 1 has no time limit (the turn waits
