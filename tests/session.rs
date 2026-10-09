@@ -899,7 +899,8 @@ async fn a_voice_that_takes_tokens_gets_the_reply_as_it_is_written() {
     assert!(!events.iter().any(|e| matches!(e, SessionEvent::Warn(w) if w.contains("live TTS failed"))), "{events:?}");
     let (said, flushes) = tts.log.lock().unwrap().clone();
     assert_eq!(said, REPLY, "every token, exactly as written");
-    assert_eq!(flushes, 3, "told to speak at each sentence's end");
+    // The text accumulator's cuts (min 5): "I am VESPER," | " your voice assistant." | …
+    assert_eq!(flushes, 4, "told to speak where the accumulator cuts (commas too, past min_len)");
     assert!(bytes > 0, "and it played");
     let prompt = rig.memory.compose("next").await;
     assert_eq!(prompt.messages[1].content, REPLY, "memory keeps the whole reply");

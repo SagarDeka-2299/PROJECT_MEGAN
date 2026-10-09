@@ -1,9 +1,16 @@
 //! # `audio::accumulator` — AudioAccumulator & Clause
 //!
-//! Two accumulators that mirror the Python `Accumulator` hierarchy:
+//! Accumulators that mirror the Python `Accumulator` hierarchy:
 //!
 //! - [`AudioAccumulator`] — fixed-size i16 byte chunker (replaces `AudioBytesAccumulatorFixedSize`)
-//! - [`Clause`]       — sentence-boundary string chunker (replaces `StrAccumulator`)
+//! - the **text accumulator** (replaces `StrAccumulator`): one rule for where
+//!   a chunk of LLM text ends ([`cut_point`]), with two front-ends for the
+//!   two kinds of voice:
+//!   - [`Clause`] — for a voice that takes **whole chunks** (a batch API, a
+//!     local TTS): the accumulator holds the text and hands out each chunk.
+//!   - [`Chunker`] — for a voice that **streams** and buffers on its side:
+//!     every piece of text goes on at once, and the accumulator only says
+//!     where a chunk ends ([`Piece::Cut`]: flush there).
 //!
 //! **CLAUSE — Chunked LLM-token Aggregation & Utterance Sentence Emitter.**
 //! It curates the raw LLM token stream into clean, TTS-ready sentences, holding
@@ -98,6 +105,32 @@ pub struct Clause {
 /// Sentence-ending punctuation characters recognised by Clause.
 const SENTENCE_ENDS: &[char] = &['.', '!', '?', ';', ','];
 
+/// Where the first chunk of `buffer` ends, by the accumulator's rule:
+/// `(end, skip)` — the chunk is `buffer[..end]`, then `skip` bytes (a space
+/// at a hard cut) belong to neither chunk; `None`: no chunk is complete yet.
+///
+/// - Past `max_len`: cut at the last space before it (snapped to a char
+///   boundary, always at least one character).
+/// - From `min_len` on: cut after the first of `. ! ? ; ,`.
+pub fn cut_point(buffer: &str, min_len: usize, max_len: usize) -> Option<(usize, usize)> {
+    if buffer.len() >= max_len {
+        let mut cap = max_len;
+        while !buffer.is_char_boundary(cap) {
+            cap -= 1;
+        }
+        let end = match buffer[..cap].rfind(' ') {
+            Some(i) if i > 0 => i,
+            _ if cap > 0 => cap,
+            _ => buffer.chars().next().map_or(0, char::len_utf8),
+        };
+        return Some((end, usize::from(buffer[end..].starts_with(' '))));
+    }
+    if buffer.len() < min_len {
+        return None;
+    }
+    buffer.find(SENTENCE_ENDS).map(|pos| (pos + 1, 0))
+}
+
 impl Clause {
     /// Create a new Clause with the given `min_len` and `max_len`.
     ///
@@ -121,50 +154,13 @@ impl Clause {
     pub fn push(&mut self, token: &str) -> Vec<String> {
         self.buffer.push_str(token);
         let mut sentences = Vec::new();
-
-        loop {
-            // ── Hard-cap path ──────────────────────────────────────────────
-            if self.buffer.len() >= self.max_len {
-                // Split at the last space before `max_len`; the cut is snapped
-                // to a char boundary so multi-byte text (emoji, Devanagari…)
-                // can never be sliced mid-character.
-                let mut cap = self.max_len;
-                while !self.buffer.is_char_boundary(cap) {
-                    cap -= 1;
-                }
-                let split_at = match self.buffer[..cap].rfind(' ') {
-                    Some(i) if i > 0 => i,
-                    // No space: cut at the boundary, but always make progress
-                    // (at least one whole character).
-                    _ if cap > 0 => cap,
-                    _ => self.buffer.chars().next().map_or(0, char::len_utf8),
-                };
-                let sentence: String = self.buffer.drain(..split_at).collect();
-                // Trim leading space left after drain
-                if self.buffer.starts_with(' ') {
-                    self.buffer.remove(0);
-                }
-                if !sentence.trim().is_empty() {
-                    sentences.push(sentence);
-                }
-                continue; // check if buffer still exceeds max
-            }
-
-            // ── Punctuation path (only after min_len) ────────────────────
-            if self.buffer.len() < self.min_len {
-                break;
-            }
-            if let Some(pos) = self.buffer.find(SENTENCE_ENDS) {
-                let sentence: String = self.buffer.drain(..=pos).collect();
-                if !sentence.trim().is_empty() {
-                    sentences.push(sentence);
-                }
-                // continue to check for more sentence endings
-            } else {
-                break;
+        while let Some((end, skip)) = cut_point(&self.buffer, self.min_len, self.max_len) {
+            let sentence: String = self.buffer.drain(..end).collect();
+            self.buffer.drain(..skip);
+            if !sentence.trim().is_empty() {
+                sentences.push(sentence);
             }
         }
-
         sentences
     }
 
@@ -180,6 +176,66 @@ impl Clause {
         }
     }
 
+}
+
+// ── Chunker ──────────────────────────────────────────────────────────────
+
+/// What the [`Chunker`] makes of the text pushed into it, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Piece {
+    /// Text to send on now (all of it, in order, is exactly the input).
+    Text(String),
+    /// A chunk ends here: a streaming voice flushes; a chunk voice would send
+    /// what it collected since the last cut.
+    Cut,
+}
+
+/// The text accumulator for a voice that streams: the same rule as
+/// [`Clause`] ([`cut_point`]), but nothing is held back — each push comes
+/// out as [`Piece::Text`] at once, split where a chunk ends, with a
+/// [`Piece::Cut`] there.
+pub struct Chunker {
+    min_len: usize,
+    max_len: usize,
+    /// The text since the last cut (already handed out as `Text`).
+    buffer: String,
+}
+
+impl Chunker {
+    pub fn new(min_len: usize, max_len: usize) -> Self {
+        Self { min_len, max_len: max_len.max(min_len + 1), buffer: String::new() }
+    }
+
+    pub fn push(&mut self, text: &str) -> Vec<Piece> {
+        let mut out = Vec::new();
+        let mut sent = self.buffer.len(); // bytes of the buffer already handed out
+        self.buffer.push_str(text);
+        while let Some((end, skip)) = cut_point(&self.buffer, self.min_len, self.max_len) {
+            if sent < end {
+                out.push(Piece::Text(self.buffer[sent..end].to_string()));
+            }
+            if !self.buffer[..end].trim().is_empty() {
+                out.push(Piece::Cut);
+            }
+            let after = end + skip;
+            if sent < after && skip > 0 {
+                out.push(Piece::Text(self.buffer[sent.max(end)..after].to_string())); // the space at a hard cut still goes on
+            }
+            self.buffer.drain(..after);
+            sent = sent.saturating_sub(after);
+        }
+        if sent < self.buffer.len() {
+            out.push(Piece::Text(self.buffer[sent..].to_string()));
+        }
+        out
+    }
+
+    /// The end of the text: a last `Cut` if anything is left since the last one.
+    pub fn finish(&mut self) -> Option<Piece> {
+        let left = !self.buffer.trim().is_empty();
+        self.buffer.clear();
+        left.then_some(Piece::Cut)
+    }
 }
 
 // ── Unit Tests ────────────────────────────────────────────────────────────────
@@ -265,5 +321,54 @@ mod tests {
         let last = f.flush();
         assert_eq!(last, Some("Hello".to_string()));
         assert!(f.flush().is_none()); // buffer should be empty now
+    }
+
+    // ── Chunker ──────────────────────────────────────────────────────────
+
+    /// The chunks a Chunker's output stands for: the text between cuts.
+    fn chunks(pieces: &[Piece]) -> Vec<String> {
+        let mut out = vec![String::new()];
+        for p in pieces {
+            match p {
+                Piece::Text(t) => out.last_mut().unwrap().push_str(t),
+                Piece::Cut => out.push(String::new()),
+            }
+        }
+        out.into_iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect()
+    }
+
+    #[test]
+    fn chunker_hands_out_all_text_at_once_and_cuts_where_clause_does() {
+        let streams: [&[&str]; 4] = [
+            &["Hello", " there", ", how are", " you today? I", " am fine.", " Bye"],
+            &["Sure. ", "Here is a long line without any punctuation at all that keeps going and going past the cap"],
+            &["नमस्ते दोस्त", ", आप कैसे", " हैं? 🙂🙂", " ठीक"],
+            &["a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t.u.v.w.x.y.z"],
+        ];
+        for tokens in streams {
+            let (mut chunker, mut clause) = (Chunker::new(10, 40), Clause::new(10, 40));
+            let (mut pieces, mut sentences) = (Vec::new(), Vec::new());
+            for t in tokens {
+                let got = chunker.push(t);
+                // Nothing held back: everything pushed so far has come out.
+                pieces.extend(got);
+                let text: String = pieces.iter().filter_map(|p| if let Piece::Text(t) = p { Some(t.as_str()) } else { None }).collect();
+                let pushed: String = tokens[..=tokens.iter().position(|x| x == t).unwrap()].concat();
+                assert_eq!(text, pushed, "every piece goes on at once, exactly");
+                sentences.extend(clause.push(t));
+            }
+            pieces.extend(chunker.finish());
+            sentences.extend(clause.flush());
+            let sentences: Vec<String> = sentences.iter().map(|s| s.trim().to_string()).collect();
+            assert_eq!(chunks(&pieces), sentences, "the same chunks as Clause: {tokens:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_inside_a_token_splits_it_there() {
+        let mut c = Chunker::new(5, 150);
+        assert_eq!(c.push("Hello there. And"), vec![Piece::Text("Hello there.".into()), Piece::Cut, Piece::Text(" And".into())]);
+        assert_eq!(c.finish(), Some(Piece::Cut));
+        assert_eq!(c.finish(), None);
     }
 }

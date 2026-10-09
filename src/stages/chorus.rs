@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::audio::{level, Clause, Resampler};
+use crate::audio::{level, Chunker, Clause, Piece, Resampler};
 use crate::control::{PipeRx, PipeTx};
 use crate::events::SessionEvent;
 use crate::resilience::{Speech, Tts};
@@ -283,6 +283,9 @@ async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Tts, run: u64, sentences: &
     let (mut fresh, mut started, mut samples, mut open) = (String::new(), false, 0usize, true);
     // Everything sent so far (for spacing), and what was sent since the last flush.
     let (mut all, mut unflushed) = (String::new(), String::new());
+    // Tokens go on at once; the text accumulator says where to flush (the
+    // voice buffers on its side). Sentences (not tokens) are flushed one by one.
+    let mut chunker = Chunker::new(ctx.spec.str_accumulator_min_len, ctx.spec.str_accumulator_max_len);
     let mut failure: Option<anyhow::Error> = None;
     let mut finished: Option<anyhow::Result<()>> = None;
     loop {
@@ -292,25 +295,31 @@ async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Tts, run: u64, sentences: &
                     continue; // a sentence of only tags: nothing to say
                 }
                 let piece = spaced(&all, &text, tokens);
-                // Sentences are spoken one by one; tokens at each sentence's end.
-                if tokens && unflushed.is_empty() && !piece.trim().is_empty() {
-                    ctx.events.emit(SessionEvent::TtsTextStarted { sentence_idx: *idx + 1 });
+                let parts = if tokens { chunker.push(&piece) } else { vec![Piece::Text(piece.clone()), Piece::Cut] };
+                let mut sent_ok = Ok(());
+                for part in parts {
+                    sent_ok = match part {
+                        Piece::Text(t) => {
+                            if tokens && unflushed.is_empty() && !t.trim().is_empty() {
+                                ctx.events.emit(SessionEvent::TtsTextStarted { sentence_idx: *idx + 1 });
+                            }
+                            unflushed.push_str(&t);
+                            s.say(&t).await
+                        }
+                        Piece::Cut => s.flush().await.map(|()| {
+                            *idx += 1;
+                            ctx.events.emit(SessionEvent::TtsActive { sentence_idx: *idx, chars: unflushed.trim().chars().count() });
+                            unflushed.clear();
+                        }),
+                    };
+                    if sent_ok.is_err() {
+                        break;
+                    }
                 }
-                unflushed.push_str(&piece);
-                let speak = !tokens || unflushed.trim_end().ends_with(['.', '!', '?']);
-                let sent_ok = match s.say(&piece).await {
-                    Ok(()) if speak => s.flush().await,
-                    r => r,
-                };
                 if let Err(e) = sent_ok {
                     unsent.push_front(text);
                     failure = Some(e);
                     break;
-                }
-                if speak {
-                    *idx += 1;
-                    ctx.events.emit(SessionEvent::TtsActive { sentence_idx: *idx, chars: unflushed.trim().chars().count() });
-                    unflushed.clear();
                 }
                 all.push_str(&piece);
                 fresh.push_str(&piece);
@@ -321,7 +330,18 @@ async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Tts, run: u64, sentences: &
             break;
         }
         if !open && unsent.is_empty() && finishing.is_none() && finished.is_none() {
-            if let Some(s) = session.take() {
+            if let Some(mut s) = session.take() {
+                // The reply's last words: flushed before the session finishes.
+                if let Some(Piece::Cut) = chunker.finish() {
+                    match s.flush().await {
+                        Ok(()) => {
+                            *idx += 1;
+                            ctx.events.emit(SessionEvent::TtsActive { sentence_idx: *idx, chars: unflushed.trim().chars().count() });
+                            unflushed.clear();
+                        }
+                        Err(e) => warn!(target: "chorus", "last flush failed (finishing anyway): {e:#}"),
+                    }
+                }
                 finishing = Some(s.finish());
             }
         }
