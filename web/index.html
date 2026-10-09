@@ -75,20 +75,22 @@ header { display: flex; align-items: center; gap: 12px; height: 64px; }
 .live { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr) auto; grid-template-areas: "status convo" "voices convo" "pipe convo" "pipe agent"; }
 #statusCard { grid-area: status; } #voicesCard { grid-area: voices; } #pipeCard { grid-area: pipe; } #convoCard { grid-area: convo; } #agentCard { grid-area: agent; }
 /* History: the conversations (closable), usage over latency, the conversation over its pipeline */
-.history { grid-template-columns: 260px minmax(0, 1fr) minmax(380px, 0.85fr); grid-template-rows: minmax(0, 1fr); grid-template-areas: "list convo insight"; }
-.history.nolist { grid-template-columns: 48px minmax(0, 1fr) minmax(380px, 0.85fr); }
-#callsCard { grid-area: list; } #insightCard { grid-area: insight; }
-/* This call: Pipeline · Usage · Latency */
-.ipane { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; }
-#insightCard .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-#insightCard .allonly { display: none; }
-#insightCard .latbody { flex: 1; min-height: 0; overflow-y: auto; }
+.history { grid-template-columns: 260px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); grid-template-areas: "list convo"; }
+.history.nolist { grid-template-columns: 48px minmax(0, 1fr); }
+#callsCard { grid-area: list; }
+/* History's one card: Conversation · Events · Pipeline · Usage · Latency, the recording above all */
+.histonly { display: none; }
+#page-history .histonly { display: inline-flex; }
+.cpane { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; }
+#histUsage .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; align-content: start; }
+#histUsage .allonly { display: none; }
+#histLat .latbody, #latencyCard .latbody { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 32px; align-content: start; }
+#histLat .mods-head, #latencyCard .mods-head { margin-top: 0; }
+#histLat .mods, #latencyCard .mods { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.log .ev.now { background: color-mix(in srgb, var(--lavender) 32%, transparent); }
 /* Analytics: every call, usage across, latency below */
 .analytics { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
 #usageCard .stats { grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 10px; }
-#latencyCard .latbody { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 32px; align-content: start; }
-#latencyCard .mods-head { margin-top: 0; }
-#latencyCard .mods { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 /* Voices: User voices · Agent voices */
 .voices2 { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
 .subtabs { justify-self: start; }
@@ -150,14 +152,22 @@ canvas.wave.split { height: 32px; }
 
 /* pipeline: a row per stage on the voices' time axis (Live), or the whole call (History) */
 .pview { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.tl { flex: 1; min-height: 0; overflow: hidden; display: grid; grid-template-columns: 92px 1fr; grid-template-rows: repeat(12, minmax(0, 1fr)); }
-.tl .lane { display: flex; flex-direction: column; justify-content: center; min-width: 0; padding-right: 8px; container-type: size; }
+.tl { position: relative; flex: 1; min-height: 0; overflow: hidden; display: grid; grid-template-columns: 96px 1fr; grid-template-rows: repeat(12, minmax(0, 1fr)) 46px; }
+.tl .lane { display: flex; flex-direction: column; justify-content: center; min-width: 0; margin: 1px 6px 1px 0; padding: 0 6px; border-radius: 7px; container-type: size; transition: background 120ms; }
+.tl .lane.on { background: color-mix(in srgb, var(--hue) 40%, transparent); }
+.tl .lane.on[data-kind=ok] { background: color-mix(in srgb, var(--success) 26%, transparent); }
+.tl .lane.on[data-kind=bad] { background: color-mix(in srgb, var(--error) 24%, transparent); }
+.tl .lane.on[data-kind=warn] { background: color-mix(in srgb, var(--vesper) 30%, transparent); }
+.tl .lane.on .name { color: var(--ink); }
+.tl-tip { position: absolute; z-index: 3; pointer-events: none; max-width: 300px; padding: 7px 10px; border-radius: 10px; background: var(--ink-2); color: var(--canvas); font: 500 12px/1.4 var(--sans); box-shadow: var(--shadow); white-space: nowrap; }
+.tl-tip b { font-weight: 600; } .tl-tip span { display: block; opacity: 0.8; font: 500 11.5px/1.4 var(--mono); }
 @container (max-height: 29px) { .tl .lane .state { display: none; } }
 .tl .lane .name { font: 500 12px/1.15 var(--sans); color: var(--ink-2); }
 .tl .lane .state { font-size: 10.5px; line-height: 1.25; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tl .lane.on .state { color: var(--ink-2); }
 .tl canvas { grid-column: 2; width: 100%; height: 100%; min-height: 0; display: block; }
-.history .tl canvas { cursor: pointer; }
+.history .tl canvas { cursor: crosshair; }
+.history .tl canvas.dragging { cursor: grabbing; }
 
 /* History: the saved conversations, newest first */
 .calls { padding: 18px 10px 10px; }
@@ -382,9 +392,8 @@ header .btn { height: 34px; }
 @media (max-width: 1080px) {
   .live, .history, .history.nolist, .voices2, .config { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
   .live { grid-template-areas: "status" "voices" "convo" "pipe" "agent"; }
-  .history, .history.nolist { grid-template-areas: "list" "convo" "insight"; }
-  #insightCard { height: 460px; }
-  .vpane, #latencyCard .latbody { grid-template-columns: minmax(0, 1fr); }
+  .history, .history.nolist { grid-template-areas: "list" "convo"; }
+  .vpane, #latencyCard .latbody, #histLat .latbody { grid-template-columns: minmax(0, 1fr); }
   #usageCard .stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .history.nolist .rail { flex-direction: row; justify-content: center; }
   .rail span { writing-mode: horizontal-tb; }
@@ -403,6 +412,10 @@ header .btn { height: 34px; }
   .sub { white-space: normal; }
   .waves, .tl { grid-template-columns: 76px 1fr; }
   .minis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #convoCard > .eyebrow { flex-wrap: wrap; row-gap: 8px; }
+  #convoCard > .eyebrow .segs { max-width: 100%; overflow-x: auto; }
+  #convoCard > .eyebrow .aside { margin-left: 0; flex-wrap: wrap; }
+  #zoomTools > .note:first-child { display: none; }
   #usageCard .stats, #latencyCard .mods { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .card { padding: 16px; }
 }
@@ -450,12 +463,15 @@ header .btn { height: 34px; }
     </section>
 
     <section class="card" id="convoCard">
-      <p class="eyebrow"><span class="segs" role="tablist" aria-label="Conversation view"><button class="seg on" role="tab" data-cview="chat" aria-selected="true">Conversation</button><button class="seg" role="tab" data-cview="events" aria-selected="false">Events</button></span>
-        <span class="aside"><span class="note" id="convoAside"></span><span class="evtools" id="evTools" hidden><span class="note" id="evCount">0 events</span><button class="seg" id="evAll" title="also show mic levels, tokens and other per-frame changes">every frame</button></span></span></p>
+      <p class="eyebrow"><span class="segs" role="tablist" aria-label="Conversation view"><button class="seg on" role="tab" data-cview="chat" aria-selected="true">Conversation</button><button class="seg" role="tab" data-cview="events" aria-selected="false">Events</button><button class="seg histonly" role="tab" data-cview="pipe" aria-selected="false">Pipeline</button><button class="seg histonly" role="tab" data-cview="usage" aria-selected="false">Usage</button><button class="seg histonly" role="tab" data-cview="lat" aria-selected="false">Latency</button></span>
+        <span class="aside"><span class="note" id="convoAside"></span><span class="evtools" id="evTools" hidden><span class="note" id="evCount">0 events</span><button class="seg" id="evAll" title="also show mic levels, tokens and other per-frame changes">every frame</button></span><span class="evtools" id="zoomTools" hidden><span class="note">pinch or ctrl+scroll to zoom · drag to move · click to jump</span><button class="seg" id="zoomOut" aria-label="Zoom out">−</button><span class="note" id="zoomLvl">1×</span><button class="seg" id="zoomIn" aria-label="Zoom in">+</button><button class="seg" id="zoomFit">Fit</button></span></span></p>
       <div class="player callplayer" id="callPlayer" hidden></div>
       <div class="lanekey" id="callKey" hidden><span><i class="you"></i>You</span><span id="keySplit" hidden><i class="split"></i>Others (split)</span><span><i class="vesper"></i>VESPER</span></div>
       <div class="convo" id="convo"><div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div></div>
       <div class="log" id="log" aria-label="events of the conversation" hidden></div>
+      <div class="cpane" id="histPipe" hidden></div>
+      <div class="cpane" id="histUsage" hidden></div>
+      <div class="cpane" id="histLat" hidden></div>
     </section>
 
     <section class="card agent" id="agentCard">
@@ -483,12 +499,6 @@ header .btn { height: 34px; }
       <p class="eyebrow">Conversations <span class="aside"><span class="note" id="callCount"></span><button class="iconbtn" id="listClose" aria-label="Hide the conversations">×</button></span></p>
       <div class="calllist" id="callList" role="listbox" aria-label="Saved conversations"></div>
     </section>
-      <section class="card" id="insightCard">
-        <p class="eyebrow"><span class="segs" role="tablist" aria-label="This call"><button class="seg on" role="tab" data-ipane="pipe" aria-selected="true">Pipeline</button><button class="seg" role="tab" data-ipane="usage" aria-selected="false">Usage</button><button class="seg" role="tab" data-ipane="lat" aria-selected="false">Latency</button></span><span class="aside note" id="insightAside">the whole call · click to jump there</span></p>
-        <div class="ipane" data-ip="pipe" id="histPipe"></div>
-        <div class="ipane" data-ip="usage" id="histUsage" hidden></div>
-        <div class="ipane" data-ip="lat" id="histLat" hidden></div>
-      </section>
   </main>
 
   <main class="page analytics" id="page-analytics" role="tabpanel" aria-labelledby="tabAnalytics" hidden>
@@ -648,28 +658,33 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 let snap = null, control = false, inCall = false, callStart = 0, lastEventAt = 0, events = 0;
 const now = () => performance.now();
 
-// ── pipeline: what the waveforms do not show, on their time axis. A row per
-// stage; spans (busy, open until closed) and marks (one-off), from the events ──
+// ── pipeline: what each stage did and when. Live: on the voices' time axis;
+// History: the whole saved call (zoom, pan), on the recording's own clock.
+// A row per stage: spans (busy; several at once stack) and marks (a moment);
+// green = found / done, red = not. No words on the timeline: the row's name
+// lights up while it works, and hovering a piece tells what and when (ms). ──
 const ROWS = [
   ['vad', 'VAD', '--sky'], ['split', 'Split', '--lavender'], ['asr', 'ASR', '--sky'], ['turn', 'Turn', '--lavender'],
   ['filler', 'Fillers', '--mint'], ['context', 'Context', '--mint'], ['vector', 'Vectors', '--mint'], ['brain', 'Brain', '--lavender'],
   ['agent', 'Back brain', '--rose'], ['tts', 'TTS', '--peach'], ['play', 'Playback', '--peach'], ['fault', 'Faults', '--error'],
 ];
 const ROW = Object.fromEntries(ROWS.map(([id], i) => [id, i]));
+const AXIS = 46; // px under the rows: the time labels
 const tlEl = $('tl');
-tlEl.insertAdjacentHTML('afterbegin', ROWS.map(([id, name], i) => `<div class="lane" id="tr-${id}" style="grid-row:${i + 1}"><span class="name">${name}</span><span class="state" id="ts-${id}">idle</span></div>`).join(''));
-$('tlCanvas').style.gridRow = `1 / ${ROWS.length + 1}`;
-// Two timelines: the live call's (on the page's clock, sliding with the voices)
-// and a saved call's (its events replayed through the same rules on the call's
-// clock; drawn whole). `tl` is the one being filled.
+tlEl.insertAdjacentHTML('afterbegin', ROWS.map(([id, name, hue], i) => `<div class="lane" id="tr-${id}" style="grid-row:${i + 1};--hue:var(${hue})"><span class="name">${name}</span><span class="state" id="ts-${id}">—</span></div>`).join(''));
+tlEl.insertAdjacentHTML('beforeend', '<div class="tl-tip" id="tlTip" hidden></div>');
+$('tlCanvas').style.gridRow = `1 / ${ROWS.length + 2}`;
+// Two timelines: the live call's (this page's clock) and a saved call's (its
+// events replayed through the same rules on the call's clock). `tl` is the one being filled.
 const liveTl = { spans: [], marks: [], open: {}, t: performance.now() };
 let tl = liveTl, tlClock = null, pastTl = null;
 const tnow = () => tlClock ?? now();
-// A span per row at a time: opening another closes the one before.
-function spanOpen(row, label) { const o = tl.open[row]; if (o && o.label === label) return o; spanClose(row); const s = { row, a: tnow(), b: null, last: tnow(), label }; tl.open[row] = s; tl.spans.push(s); return s; }
-function spanClose(row, label) { const s = tl.open[row]; if (!s) return; s.b = tnow(); if (label) s.label = label; delete tl.open[row]; }
+// Spans are keyed within a row: one open per key, several keys at once (parallel work).
+function spanOpen(row, label, kind = '', key = '') { const k = `${row}|${key}`, o = tl.open[k]; if (o && o.label === label) return o; spanClose(row, null, null, key); const s = { row, a: tnow(), b: null, last: tnow(), label, kind }; tl.open[k] = s; tl.spans.push(s); return s; }
+function spanClose(row, label, kind, key = '') { const k = `${row}|${key}`, s = tl.open[k]; if (!s) return; s.b = tnow(); if (label) s.label = label; if (kind != null) s.kind = kind; delete tl.open[k]; }
 // A span kept open by a stream of events; it closes `gap` ms after the last.
-function touch(row, label, gap = 300) { const s = tl.open[row] && tl.open[row].label === label ? tl.open[row] : spanOpen(row, label); s.last = tnow(); s.gap = gap; }
+function touch(row, label, gap = 300, kind = '') { const o = tl.open[`${row}|`], s = o && o.label === label ? o : spanOpen(row, label, kind); s.last = tnow(); s.gap = gap; s.kind = kind; return s; }
+function addSpan(row, a, b, label, kind = '') { tl.spans.push({ row, a, b, last: b, label, kind }); }
 function mark(row, label, kind = '') { tl.marks.push({ row, t: tnow(), label, kind }); }
 function tlReset() { liveTl.spans = []; liveTl.marks = []; liveTl.open = {}; }
 // A saved call's timeline from its events (`/api/calls/<id>/timeline`).
@@ -683,123 +698,180 @@ function buildPast(events, endMs) {
   t.end = Math.max(endMs, 1000, ...t.spans.map((s) => s.b), ...t.marks.map((m) => m.t));
   return t;
 }
-const quote = (t, n = 28) => `“${t.length > n ? t.slice(0, n) + '…' : t}”`;
+const quote = (t, n = 40) => `“${t.length > n ? t.slice(0, n) + '…' : t}”`;
 function tlEvent(type, data) {
   switch (type) {
-    case 'vad_frame': if (data.is_speech) touch('vad', 'speech', 200); break;
-    case 'barge_in': mark('vad', 'barge-in', 'bad'); spanClose('filler', 'words → barge-in'); break;
-    case 'voices_split': touch('split', data.user == null ? 'none is yours' : `yours: voice ${data.user + 1}`, 400); break;
-    case 'asr_busy': if (data) spanOpen('asr', 'transcribing'); else spanClose('asr'); break;
-    case 'user_hearing': if (data) touch('asr', 'streaming words', 600); break;
-    case 'user_transcript': mark('asr', quote(data)); break;
-    case 'silence_countdown': touch('turn', 'silence timer', 400); tl.open.turn.left = data.remaining_ms; break;
-    case 'turn_judged': mark('turn', data.complete ? 'judge: done' : data.garbled ? 'judge: unclear' : `judge: not done${data.filler ? ' · ' + quote(data.filler, 14) : ''}`); break;
-    case 'turn_judge_failed': mark('turn', 'judge failed / timed out', 'bad'); break;
-    case 'gate_fired': spanClose('turn'); mark('turn', data.path === 'fast' ? 'ended by the judge' : 'silence timeout', data.path === 'fast' ? '' : 'warn'); mark('context', 'compose prompt'); break;
-    case 'filler_heard': mark('filler', `${quote(data.text, 14)} ${data.score.toFixed(2)} · before ASR · kept talking`, 'ok'); break;
-    case 'playback_held': spanOpen('filler', 'paused · transcribing the sound'); break;
-    case 'playback_resumed': spanClose('filler', 'no words → resumed'); mark('filler', 'no words → resumed'); break;
-    case 'aside': spanClose('filler', 'words → went on'); mark('filler', `${quote(data.said, 16)} · after ASR · went on`, 'ok'); break;
-    case 'compaction_started': spanOpen('context', `summarising ${data.turns} turns · async`); break;
-    case 'compaction_done': spanClose('context', data.ok ? `folded ${data.turns} turns` : 'summary failed'); if (!data.ok) mark('context', 'summary failed', 'bad'); break;
-    case 'cache_lookup': mark('vector', `cache ${{ as_is: 'as-is', as_context: 'as context', miss: 'miss' }[data.route]} ${data.score.toFixed(2)}`, data.route === 'miss' ? '' : 'ok'); break;
-    case 'state': if (data === 'thinking') spanOpen('brain', 'thinking'); else if (tl.open.brain && tl.open.brain.label === 'thinking') spanClose('brain'); break;
-    case 'llm_streaming': if (data) spanOpen('brain', 'writing'); else spanClose('brain'); break;
-    case 'llm_token_count': if (tl.open.brain) tl.open.brain.label = `writing · ${data} tokens`; break;
-    case 'insert_queued': mark('agent', `queued ${data.kind}`); break;
-    case 'insert_started': spanOpen('agent', data.kind === 'event' ? `event ${quote(data.text, 16)}` : `inserted ${data.kind}`); break;
-    case 'insert_delivered': spanClose('agent'); break;
-    case 'insert_dropped': spanClose('agent'); mark('agent', 'insert dropped', 'warn'); break;
-    case 'agent_interrupt': mark('agent', 'interrupt', 'bad'); break;
-    case 'cache_updated': mark('agent', `cache now ${data.entries}`); break;
-    case 'tts_active': spanOpen('tts', `sentence ${data.sentence_idx}`); break;
-    case 'tts_synthesized': spanClose('tts', data.cached ? `sentence ${data.sentence_idx} · cached` : null); break;
-    case 'playback_queued': touch('play', 'playing', 250); break;
+    case 'vad_frame': if (data.is_speech) touch('vad', 'you are speaking', 200); break;
+    case 'vad_segment': addSpan('vad', tnow(), data.end, 'you are speaking'); break;
+    case 'barge_in': mark('vad', 'barge-in: you cut VESPER off', 'warn'); spanClose('filler', 'words → barge-in', 'bad'); break;
+    case 'voices_split': touch('split', data.user == null ? 'split: none of the voices is yours' : `split: voice ${data.user + 1} is yours`, 400, data.user == null ? 'bad' : 'ok'); break;
+    case 'hearing_start': spanOpen('asr', 'streaming the words', '', 'stream'); break;
+    case 'user_hearing': if (data && !tl.open['asr|stream']) spanOpen('asr', 'streaming the words', '', 'stream'); break;
+    case 'asr_busy': if (data) spanOpen('asr', 'final transcription', '', 'final'); else spanClose('asr', null, null, 'final'); break;
+    case 'user_transcript': spanClose('asr', null, 'ok', 'stream'); mark('asr', `heard ${quote(data)}`, 'ok'); break;
+    case 'silence_countdown': touch('turn', 'silence timer', 400).left = data.remaining_ms; break;
+    case 'turn_judged': mark('turn', data.complete ? 'judge: the turn is done' : data.garbled ? 'judge: unclear, asked to repeat' : `judge: not done${data.filler ? ', said ' + quote(data.filler, 20) : ''}`, data.complete ? 'ok' : data.garbled ? 'bad' : ''); break;
+    case 'turn_judge_failed': mark('turn', 'judge failed or timed out', 'bad'); break;
+    case 'gate_fired': spanClose('turn'); mark('turn', data.path === 'fast' ? 'turn ended by the judge' : 'turn ended by the silence timeout', data.path === 'fast' ? 'ok' : 'warn'); mark('context', 'prompt composed'); break;
+    case 'filler_heard': mark('filler', `filler ${quote(data.text, 20)} found (${data.score.toFixed(2)}) before ASR: VESPER kept talking`, 'ok'); break;
+    case 'playback_held': spanOpen('filler', 'paused: transcribing the sound'); break;
+    case 'playback_resumed': spanClose('filler', 'no words: VESPER resumed', 'ok'); break;
+    case 'aside': spanClose('filler', 'words: VESPER went on', 'ok'); mark('filler', `${quote(data.said, 24)} after ASR: VESPER went on`, 'ok'); break;
+    case 'compaction_started': spanOpen('context', `summarising ${data.turns} turns (in the background)`); break;
+    case 'compaction_done': spanClose('context', data.ok ? `folded ${data.turns} turns into the summary` : 'summary failed', data.ok ? 'ok' : 'bad'); break;
+    case 'cache_lookup': mark('vector', `semantic cache: ${{ as_is: 'used as it is', as_context: 'used as context', miss: 'no match' }[data.route]} (${data.score.toFixed(2)})`, data.route === 'miss' ? 'bad' : 'ok'); break;
+    case 'state': if (data === 'thinking') spanOpen('brain', 'waiting for the first token'); else if (tl.open['brain|'] && tl.open['brain|'].label === 'waiting for the first token') spanClose('brain'); break;
+    case 'llm_streaming': if (data) spanOpen('brain', 'writing the reply'); else spanClose('brain', null, 'ok'); break;
+    case 'insert_queued': mark('agent', `the agent queued ${data.kind === 'event' ? 'an event' : 'a ' + data.kind}`); break;
+    case 'insert_started': spanOpen('agent', data.kind === 'event' ? `event ${quote(data.text, 24)}` : `inserted ${data.kind}`); break;
+    case 'insert_delivered': spanClose('agent', null, 'ok'); break;
+    case 'insert_dropped': spanClose('agent', null, 'bad'); break;
+    case 'agent_interrupt': mark('agent', 'the agent interrupted VESPER', 'warn'); break;
+    case 'cache_updated': mark('agent', `semantic cache now holds ${data.entries}`); break;
+    case 'tts_active': spanOpen('tts', `sentence ${data.sentence_idx}`, '', data.sentence_idx); break;
+    case 'tts_synthesized': spanClose('tts', data.cached ? `sentence ${data.sentence_idx} (from the phrase cache)` : null, 'ok', data.sentence_idx); break;
+    case 'playback_queued': touch('play', 'audio to the speaker', 250); break;
+    case 'playback_segment': addSpan('play', tnow(), data.end, 'audio to the speaker'); break;
     case 'error': case 'fatal': mark('fault', String(data), 'bad'); break;
     case 'warn': mark('fault', String(data), 'warn'); break;
-    case 'provider_failover': mark('fault', `${data.slot} failed over`, 'warn'); break;
-    case 'stage_restarted': mark('fault', `${data.stage} restarted`, 'warn'); break;
+    case 'provider_failover': mark('fault', `${data.slot} failed over: ${data.reason}`, 'warn'); break;
+    case 'stage_restarted': mark('fault', `stage ${data.stage} restarted`, 'warn'); break;
     case 'events_shed': mark('fault', `${data.count} events dropped`, 'warn'); break;
   }
 }
-$('tlCanvas').onclick = (e) => { if (view === 'live' || !pastTl) return; const r = e.currentTarget.getBoundingClientRect(); callPlayer.seek(((e.clientX - r.left) / r.width) * pastTl.end / 1000); };
-// The window both the waveforms and the pipeline show: a bar per 40 ms.
+// The window both the waveforms and the pipeline show live: a bar per 40 ms.
 const SLOT = 40, windowOf = (w) => Math.min(240, Math.floor(w / 4)) * SLOT;
-// Grid lines at least ~70 px apart, on a round number of seconds.
-const tickMs = (span, w) => ([1, 2, 5, 10, 15, 30, 60, 120, 300, 600].find((s) => (w * s * 1000) / span >= 70) || 1200) * 1000;
+// Ticks at least ~44 px apart on a round step (from 10 ms up).
+const tickMs = (span, w) => [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 15000, 30000, 60000, 120000, 300000, 600000].find((s) => (w * s) / span >= 44) || 1200000;
+const tickLabel = (ms, step) => (ms >= 60000 && step >= 1000 ? `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, '0')}` : `${(ms / 1000).toFixed(step < 100 ? 2 : step < 1000 ? 1 : 0)} s`);
+const fmtMs = (v) => `${Math.round(v).toLocaleString()} ms`;
+// History: zoom (1× = the whole call) and the window's start (ms); what was drawn last, for hovering.
+const zoom = { z: 1, from: 0 };
+let drawn = null, hoverAt = null;
+function kindColor(kind, hue) { return kind === 'ok' ? cssVar('--success') : kind === 'bad' ? cssVar('--error') : kind === 'warn' ? cssVar('--vesper') : cssVar(hue); }
 function drawTimeline() {
   const c = $('tlCanvas'), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
   if (!w || !h) return;
-  if (c.width !== w * dpr || c.height !== h * dpr) { c.width = w * dpr; c.height = h * dpr; }
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
   const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
-  const past = view !== 'live', tl = past ? pastTl : liveTl, rh = h / ROWS.length;
+  const past = view !== 'live', T = past ? pastTl : liveTl, h0 = h - AXIS, rh = h0 / ROWS.length;
   g.strokeStyle = cssVar('--hairline'); g.lineWidth = 1;
-  for (let i = 1; i < ROWS.length; i++) { g.beginPath(); g.moveTo(0, Math.round(i * rh) + 0.5); g.lineTo(w, Math.round(i * rh) + 0.5); g.stroke(); }
-  if (!tl) { for (const [id] of ROWS) { $('ts-' + id).textContent = '—'; $('tr-' + id).classList.remove('on'); } return; }
-  let t0, t1;
-  if (past) { t0 = 0; t1 = tl.end; } else {
-    if (inCall) tl.t = now(); // between calls the timeline stands still
-    t1 = tl.t; t0 = t1 - windowOf(w);
-    // Close streamed spans that went quiet; forget what scrolled out.
-    for (const [row, s] of Object.entries(tl.open)) if (s.gap && t1 - s.last > s.gap) { s.b = s.last; delete tl.open[row]; }
-    tl.spans = tl.spans.filter((s) => s.b == null || s.b > t0 - 1000); tl.marks = tl.marks.filter((m) => m.t > t0 - 1000);
-  }
-  const span = t1 - t0, x = (t) => ((t - t0) / span) * w, step = past ? tickMs(span, w) : 1000;
-  g.globalAlpha = 0.5;
-  for (let s = Math.ceil(t0 / step) * step; s < t1; s += step) { g.beginPath(); g.moveTo(Math.round(x(s)) + 0.5, 0); g.lineTo(Math.round(x(s)) + 0.5, h); g.stroke(); }
-  g.globalAlpha = 1; g.font = `500 11px ${cssVar('--sans')}`; g.textBaseline = 'middle';
-  const ink = cssVar('--ink-2'), bad = cssVar('--error'), ok = cssVar('--success');
-  for (const s of tl.spans) {
-    const i = ROW[s.row], [, , hue] = ROWS[i], a = Math.max(0, x(s.a)), b = Math.min(w, x(s.b ?? t1));
-    if (b <= 0 || b - a < 1) continue;
-    const y = i * rh + rh * 0.2, bh = rh * 0.6;
-    g.fillStyle = cssVar(hue); g.globalAlpha = s.b == null ? 0.9 : 0.55;
-    g.beginPath(); g.roundRect(a, y, Math.max(3, b - a), bh, 4); g.fill(); g.globalAlpha = 1;
-    s.box = [x(s.a), b, y, bh];
-  }
-  // Diamonds first; then each label, if it fits before the next diamond on its row.
-  const shown = tl.marks.map((m) => ({ m, i: ROW[m.row], mx: x(m.t) })).filter((d) => d.mx >= -6 && d.mx <= w).sort((a, b) => a.mx - b.mx);
-  const xs = {}; for (const d of shown) (xs[d.i] ||= []).push(d.mx);
-  const nextAfter = (i, at) => (xs[i] || []).find((v) => v > at + 1) ?? w + 4;
-  for (const { m, i, mx } of shown) {
-    const [, , hue] = ROWS[i], y = i * rh + rh / 2;
-    g.fillStyle = m.kind === 'bad' ? bad : m.kind === 'ok' ? ok : m.kind === 'warn' ? cssVar('--vesper') : cssVar(hue);
-    g.beginPath(); g.moveTo(mx, y - 5); g.lineTo(mx + 5, y); g.lineTo(mx, y + 5); g.lineTo(mx - 5, y); g.closePath(); g.fill();
-  }
-  const room = {}, ends = []; // per row: where the last label ended (a label never covers another)
-  for (const { m, i, mx } of shown) {
-    const y = i * rh + rh / 2, tw = g.measureText(m.label).width;
-    let end = mx + 6;
-    if (mx + 8 > (room[i] ?? -1e9) && mx + 14 + tw < nextAfter(i, mx)) { g.fillStyle = ink; g.fillText(m.label, mx + 8, y); end = room[i] = mx + 14 + tw; }
-    ends.push([i, mx, end]);
-  }
-  for (const s of tl.spans) {
-    if (!s.box) continue;
-    const [start, b, y, bh] = s.box, a = Math.max(0, start), i = ROW[s.row]; s.box = null;
-    // The silence timer shows what is left of it.
-    const text = s.left != null && s.b == null ? `${s.label} · ${(s.left / 1000).toFixed(1)} s` : s.label;
-    const from = Math.max(a + 6, ...ends.filter(([r, mx]) => r === i && mx >= start - 6 && mx <= b).map(([, , e]) => e)), to = Math.min(b, nextAfter(i, from) - 6);
-    if (to - from > 34) { g.save(); g.beginPath(); g.rect(from, y, to - from, bh); g.clip(); g.fillStyle = ink; g.fillText(text, from, y + bh / 2); g.restore(); }
-  }
-  // A saved call: where the recording is, and how much each row did.
+  for (let i = 1; i <= ROWS.length; i++) { g.beginPath(); g.moveTo(0, Math.round(i * rh) + 0.5); g.lineTo(w, Math.round(i * rh) + 0.5); g.stroke(); }
+  if (!T) { drawn = null; for (const [id] of ROWS) { $('ts-' + id).textContent = '—'; $('tr-' + id).classList.remove('on'); } return; }
+  let t0, t1, zero, play = null;
   if (past) {
-    if (callPlayer.peaks) { g.fillStyle = ink; g.fillRect(Math.round(x(callPlayer.audio.currentTime * 1000)), 0, 1.5, h); }
-    for (const [id] of ROWS) {
-      const n = tl.spans.filter((s) => s.row === id).length + tl.marks.filter((m) => m.row === id).length, text = n ? `${n}×` : '—';
-      const el = $('ts-' + id); if (el.textContent !== text) el.textContent = text;
-      $('tr-' + id).classList.remove('on');
-    }
-    return;
+    const end = callPlayer.duration ? callPlayer.duration * 1000 : T.end; // the recording's own length: the playhead and the events on one clock
+    const span = end / zoom.z;
+    play = callPlayer.peaks ? callPlayer.audio.currentTime * 1000 : null;
+    if (play != null && zoom.z > 1 && !callPlayer.audio.paused && (play < zoom.from || play > zoom.from + span)) zoom.from = play - span * 0.1; // follow playback
+    zoom.from = Math.max(0, Math.min(zoom.from, end - span));
+    t0 = zoom.from; t1 = t0 + span; zero = 0;
+  } else {
+    if (inCall) T.t = now(); // between calls the timeline stands still
+    t1 = T.t; t0 = t1 - windowOf(w); zero = now() - (Date.now() - callStart); // the call's 0 on this page's clock
+    for (const [k, s] of Object.entries(T.open)) if (s.gap && t1 - s.last > s.gap) { s.b = s.last; delete T.open[k]; }
+    T.spans = T.spans.filter((s) => s.b == null || s.b > t0 - 1000); T.marks = T.marks.filter((m) => m.t > t0 - 1000);
   }
-  // Each row's name tells its state now: the open span, else the latest thing on it.
+  const span = t1 - t0, x = (t) => ((t - t0) / span) * w, step = tickMs(span, w);
+  // The time axis: a line per tick, its label turned up, ending at the rows.
+  g.font = `500 10.5px ${cssVar('--mono')}`; g.textAlign = 'right'; g.textBaseline = 'middle';
+  for (let tc = Math.ceil((t0 - zero) / step) * step; zero + tc <= t1; tc += step) {
+    const X = Math.round(x(zero + tc)) + 0.5;
+    g.globalAlpha = 0.5; g.beginPath(); g.moveTo(X, 0); g.lineTo(X, h0); g.stroke(); g.globalAlpha = 1;
+    if (tc >= 0 && X > 6 && X < w - 2) { g.save(); g.translate(X, h0 + 5); g.rotate(-Math.PI / 2); g.fillStyle = cssVar('--muted'); g.fillText(tickLabel(tc, step), 0, 0); g.restore(); }
+  }
+  // Spans: those of a row that overlap stack in sub-lanes (parallel work shows as parallel).
+  const pieces = [], active = {};
+  for (let i = 0; i < ROWS.length; i++) {
+    const [id, , hue] = ROWS[i];
+    const row = T.spans.filter((s) => s.row === id && (s.b ?? t1) >= t0 && s.a <= t1).sort((p, q) => p.a - q.a);
+    const ends = [];
+    for (const s of row) { let k = ends.findIndex((e) => e <= s.a); if (k < 0) { k = ends.length; ends.push(0); } ends[k] = s.b ?? t1; s.k = k; }
+    const n = Math.max(1, ends.length), top = i * rh + rh * 0.16, full = rh * 0.68, sub = full / n;
+    for (const s of row) {
+      const a = Math.max(-2, x(s.a)), b = Math.min(w + 2, x(s.b ?? t1)), y = top + s.k * sub, bh = Math.max(2, sub - (n > 1 ? 1 : 0));
+      g.fillStyle = kindColor(s.kind, hue); g.globalAlpha = s.b == null ? 0.95 : 0.75;
+      g.beginPath(); g.roundRect(a, y, Math.max(2, b - a), bh, Math.min(4, bh / 2)); g.fill(); g.globalAlpha = 1;
+      pieces.push({ s, i, x0: Math.min(a, b - 3), x1: Math.max(b, a + 3), y0: y, y1: y + bh });
+    }
+  }
+  const dia = Math.max(3, Math.min(6, rh * 0.22));
+  for (const m of T.marks) {
+    const i = ROW[m.row], mx = x(m.t), y = i * rh + rh / 2;
+    if (mx < -dia || mx > w + dia) continue;
+    g.fillStyle = kindColor(m.kind, ROWS[i][2]);
+    g.beginPath(); g.moveTo(mx, y - dia); g.lineTo(mx + dia, y); g.lineTo(mx, y + dia); g.lineTo(mx - dia, y); g.closePath(); g.fill();
+    pieces.push({ m, i, x0: mx - dia - 2, x1: mx + dia + 2, y0: y - dia - 2, y1: y + dia + 2 });
+  }
+  if (play != null) { g.fillStyle = cssVar('--ink-2'); g.fillRect(Math.round(x(play)), 0, 1.5, h0); }
+  drawn = { pieces, x, t0, span, zero, w, past };
+  // Which rows are at work: at the playhead (History), now (Live), or hovered.
+  const at = past ? play : null, recent = past ? 150 : 700;
+  for (const p of pieces) {
+    const id = ROWS[p.i][0];
+    const on = p.s ? (past ? at != null && p.s.a <= at && at <= (p.s.b ?? t1) : p.s.b == null) : past ? at != null && Math.abs(p.m.t - at) <= recent * Math.max(1, span / 20000) : t1 - p.m.t <= recent;
+    if (on) active[id] = p.s || p.m;
+  }
+  if (hoverAt) active[ROWS[hoverAt.i][0]] = hoverAt.s || hoverAt.m;
   for (const [id] of ROWS) {
-    const o = tl.open[id], m = tl.marks.findLast((x) => x.row === id), sp = tl.spans.findLast((x) => x.row === id);
-    const latest = m && (!sp || m.t >= sp.b) ? m.label : sp ? sp.label : null;
-    const text = o ? o.label : latest ? `last: ${latest}` : 'idle';
+    const lane = $('tr-' + id), a = active[id];
+    lane.classList.toggle('on', !!a); lane.dataset.kind = a ? a.kind || '' : '';
+    const n = past ? T.spans.filter((s) => s.row === id).length + T.marks.filter((m) => m.row === id).length : 0;
+    const text = a ? a.label : past ? (n ? `${n}×` : '—') : 'idle';
     const el = $('ts-' + id); if (el.textContent !== text) { el.textContent = text; el.title = text; }
-    $('tr-' + id).classList.toggle('on', !!o);
   }
 }
+// Hover: what the piece is and when (ms from the call's start).
+function pieceAt(e) {
+  if (!drawn) return null;
+  const r = $('tlCanvas').getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
+  const hit = drawn.pieces.filter((p) => px >= p.x0 && px <= p.x1 && py >= p.y0 && py <= p.y1);
+  return hit.find((p) => p.m) || hit[hit.length - 1] || null;
+}
+$('tlCanvas').addEventListener('mousemove', (e) => {
+  if (zoom.drag) return;
+  const p = pieceAt(e), tip = $('tlTip');
+  hoverAt = p;
+  if (!p) { tip.hidden = true; return; }
+  const name = ROWS[p.i][1], z = drawn.zero;
+  tip.innerHTML = p.s
+    ? `<b>${esc(name)}</b> · ${esc(p.s.label)}<span>${fmtMs(p.s.a - z)} → ${p.s.b == null ? 'now' : fmtMs(p.s.b - z)}${p.s.b == null ? '' : ` · ${fmtMs(p.s.b - p.s.a)}`}</span>`
+    : `<b>${esc(name)}</b> · ${esc(p.m.label)}<span>at ${fmtMs(p.m.t - z)}</span>`;
+  tip.hidden = false;
+  const box = tlEl.getBoundingClientRect(), tw = tip.offsetWidth;
+  tip.style.left = `${Math.min(box.width - tw - 4, Math.max(4, e.clientX - box.left + 12))}px`;
+  tip.style.top = `${Math.max(4, e.clientY - box.top - 44)}px`;
+});
+$('tlCanvas').addEventListener('mouseleave', () => { hoverAt = null; $('tlTip').hidden = true; });
+// History: drag to move, pinch or ctrl+scroll to zoom (around the pointer), scroll sideways to move, click to jump.
+function setZoom(z, atFrac = 0.5) {
+  if (!drawn || !drawn.past) return;
+  const end = drawn.span * zoom.z, tc = drawn.t0 + atFrac * drawn.span;
+  zoom.z = Math.max(1, Math.min(200, z));
+  zoom.from = tc - atFrac * (end / zoom.z);
+  $('zoomLvl').textContent = `${zoom.z < 10 ? zoom.z.toFixed(1).replace(/\.0$/, '') : Math.round(zoom.z)}×`;
+}
+$('tlCanvas').addEventListener('wheel', (e) => {
+  if (!drawn || !drawn.past) return;
+  const r = e.currentTarget.getBoundingClientRect(), f = (e.clientX - r.left) / r.width;
+  if (e.ctrlKey || e.metaKey) { e.preventDefault(); setZoom(zoom.z * Math.exp(-e.deltaY * 0.01), f); }
+  else if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey) { e.preventDefault(); zoom.from += ((e.deltaX || e.deltaY) / r.width) * drawn.span; }
+}, { passive: false });
+$('tlCanvas').addEventListener('mousedown', (e) => { if (drawn && drawn.past) zoom.drag = { x: e.clientX, from: zoom.from, moved: false }; });
+window.addEventListener('mousemove', (e) => {
+  const d = zoom.drag; if (!d || !drawn) return;
+  if (Math.abs(e.clientX - d.x) > 3) { d.moved = true; $('tlCanvas').classList.add('dragging'); $('tlTip').hidden = true; }
+  if (d.moved) zoom.from = d.from - ((e.clientX - d.x) / drawn.w) * drawn.span;
+});
+window.addEventListener('mouseup', (e) => {
+  const d = zoom.drag; zoom.drag = null; $('tlCanvas').classList.remove('dragging');
+  if (!d || d.moved || !drawn || !pastTl || e.target !== $('tlCanvas')) return;
+  const r = $('tlCanvas').getBoundingClientRect();
+  callPlayer.seek((drawn.t0 + ((e.clientX - r.left) / r.width) * drawn.span) / 1000);
+});
+$('zoomIn').onclick = () => setZoom(zoom.z * 2);
+$('zoomOut').onclick = () => setZoom(zoom.z / 2);
+$('zoomFit').onclick = () => setZoom(1);
 
 // ── waveforms: 1 sample / 40 ms, drawn every frame: you, the other voices the
 // splitter found (one lane: the louder above the line, the other below), VESPER ──
@@ -1270,7 +1342,17 @@ class CallPlayer {
     g.globalAlpha = 1; g.fillStyle = cssVar('--ink-2'); g.fillRect(Math.round(played * w), 0, 1.5, h);
   }
 }
-const callPlayer = new CallPlayer($('callPlayer'), (ms) => ringTurn(ms));
+const callPlayer = new CallPlayer($('callPlayer'), (ms) => { ringTurn(ms); ringEvent(ms); });
+// Ring the last event at or before `ms` (while the events tab shows) and keep it in view while playing.
+function ringEvent(ms, force = false) {
+  if ($('log').hidden || view === 'live') return;
+  const rows = [...log.querySelectorAll('.ev')];
+  let cur = null; for (const r of rows) { if (+r.dataset.t <= ms) cur = r; else break; }
+  const was = log.querySelector('.ev.now');
+  if (cur === was && !force) return;
+  if (was) was.classList.remove('now');
+  if (cur && ms > 0) { cur.classList.add('now'); if (!callPlayer.audio.paused || force) cur.scrollIntoView({ block: 'center', behavior: force ? 'auto' : 'smooth' }); }
+}
 // Ring the turn heard at `ms` (its from/to, or until the next turn starts).
 function ringTurn(ms) {
   const els = [...convo.querySelectorAll('.msg[data-from]')];
@@ -1525,7 +1607,7 @@ async function show(id) {
     evPoll();
   } else {
     convo.innerHTML = '<div class="empty">Loading…</div>';
-    pastTl = null; callPlayer.setSplit([]);
+    pastTl = null; callPlayer.setSplit([]); zoom.z = 1; zoom.from = 0; $('zoomLvl').textContent = '1×';
     drawCalls();
     const timeline = api(`calls/${id}/timeline`);
     const d = await api(`calls/${id}`);
@@ -1586,7 +1668,7 @@ function setTab(t) {
     $('usageCard').append($('usage')); $('latencyCard').append($('latBody'));
     drawLat(); renderMods(); renderUsage(); loadCalls();
   }
-  if (t === 'live') { $('page-live').append($('convoCard')); $('pipeCard').append($('tlView')); show('live'); }
+  if (t === 'live') { if (['pipe', 'usage', 'lat'].includes(document.querySelector('[data-cview].on').dataset.cview)) setCview('chat'); $('page-live').append($('convoCard')); $('pipeCard').append($('tlView')); show('live'); }
   if (t === 'history') {
     $('page-history').append($('convoCard')); $('histPipe').append($('tlView')); $('histUsage').append($('usage')); $('histLat').append($('latBody'));
     show(calls.some((c) => c.id === view) ? view : calls[0] ? calls[0].id : 'none'); loadCalls();
@@ -1603,21 +1685,17 @@ $('tabLive').parentElement.addEventListener('keydown', (e) => {
 function setList(open) { $('page-history').classList.toggle('nolist', !open); (open ? $('listClose') : $('listOpen')).focus(); }
 $('listClose').onclick = () => setList(false);
 $('listOpen').onclick = () => setList(true);
-// The conversation card: the chat, or the events in plain words (the
-// recording stays above both).
-document.querySelectorAll('[data-cview]').forEach((b) => (b.onclick = () => {
-  const events = b.dataset.cview === 'events';
-  document.querySelectorAll('[data-cview]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', String(x === b)); });
-  $('convo').hidden = events; $('log').hidden = !events; $('convoAside').hidden = events; $('evTools').hidden = !events;
-}));
+// The conversation card's tabs: the chat or the events (Live and History);
+// on History also the call's pipeline, usage and latency. The recording stays above them all.
+const CPANES = { chat: 'convo', events: 'log', pipe: 'histPipe', usage: 'histUsage', lat: 'histLat' };
+function setCview(v) {
+  document.querySelectorAll('[data-cview]').forEach((x) => { x.classList.toggle('on', x.dataset.cview === v); x.setAttribute('aria-selected', String(x.dataset.cview === v)); });
+  for (const [k, id] of Object.entries(CPANES)) $(id).hidden = k !== v;
+  $('convoAside').hidden = v !== 'chat'; $('evTools').hidden = v !== 'events'; $('zoomTools').hidden = v !== 'pipe';
+  if (v === 'events') ringEvent(callPlayer.audio.currentTime * 1000, true);
+}
+document.querySelectorAll('[data-cview]').forEach((b) => (b.onclick = () => setCview(b.dataset.cview)));
 
-// History's "this call" card: its pipeline, usage or latency.
-const INSIGHT = { pipe: 'the whole call · click to jump there', usage: 'this call', lat: 'this call · you stopping → first sound' };
-document.querySelectorAll('[data-ipane]').forEach((b) => (b.onclick = () => {
-  document.querySelectorAll('[data-ipane]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', String(x === b)); });
-  document.querySelectorAll('[data-ip]').forEach((p) => (p.hidden = p.dataset.ip !== b.dataset.ipane));
-  $('insightAside').textContent = INSIGHT[b.dataset.ipane];
-}));
 // Voices: the people VESPER hears, and VESPER's own voices.
 document.querySelectorAll('[data-vtab]').forEach((b) => (b.onclick = () => {
   document.querySelectorAll('[data-vtab]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', String(x === b)); });
@@ -1669,7 +1747,7 @@ const ev = { call: null, rows: [], last: 0, all: false, busy: false };
 const STAGE = { listening: 'listening', hearing_user: 'hearing you', thinking: 'thinking', speaking: 'speaking' };
 function evLine(r) {
   const row = document.createElement('div');
-  row.className = 'ev' + (r.quiet ? ' quiet' : ''); row.dataset.seq = r.seq;
+  row.className = 'ev' + (r.quiet ? ' quiet' : ''); row.dataset.seq = r.seq; row.dataset.t = r.t_ms;
   row.innerHTML = `<span class="t">${(r.t_ms / 1000).toFixed(1)}s</span><span class="st ${esc(r.stage)}">${STAGE[r.stage] || esc(r.stage)}</span>`
     + `<span class="d">${r.lines.map((l) => `<div class="${l.quiet ? 'q' : ''}">${esc(l.text)}</div>`).join('')}</span>`
     + `<span class="kf" title="${r.keyframe ? 'the whole state is saved here' : ''}">${r.keyframe ? '◆' : ''}</span>`;

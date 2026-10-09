@@ -358,8 +358,12 @@ const BACKLOG: usize = 4096;
 impl Observer {
     /// Take over the session's event stream (must be called inside a Tokio
     /// runtime). The fold task ends when the session does.
-    pub fn spawn(mut rx: SessionEventRx) -> Self {
-        let started = Instant::now();
+    pub fn spawn(rx: SessionEventRx) -> Self {
+        Self::spawn_at(rx, Instant::now())
+    }
+
+    /// [`Self::spawn`], timing events from `started` (shared with a recording).
+    pub fn spawn_at(mut rx: SessionEventRx, started: Instant) -> Self {
         let (events, _) = broadcast::channel(BACKLOG);
         let snapshot = watch::Sender::new(Snapshot::default());
         let recent: Arc<Mutex<VecDeque<Stamped>>> = Arc::default();

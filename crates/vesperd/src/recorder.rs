@@ -3,7 +3,9 @@
 //! timeline from the start of the call (`trace-audio/<call>/call.wav`, so the
 //! remote door serves it at `/audio/<call>/call.wav`).
 //!
-//! The mic is continuous and sets the timeline. VESPER's audio leaves the
+//! The timeline starts at the call's start (the instant the call's events
+//! are timed from), so the recording and the event timeline line up. The mic
+//! is placed from when its first audio arrives, then continuously. VESPER's audio leaves the
 //! session `lead + latency` before it is heard, so it is placed by wall clock
 //! that much later; a barge-in or a hold cuts what was sent but never heard.
 
@@ -37,20 +39,22 @@ struct Rec {
     right: u64,
     /// VESPER's rate to the file's.
     resampler: Option<Resampler>,
+    /// The mic's first audio arrived (it is placed from then on).
+    mic_started: bool,
     done: bool,
 }
 
 impl Recorder {
-    /// A new recording at `path`: the mic at `rate`, VESPER at `reply_rate`,
-    /// heard `heard_after` after it leaves the session.
-    pub fn create(path: &Path, rate: u32, reply_rate: u32, heard_after: Duration) -> anyhow::Result<Arc<Self>> {
+    /// A new recording at `path` whose time 0 is `t0`: the mic at `rate`,
+    /// VESPER at `reply_rate`, heard `heard_after` after it leaves the session.
+    pub fn create(path: &Path, rate: u32, reply_rate: u32, heard_after: Duration, t0: Instant) -> anyhow::Result<Arc<Self>> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let mut out = BufWriter::new(File::create(path)?);
         out.write_all(&header(rate, 0))?;
         let resampler = (reply_rate != rate).then(|| Resampler::new(reply_rate, rate)).transpose()?;
-        let rec = Rec { out, rate, t0: Instant::now(), heard_after, pending: VecDeque::new(), written: 0, left: 0, right: 0, resampler, done: false };
+        let rec = Rec { out, rate, t0, heard_after, pending: VecDeque::new(), written: 0, left: 0, right: 0, resampler, mic_started: false, done: false };
         Ok(Arc::new(Self(Mutex::new(rec))))
     }
 
@@ -61,8 +65,13 @@ impl Recorder {
     /// Mic audio (i16 LE mono at the input rate), as it arrives.
     pub fn mic(&self, bytes: &[u8]) {
         let mut r = self.lock();
-        let at = r.left;
         let samples: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        // The first audio ends now: the mic started that long before (a mic that
+        // starts late leaves silence before it, not a shift of the whole call).
+        if !std::mem::replace(&mut r.mic_started, true) {
+            r.left = r.now().saturating_sub(samples.len() as u64);
+        }
+        let at = r.left;
         r.left += samples.len() as u64;
         r.place(at, &samples, false);
         let keep = r.frames(KEEP);
@@ -226,7 +235,7 @@ mod tests {
     #[test]
     fn mic_left_reply_right_on_one_timeline() {
         let path = std::env::temp_dir().join(format!("vesper-rec-{}.wav", std::process::id()));
-        let rec = Recorder::create(&path, 1_000, 1_000, Duration::ZERO).unwrap();
+        let rec = Recorder::create(&path, 1_000, 1_000, Duration::ZERO, Instant::now()).unwrap();
         rec.mic(&[100i16; 500].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
         rec.reply(&[200i16; 100].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
         rec.mic(&[100i16; 500].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
@@ -240,9 +249,23 @@ mod tests {
     }
 
     #[test]
+    fn a_late_mic_starts_where_it_was_heard() {
+        let path = std::env::temp_dir().join(format!("vesper-late-{}.wav", std::process::id()));
+        let t0 = Instant::now() - Duration::from_millis(300); // the call started 300 ms ago
+        let rec = Recorder::create(&path, 1_000, 1_000, Duration::ZERO, t0).unwrap();
+        rec.mic(&[100i16; 100].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
+        rec.finish();
+        let (_, frames) = read(&path);
+        let first = frames.iter().position(|f| f.0 == 100).unwrap();
+        assert!((195..=215).contains(&first), "its first sample at ~200 ms (300 ms now − 100 ms of audio), not 0: {first}");
+        assert!(frames[..first].iter().all(|f| f.0 == 0), "silence before it");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn a_cut_drops_what_was_never_heard() {
         let path = std::env::temp_dir().join(format!("vesper-cut-{}.wav", std::process::id()));
-        let rec = Recorder::create(&path, 1_000, 1_000, Duration::from_millis(400)).unwrap();
+        let rec = Recorder::create(&path, 1_000, 1_000, Duration::from_millis(400), Instant::now()).unwrap();
         rec.reply(&[200i16; 300].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
         rec.cut(); // heard only from 400 ms on, which has not come yet
         rec.mic(&[1i16; 800].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());

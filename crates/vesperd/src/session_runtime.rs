@@ -117,8 +117,11 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
     let heard_after = std::time::Duration::from_millis(u64::from(spec.output_lead_ms) + u64::from(spec.output_latency_ms));
     let capacity = spec.output_queue_capacity;
     let (session, io) = NexusSession::awaken(spec, built.backends, context)?;
+    // One time 0 for the events and the recording, so they line up exactly.
+    let t0 = std::time::Instant::now();
+    let observer = Observer::spawn_at(io.events_rx, t0);
     let recorder = recording.and_then(|path| {
-        Recorder::create(&path, rates.0, rates.1, heard_after).map_err(|e| tracing::warn!(target: "vesperd", "call not recorded: {e:#}")).ok()
+        Recorder::create(&path, rates.0, rates.1, heard_after, t0).map_err(|e| tracing::warn!(target: "vesperd", "call not recorded: {e:#}")).ok()
     });
     let (input_tx, output_rx) = match &recorder {
         Some(r) => recorder::tap(r.clone(), io.input_tx, io.output_rx, capacity),
@@ -131,7 +134,6 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
             _ => Audio::Devices(Duplex::start(rates.0, rates.1, input_tx, output_rx)?),
         },
     };
-    let observer = Observer::spawn(io.events_rx);
     Ok(SessionHandle { events: observer.events(), observer, director: io.director, judge_armed, rates, session: Some(session), audio, recorder })
 }
 
