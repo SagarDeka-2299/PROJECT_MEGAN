@@ -19,6 +19,7 @@
 #                   then no first account is asked for
 #   MAX_SIGNUPS     sign-up stops at this many accounts (default 5)
 #   CALL_MINUTES_PER_HOUR   each user's call time in any 60 minutes (default 5; 0: no limit)
+#   ADMIN_EMAIL     accounts without that limit, comma-separated (default sagardeka2299@gmail.com)
 #   CLEAN=1         delete the Rust build folder afterwards (frees several GB; the next update builds from scratch)
 #   SKIP_BUILD=1    only run what is installed
 set -euo pipefail
@@ -145,7 +146,7 @@ else
 fi
 
 # ── 8. Run (restarted if it ever stops; Ctrl-c stops it for good) ────────────
-SIGNUP_FLAG=(--max-signups "${MAX_SIGNUPS:-5}" --call-minutes-per-hour "${CALL_MINUTES_PER_HOUR:-5}")
+SIGNUP_FLAG=(--max-signups "${MAX_SIGNUPS:-5}" --call-minutes-per-hour "${CALL_MINUTES_PER_HOUR:-5}" --admin "${ADMIN_EMAIL:-sagardeka2299@gmail.com}")
 [ "${SIGNUP:-0}" = 1 ] && SIGNUP_FLAG+=(--signup)
 trap 'echo; echo "Stopped."; exit 0' INT TERM
 step "VESPER is up: $URL   (log: $VESPER_HOME/portal.log; each user's: $PORTAL_HOME/users/<name>/vesperd.log)"

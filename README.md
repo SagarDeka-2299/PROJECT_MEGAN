@@ -479,6 +479,7 @@ vesper-portal user list                         # accounts, created, last sign-i
 | anyone may make an account | `--signup` / `VESPER_PORTAL_SIGNUP=1` | off (only `user add`) |
 | sign-up stops at this many accounts | `--max-signups` / `VESPER_PORTAL_MAX_SIGNUPS` | `5` |
 | each user's call time in any 60 minutes (0: no limit) | `--call-minutes-per-hour` / `VESPER_PORTAL_CALL_MINUTES_PER_HOUR` | `5` |
+| accounts without that limit (comma-separated) | `--admin` / `VESPER_PORTAL_ADMIN` | none |
 
 Every `user` command needs the same `--home` as the running portal. Keep
 `<home>` short (under ~60 characters): each user's `vesperd` puts a Unix
@@ -573,6 +574,7 @@ back, and **Ctrl-c** there stops VESPER (every user's call is ended and saved).
 | `SIGNUP=1` | people make their own accounts on the sign-in page (they spend your API credits); no first account is asked for | off |
 | `MAX_SIGNUPS` | sign-up stops at this many accounts | `5` |
 | `CALL_MINUTES_PER_HOUR` | each user's call time in any 60 minutes (0: no limit) | `5` |
+| `ADMIN_EMAIL` | accounts without that limit (comma-separated) | `sagardeka2299@gmail.com` |
 | `CLEAN=1` | delete the Rust build folder afterwards (frees several GB; the next update builds from scratch) | keep |
 | `SKIP_BUILD=1` | only run what is installed | build |
 

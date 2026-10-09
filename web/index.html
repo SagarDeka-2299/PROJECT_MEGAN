@@ -75,9 +75,35 @@ header { display: flex; align-items: center; gap: 12px; height: 64px; }
 .live { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr) auto; grid-template-areas: "status convo" "voices convo" "pipe convo" "pipe agent"; }
 #statusCard { grid-area: status; } #voicesCard { grid-area: voices; } #pipeCard { grid-area: pipe; } #convoCard { grid-area: convo; } #agentCard { grid-area: agent; }
 /* History: the conversations (closable), usage over latency, the conversation over its pipeline */
-.history { grid-template-columns: 260px minmax(0, 1fr) minmax(360px, 0.8fr); grid-template-rows: auto minmax(0, 0.7fr) minmax(0, 1.5fr); grid-template-areas: "list convo usage" "list convo lat" "list convo pipe"; }
-.history.nolist { grid-template-columns: 48px minmax(0, 1fr) minmax(360px, 0.8fr); }
-#callsCard { grid-area: list; } #usageCard { grid-area: usage; } #latencyCard { grid-area: lat; }
+.history { grid-template-columns: 260px minmax(0, 1fr) minmax(380px, 0.85fr); grid-template-rows: minmax(0, 1fr); grid-template-areas: "list convo insight"; }
+.history.nolist { grid-template-columns: 48px minmax(0, 1fr) minmax(380px, 0.85fr); }
+#callsCard { grid-area: list; } #insightCard { grid-area: insight; }
+/* This call: Pipeline · Usage · Latency */
+.ipane { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; }
+#insightCard .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+#insightCard .allonly { display: none; }
+#insightCard .latbody { flex: 1; min-height: 0; overflow-y: auto; }
+/* Analytics: every call, usage across, latency below */
+.analytics { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+#usageCard .stats { grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 10px; }
+#latencyCard .latbody { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 32px; align-content: start; }
+#latencyCard .mods-head { margin-top: 0; }
+#latencyCard .mods { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+/* Voices: User voices · Agent voices */
+.voices2 { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+.subtabs { justify-self: start; }
+.subtabs .seg { padding: 5px 16px; font-size: 13px; }
+.vpane { display: grid; gap: 16px; min-height: 0; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); }
+#voiceCard .voice-body { flex: 1; min-height: 0; overflow-y: auto; align-content: start; }
+.vlist { flex: 0 1 auto; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; align-content: start; }
+.vitem { display: grid; grid-template-columns: 46px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 14px; border-radius: 14px; border: 1px solid var(--hairline); background: var(--canvas-soft); }
+.vitem.active { border-color: color-mix(in srgb, var(--vesper) 55%, var(--hairline)); background: color-mix(in srgb, var(--peach) 16%, var(--card)); }
+.vavatar { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; font: 400 20px/1 var(--sans); color: var(--ink-2); background: conic-gradient(var(--peach), var(--rose), var(--lavender), var(--peach)); }
+.vname { font-weight: 500; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vmeta { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 999px; background: var(--ink-2); color: var(--canvas); font: 500 12.5px/1 var(--sans); }
+.badge::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--success); }
+.addvoice { margin-top: 14px; border: 1px dashed var(--hairline-strong); border-radius: 14px; padding: 14px 16px; flex: none; }
 /* The closed list: a rail that opens it again */
 .rail { display: none; flex-direction: column; align-items: center; gap: 10px; width: 100%; padding: 10px 0; border: 0; border-radius: 10px; background: transparent; color: var(--muted); font: 600 11.5px/1 var(--sans); letter-spacing: 0.96px; text-transform: uppercase; cursor: pointer; }
 .rail:hover { color: var(--ink); background: var(--strong); }
@@ -85,9 +111,7 @@ header { display: flex; align-items: center; gap: 12px; height: 64px; }
 .history.nolist #callsCard { padding: 8px 4px; }
 .history.nolist #callsCard > :not(.rail) { display: none; }
 .history.nolist .rail { display: flex; }
-.voices2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); align-content: start; }
-#fillersCard { grid-column: 1 / -1; align-self: start; max-height: 100%; }
-#fillersCard .caps { overflow-y: auto; min-height: 0; }
+
 .config { grid-template-columns: minmax(0, 1fr) 360px; }
 .config.nolib { grid-template-columns: minmax(0, 1fr); }
 .config.nolib #libCard { display: none; }
@@ -147,9 +171,7 @@ canvas.wave.split { height: 32px; }
 .callitem .mt { display: block; font: 400 12px/1.4 var(--sans); color: var(--muted); margin-top: 2px; }
 
 .latbody { flex: 1; min-height: 0; overflow-y: auto; padding-right: 4px; }
-.history .stats { gap: 8px; }
-.history .stat { padding: 8px 12px; }
-.history .stat .n { font-size: 19px; }
+
 .evtools { display: inline-flex; align-items: center; gap: 8px; }
 /* Scrolling everywhere, scrollbars nowhere */
 * { scrollbar-width: none; }
@@ -165,7 +187,7 @@ canvas.wave.split { height: 32px; }
 .agent .btn { padding: 0 14px; font-size: 13.5px; }
 
 /* Voices */
-#voiceCard .voice-body { align-content: start; }
+
 
 /* Config: the agent's chat and the library */
 .chatlog { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding-right: 6px; }
@@ -268,7 +290,7 @@ header .btn { height: 34px; }
 .msg.you.now .body { box-shadow: 0 0 0 2px var(--you); }
 .msg.vesper.now .body { box-shadow: 0 0 0 2px var(--vesper); }
 .msg.floating .body { border: 1px dashed color-mix(in srgb, var(--you) 70%, var(--hairline)); }
-.fillers { gap: 12px; }
+.fillers { border-top: 1px solid var(--hairline); padding-top: 16px; display: grid; gap: 12px; }
 /* Fillers as capsules, each with its remove button */
 .caps { display: flex; flex-wrap: wrap; gap: 8px; }
 .cap { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 4px 0 14px; border-radius: 999px; background: var(--strong); border: 1px solid var(--hairline); font: 500 13.5px/1 var(--sans); color: var(--ink-2); }
@@ -283,6 +305,7 @@ header .btn { height: 34px; }
 .cap .say:hover { background: none; color: var(--ink); text-decoration: underline; }
 .cap .say:disabled { opacity: 1; color: inherit; }
 .cap.playing { box-shadow: 0 0 0 2px var(--vesper); }
+.cap.plain { padding: 0 14px; }
 .fillers .eyebrow { margin: 0; }
 .note.ok { color: var(--success); }
 .note.bad { color: var(--error); }
@@ -354,12 +377,15 @@ header .btn { height: 34px; }
   .log { flex: none; height: 400px; }
   .calllist { flex: none; max-height: 260px; }
   .chatlog { flex: none; height: 55vh; min-height: 320px; }
-  .latbody, .libpane { overflow: visible; }
+  .latbody, .libpane, .vlist, #voiceCard .voice-body { overflow: visible; }
 }
 @media (max-width: 1080px) {
   .live, .history, .history.nolist, .voices2, .config { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
   .live { grid-template-areas: "status" "voices" "convo" "pipe" "agent"; }
-  .history, .history.nolist { grid-template-areas: "list" "convo" "pipe" "usage" "lat"; }
+  .history, .history.nolist { grid-template-areas: "list" "convo" "insight"; }
+  #insightCard { height: 460px; }
+  .vpane, #latencyCard .latbody { grid-template-columns: minmax(0, 1fr); }
+  #usageCard .stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .history.nolist .rail { flex-direction: row; justify-content: center; }
   .rail span { writing-mode: horizontal-tb; }
   header { flex-wrap: wrap; height: auto; padding: 12px 0; row-gap: 10px; }
@@ -377,6 +403,7 @@ header .btn { height: 34px; }
   .sub { white-space: normal; }
   .waves, .tl { grid-template-columns: 76px 1fr; }
   .minis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #usageCard .stats, #latencyCard .mods { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .card { padding: 16px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
@@ -390,6 +417,7 @@ header .btn { height: 34px; }
     <nav class="tabs" role="tablist" aria-label="Pages">
       <button class="tab" role="tab" id="tabLive" data-tab="live" aria-selected="true" aria-controls="page-live">Live</button>
       <button class="tab" role="tab" id="tabHistory" data-tab="history" aria-selected="false" aria-controls="page-history">History</button>
+      <button class="tab" role="tab" id="tabAnalytics" data-tab="analytics" aria-selected="false" aria-controls="page-analytics">Analytics</button>
       <button class="tab" role="tab" id="tabVoices" data-tab="voices" aria-selected="false" aria-controls="page-voices">Voices</button>
       <button class="tab" role="tab" id="tabConfig" data-tab="config" aria-selected="false" aria-controls="page-config">Config</button>
     </nav>
@@ -455,8 +483,17 @@ header .btn { height: 34px; }
       <p class="eyebrow">Conversations <span class="aside"><span class="note" id="callCount"></span><button class="iconbtn" id="listClose" aria-label="Hide the conversations">×</button></span></p>
       <div class="calllist" id="callList" role="listbox" aria-label="Saved conversations"></div>
     </section>
-      <section class="card" id="usageCard">
-        <p class="eyebrow">Usage <span class="aside segs"><button class="seg on" data-scope="call">this call</button><button class="seg" data-scope="total">all time</button></span></p>
+      <section class="card" id="insightCard">
+        <p class="eyebrow"><span class="segs" role="tablist" aria-label="This call"><button class="seg on" role="tab" data-ipane="pipe" aria-selected="true">Pipeline</button><button class="seg" role="tab" data-ipane="usage" aria-selected="false">Usage</button><button class="seg" role="tab" data-ipane="lat" aria-selected="false">Latency</button></span><span class="aside note" id="insightAside">the whole call · click to jump there</span></p>
+        <div class="ipane" data-ip="pipe" id="histPipe"></div>
+        <div class="ipane" data-ip="usage" id="histUsage" hidden></div>
+        <div class="ipane" data-ip="lat" id="histLat" hidden></div>
+      </section>
+  </main>
+
+  <main class="page analytics" id="page-analytics" role="tabpanel" aria-labelledby="tabAnalytics" hidden>
+    <section class="card" id="usageCard">
+      <p class="eyebrow">Usage <span class="aside note">all calls</span></p>
         <div class="stats" id="usage">
           <div class="stat"><div class="k">LLM tokens in · out</div><div class="n" id="uLlm">—</div></div>
           <div class="stat"><div class="k">LLM cost</div><div class="n" id="uCost">—</div></div>
@@ -464,23 +501,32 @@ header .btn { height: 34px; }
           <div class="stat"><div class="k">TTS audio</div><div class="n" id="uTts">—</div></div>
           <div class="stat"><div class="k">system 1 calls</div><div class="n" id="uJudge">—</div></div>
           <div class="stat"><div class="k">provider calls</div><div class="n" id="uCalls">—</div></div>
+          <div class="stat allonly"><div class="k">calls</div><div class="n" id="uCallsN">—</div></div>
+          <div class="stat allonly"><div class="k">time on calls</div><div class="n" id="uTalk">—</div></div>
         </div>
-      </section>
-      <section class="card latency" id="latencyCard">
-        <p class="eyebrow">Latency <span class="aside segs"><button class="seg on" data-lscope="call">this call</button><button class="seg" data-lscope="total">all time</button></span></p>
-        <div class="latbody">
+    </section>
+    <section class="card" id="latencyCard">
+      <p class="eyebrow">Latency <span class="aside note">all calls · provider averages</span></p>
+        <div class="latbody" id="latBody">
+          <div class="latsum">
           <div class="lat-top"><span class="n" id="latN">—</span><span class="u" id="latU"></span><span class="l" id="latAside"></span></div>
           <div class="bars" id="bars"></div>
           <div class="hist" id="hist" aria-label="response time per turn"></div>
-          <p class="eyebrow mods-head">Per module</p>
+          </div>
+          <div class="latmods">
+            <p class="eyebrow mods-head">Per module</p>
           <div class="mods" id="mods"></div>
+          </div>
         </div>
-      </section>
+    </section>
   </main>
 
   <main class="page voices2" id="page-voices" role="tabpanel" aria-labelledby="tabVoices" hidden>
-    <section class="card" id="voiceCard">
-      <p class="eyebrow">Your voice <span class="aside"><span class="pill" id="voiceState">not enrolled</span></span></p>
+    <div class="subtabs segs" role="tablist" aria-label="Voices"><button class="seg on" role="tab" data-vtab="user" aria-selected="true">User voices</button><button class="seg" role="tab" data-vtab="agent" aria-selected="false">Agent voices</button></div>
+
+    <div class="vpane" data-vp="user">
+      <section class="card" id="voiceCard">
+        <p class="eyebrow">Primary voice · you <span class="aside"><span class="pill" id="voiceState">not enrolled</span></span></p>
         <div class="voice-body">
           <p class="note" id="voiceNote">Record or upload at least 8 s of your voice. Once saved, only your voice starts turns and interrupts VESPER.</p>
           <div id="voiceSaved" hidden>
@@ -503,28 +549,42 @@ header .btn { height: 34px; }
             <div class="player" id="voicePreviewPlayer"></div>
             <div class="row" style="margin-top:10px"><span class="note" id="voiceLen"></span><span class="spacer"></span><button class="btn" id="voiceCancel">Cancel</button><button class="btn primary" id="voiceSave">Save</button></div>
           </div>
-        </div>
-    </section>
-
-    <section class="card" id="agentVoiceCard">
-      <p class="eyebrow">VESPER's voice <span class="aside"><span class="chip soft">coming soon</span></span></p>
-      <p class="note">Choose how VESPER sounds and hear it before a call. For now the voice is set in <code>config.toml</code> under <code>[tts]</code>.</p>
-      <div class="form">
-        <label>Voice<select disabled><option>The voice in config.toml</option></select></label>
-        <label>Speed<input type="range" min="0.5" max="1.5" step="0.05" value="1" disabled></label>
-        <label>Try a sentence<input type="text" placeholder="Hello, I am VESPER." disabled></label>
-        <div class="row"><button class="btn" disabled>Preview</button><span class="spacer"></span><button class="btn primary" disabled>Use this voice</button></div>
-      </div>
-    </section>
-    <section class="card fillers" id="fillersCard">
-      <p class="eyebrow">Fillers <span class="aside"><span class="pill" id="fillerCount">0 fillers</span></span></p>
+          <div class="fillers">
+      <p class="eyebrow">Fillers in this voice <span class="aside"><span class="pill" id="fillerCount">0 fillers</span></span></p>
       <p class="note" id="fillerNote" style="margin:0">Said over VESPER, these keep it talking. Add one and it is spoken in your cloned voice; fillers you say in calls are learned.</p>
       <div class="caps" id="fillerList"></div>
       <form class="row" id="fillerForm">
         <input type="text" id="fillerText" placeholder="e.g. Yeah sure" aria-label="New filler" maxlength="24">
         <button class="btn primary" id="fillerAdd">Add</button>
       </form>
-    </section>
+          </div>
+        </div>
+      </section>
+      <section class="card" id="othersCard">
+        <p class="eyebrow">Other voices heard <span class="aside"><span class="chip soft">coming soon</span></span></p>
+        <div class="empty"><div class="big">No other voices yet</div>People VESPER hears besides you are picked up on their own, each with the fillers they say. Only your primary voice is set by hand.</div>
+      </section>
+    </div>
+
+    <div class="vpane" data-vp="agent" hidden>
+      <section class="card" id="agentVoicesCard">
+        <p class="eyebrow">VESPER's voices <span class="aside"><button class="seg" id="addVoiceBtn" aria-expanded="false" aria-controls="addVoice">+ Add a voice</button></span></p>
+        <div class="vlist" id="agentVoices"></div>
+        <div class="addvoice" id="addVoice" hidden>
+          <p class="eyebrow" style="margin:0">New voice to clone <span class="aside"><span class="chip soft">coming soon</span></span></p>
+          <div class="form">
+            <label>Name<input type="text" placeholder="e.g. Warm narrator" disabled></label>
+            <label>Voice<select disabled><option>♀ Female</option><option>♂ Male</option></select></label>
+            <div class="row"><button class="btn" disabled>Record a sample</button><button class="btn" disabled>Upload a sample</button><span class="spacer"></span><button class="btn primary" disabled>Add voice</button></div>
+          </div>
+        </div>
+      </section>
+      <section class="card" id="agentFillersCard">
+        <p class="eyebrow">VESPER's fillers <span class="aside note">one list for all its voices</span></p>
+        <p class="note" style="margin:0 0 12px">What VESPER says while you pause mid-thought, in whichever voice is active.</p>
+        <div class="caps" id="agentFillers"><span class="note">Waiting for vesperd…</span></div>
+      </section>
+    </div>
   </main>
 
   <main class="page config" id="page-config" role="tabpanel" aria-labelledby="tabConfig" hidden>
@@ -1324,6 +1384,7 @@ function voiceAnswer(status, error) {
       if (status.enrolled) savedWave.load(`${httpBase()}/voice/enroll.wav?t=${Date.now()}`); else savedWave.clear();
     }
     if (status.fillers) drawFillers(status.fillers);
+    drawAgent(status.agent);
   }
   if (!op) return voiceUi();
   if (error) return voiceUi(op === 'enroll' ? `Saving failed: ${error}` : `Could not forget it: ${error}`, 'bad');
@@ -1419,13 +1480,10 @@ function renderUsage() {
   $('uCost').textContent = dollars(llm.cost_usd + judge.cost_usd + embed.cost_usd);
   $('uJudge').textContent = String(judge.requests);
   $('uCalls').textContent = String(llm.requests + stt.requests + tts.requests + judge.requests + embed.requests);
+  $('uCallsN').textContent = String(calls.length);
+  $('uTalk').textContent = clock(calls.reduce((t, c) => t + (c.secs || 0), 0) * 1000);
 }
 
-document.querySelectorAll('[data-scope]').forEach((b) => b.addEventListener('click', () => {
-  usageScope = b.dataset.scope;
-  document.querySelectorAll('[data-scope]').forEach((x) => x.classList.toggle('on', x === b));
-  renderUsage();
-}));
 
 // ── conversations: live, or a past one (vesperd's /api/calls) ─────────────
 const api = async (path) => { try { const r = await fetch(`${httpBase()}/api/${path}`, { cache: 'no-store' }); return r.ok ? await r.json() : null; } catch { return null; } };
@@ -1453,11 +1511,6 @@ function drawLat() {
   if (turns.length) { drawLatency(turns[turns.length - 1], turns.map((l) => l.response).filter((v) => v != null)); $('latAside').textContent = `last of ${turns.length} answered turn${turns.length === 1 ? '' : 's'} · you stopping → first sound`; }
   else { drawLatency(averages(past.latency), []); $('latAside').textContent = 'turns not timed in this call · provider averages'; }
 }
-document.querySelectorAll('[data-lscope]').forEach((b) => b.addEventListener('click', () => {
-  latScope = b.dataset.lscope;
-  document.querySelectorAll('[data-lscope]').forEach((x) => x.classList.toggle('on', x === b));
-  drawLat(); renderMods();
-}));
 async function show(id) {
   view = id;
   if (id === 'none') { // History, with no saved call yet
@@ -1521,16 +1574,23 @@ $('callList').onclick = (e) => { const b = e.target.closest('[data-call]'); if (
 // ── pages: Live (only the call in progress; cleared when it ends), History
 // (a saved call: its conversation, pipeline, usage and latency), Voices,
 // Config. The conversation and pipeline cards move between Live and History. ──
-const PAGES = ['live', 'history', 'voices', 'config'];
+const PAGES = ['live', 'history', 'analytics', 'voices', 'config'];
 let tab = 'live';
 function setTab(t) {
   tab = t;
   for (const b of document.querySelectorAll('.tab')) b.setAttribute('aria-selected', String(b.dataset.tab === t));
   for (const p of PAGES) $('page-' + p).hidden = p !== t;
-  if (t !== 'live' && t !== 'history') return;
-  $('page-' + t).append($('convoCard'), $('pipeCard'));
-  $('pipeAside').textContent = t === 'history' ? 'the whole call · click to jump there' : 'same time axis as the voices';
-  if (t === 'history') { show(calls.some((c) => c.id === view) ? view : calls[0] ? calls[0].id : 'none'); loadCalls(); } else show('live');
+  // Usage and latency: the picked call's on History, every call's on Analytics.
+  usageScope = latScope = t === 'analytics' ? 'total' : 'call';
+  if (t === 'analytics') {
+    $('usageCard').append($('usage')); $('latencyCard').append($('latBody'));
+    drawLat(); renderMods(); renderUsage(); loadCalls();
+  }
+  if (t === 'live') { $('page-live').append($('convoCard')); $('pipeCard').append($('tlView')); show('live'); }
+  if (t === 'history') {
+    $('page-history').append($('convoCard')); $('histPipe').append($('tlView')); $('histUsage').append($('usage')); $('histLat').append($('latBody'));
+    show(calls.some((c) => c.id === view) ? view : calls[0] ? calls[0].id : 'none'); loadCalls();
+  }
 }
 document.querySelectorAll('.tab').forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
 // Arrow keys move between the pages (the tablist pattern).
@@ -1550,6 +1610,27 @@ document.querySelectorAll('[data-cview]').forEach((b) => (b.onclick = () => {
   document.querySelectorAll('[data-cview]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', String(x === b)); });
   $('convo').hidden = events; $('log').hidden = !events; $('convoAside').hidden = events; $('evTools').hidden = !events;
 }));
+
+// History's "this call" card: its pipeline, usage or latency.
+const INSIGHT = { pipe: 'the whole call · click to jump there', usage: 'this call', lat: 'this call · you stopping → first sound' };
+document.querySelectorAll('[data-ipane]').forEach((b) => (b.onclick = () => {
+  document.querySelectorAll('[data-ipane]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', String(x === b)); });
+  document.querySelectorAll('[data-ip]').forEach((p) => (p.hidden = p.dataset.ip !== b.dataset.ipane));
+  $('insightAside').textContent = INSIGHT[b.dataset.ipane];
+}));
+// Voices: the people VESPER hears, and VESPER's own voices.
+document.querySelectorAll('[data-vtab]').forEach((b) => (b.onclick = () => {
+  document.querySelectorAll('[data-vtab]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', String(x === b)); });
+  document.querySelectorAll('[data-vp]').forEach((p) => (p.hidden = p.dataset.vp !== b.dataset.vtab));
+}));
+$('addVoiceBtn').onclick = () => { const open = $('addVoice').hidden; $('addVoice').hidden = !open; $('addVoiceBtn').setAttribute('aria-expanded', String(open)); };
+// VESPER's voice from the config (more voices to choose from: coming soon), and its fillers.
+function drawAgent(a) {
+  if (!a) return;
+  const id = a.voice ? `voice ${a.voice.slice(0, 8)}…` : 'default voice';
+  $('agentVoices').innerHTML = `<div class="vitem active"><div class="vavatar" title="gender not set" aria-hidden="true">⚲</div><div class="vinfo"><div class="vname">Current voice</div><div class="vmeta">${esc(a.provider)} · ${esc(a.model)} · ${esc(id)}</div><div class="vmeta">⚲ gender not set</div></div><span class="badge">Active</span></div>`;
+  $('agentFillers').innerHTML = (a.fillers || []).length ? a.fillers.map((f) => `<span class="cap plain">${esc(f)}</span>`).join('') : '<span class="note">No fillers set.</span>';
+}
 
 // ── Config: the config agent's chat (not connected yet) and the library ──
 function cfgSay(kind, text) {

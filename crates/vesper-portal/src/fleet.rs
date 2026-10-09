@@ -29,6 +29,8 @@ pub struct Fleet {
     vesperd: PathBuf,
     /// Each user's call time in any 60 minutes (0: no limit).
     call_minutes: u32,
+    /// Accounts without the call limit.
+    admins: Vec<String>,
     /// Each user's process (`None`: not running), behind its own lock so one
     /// user's start never holds up another's requests.
     procs: std::sync::Mutex<HashMap<String, Arc<Mutex<Option<Proc>>>>>,
@@ -42,9 +44,10 @@ struct Proc {
 impl Fleet {
     /// `home`: where users' folders go; `template`: the config every new user
     /// starts from (API keys and all); `vesperd`: the daemon's binary;
-    /// `call_minutes`: each user's call time in any 60 minutes (0: no limit).
-    pub fn new(home: &Path, template: &Path, vesperd: &Path, call_minutes: u32) -> Self {
-        Self { home: home.to_path_buf(), template: template.to_path_buf(), vesperd: vesperd.to_path_buf(), call_minutes, procs: Default::default() }
+    /// `call_minutes`: each user's call time in any 60 minutes (0: no limit),
+    /// except for `admins`.
+    pub fn new(home: &Path, template: &Path, vesperd: &Path, call_minutes: u32, admins: Vec<String>) -> Self {
+        Self { home: home.to_path_buf(), template: template.to_path_buf(), vesperd: vesperd.to_path_buf(), call_minutes, admins, procs: Default::default() }
     }
 
     fn slot(&self, user: &str) -> Arc<Mutex<Option<Proc>>> {
@@ -97,6 +100,11 @@ impl Fleet {
         }
     }
 
+    /// `user`'s call time in any 60 minutes (0: no limit).
+    fn call_minutes_for(&self, user: &str) -> u32 {
+        if self.admins.iter().any(|a| a == user) { 0 } else { self.call_minutes }
+    }
+
     pub fn user_dir(&self, user: &str) -> PathBuf {
         self.home.join("users").join(user)
     }
@@ -112,7 +120,7 @@ impl Fleet {
         // ponytail: the port is free when picked, not reserved; a clash fails this start and the next request retries.
         let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let config = dir.join("config.toml");
-        write_config(&self.template, &config, port, self.call_minutes)?;
+        write_config(&self.template, &config, port, self.call_minutes_for(user))?;
         let env = [("VESPER_CONFIG", config.clone()), ("VESPER_SOCKET", dir.join("data").join("vesperd.sock"))];
         // A config vesperd cannot load would leave its door closed: check first.
         let check = Command::new(&self.vesperd).envs(env.clone()).arg("--check-config").output().await.with_context(|| format!("running {}", self.vesperd.display()))?;
@@ -206,5 +214,12 @@ mod tests {
         let doc: toml::Table = toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
         assert_eq!((doc["remote"]["listen"].as_str(), doc["vad"]["voiceprint"].as_str()), (Some("127.0.0.1:4002"), Some("/v.json")));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn admins_have_no_call_limit() {
+        let fleet = Fleet::new(Path::new("/tmp"), Path::new("/tmp/c.toml"), Path::new("vesperd"), 5, vec!["sagardeka2299@gmail.com".into()]);
+        assert_eq!(fleet.call_minutes_for("sagardeka2299@gmail.com"), 0);
+        assert_eq!(fleet.call_minutes_for("annsmith@gmail.com"), 5);
     }
 }

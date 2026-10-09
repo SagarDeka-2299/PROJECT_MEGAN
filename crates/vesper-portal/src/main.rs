@@ -10,7 +10,8 @@
 //! ```
 //!
 //! Run: `vesper-portal [--listen 127.0.0.1:8080] [--home DIR] [--config FILE]
-//! [--vesperd FILE] [--signup] [--max-signups 5] [--call-minutes-per-hour 5]` (or the `VESPER_PORTAL_*`
+//! [--vesperd FILE] [--signup] [--max-signups 5] [--call-minutes-per-hour 5]
+//! [--admin you@gmail.com,…]` (or the `VESPER_PORTAL_*`
 //! variables). Accounts are Gmail addresses; see [`auth`] for the password rules.
 //! Accounts: `vesper-portal user add|passwd|remove <name>`, `vesper-portal user list`.
 
@@ -54,6 +55,8 @@ struct Settings {
     max_signups: usize,
     /// Each user's call time in any 60 minutes (0: no limit).
     call_minutes: u32,
+    /// Accounts without the call limit (comma-separated Gmail addresses).
+    admins: Vec<String>,
 }
 
 impl Settings {
@@ -67,6 +70,7 @@ impl Settings {
             signup: std::env::args().any(|a| a == "--signup") || std::env::var("VESPER_PORTAL_SIGNUP").is_ok_and(|v| v == "1" || v == "true"),
             max_signups: setting("max-signups").map_or(Ok(5), |v| v.parse()).context("--max-signups is a number")?,
             call_minutes: setting("call-minutes-per-hour").map_or(Ok(5), |v| v.parse()).context("--call-minutes-per-hour is a number")?,
+            admins: setting("admin").unwrap_or_default().split(',').map(auth::canonical).filter(|a| !a.is_empty()).collect(),
         })
     }
 }
@@ -101,14 +105,14 @@ async fn run(mut s: Settings) -> Result<()> {
     }
     let portal = Arc::new(Portal {
         auth,
-        fleet: Fleet::new(&s.home, &s.config, &s.vesperd, s.call_minutes),
+        fleet: Fleet::new(&s.home, &s.config, &s.vesperd, s.call_minutes, s.admins.clone()),
         signup: s.signup,
         max_signups: s.max_signups,
         index: INDEX.replacen("<html lang=\"en\">", "<html lang=\"en\" data-portal=\"1\">", 1),
         login: LOGIN.replacen("data-signup=\"0\"", if s.signup { "data-signup=\"1\"" } else { "data-signup=\"0\"" }, 1),
     });
     let listener = TcpListener::bind(&s.listen).await.with_context(|| format!("listening on {}", s.listen))?;
-    info!(target: "portal", addr = %listener.local_addr()?, home = %s.home.display(), signup = s.signup, max_signups = s.max_signups, call_minutes_per_hour = s.call_minutes, "🚪 VESPER portal open");
+    info!(target: "portal", addr = %listener.local_addr()?, home = %s.home.display(), signup = s.signup, max_signups = s.max_signups, call_minutes_per_hour = s.call_minutes, admins = ?s.admins, "🚪 VESPER portal open");
     // A user whose session ran out (never signed out) has their VESPER stopped too.
     let reaper = {
         let portal = portal.clone();

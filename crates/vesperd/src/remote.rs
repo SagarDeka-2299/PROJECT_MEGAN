@@ -51,9 +51,12 @@ pub async fn open(backbone: &Backbone, cfg: &RemoteConfig, traces: Option<Arc<St
     }
     server.serve_voice(crate::backbone::voice_dir());
     server.serve_api(api(traces.clone(), backbone.live.clone()));
-    // The web app learns the enrolled voice (not its file path) and its fillers.
-    let voice_json = |v: &vesper_link::local::Voice| serde_json::json!({ "enrolled": v.enrolled, "seconds": v.seconds });
-    let mut voice = voice_json(&backbone.hello().await?.voice);
+    // The web app learns the enrolled voice (not its file path) and its fillers,
+    // and VESPER's own voice and the fillers it says (from the config).
+    let hello = backbone.hello().await?;
+    let agent = serde_json::json!({ "provider": hello.config.tts.provider, "model": hello.config.tts.model, "voice": hello.config.tts.voice, "fillers": hello.config.judge.fillers });
+    let voice_json = move |v: &vesper_link::local::Voice| serde_json::json!({ "enrolled": v.enrolled, "seconds": v.seconds, "agent": agent });
+    let mut voice = voice_json(&hello.voice);
     let mut fillers = backbone.fillers.clone();
     let publish = |server: &Server, voice: &serde_json::Value, fillers: &serde_json::Value| {
         let mut v = voice.clone();
