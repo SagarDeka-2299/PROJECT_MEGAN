@@ -246,7 +246,8 @@ pub async fn has_presets(store: &Arc<dyn VectorStore>) -> bool {
     store.list(CENTROIDS).await.is_ok_and(|items| items.iter().any(|(_, p)| p["source"] == "preset"))
 }
 
-/// Every filler phrase, for the web app: `{id, text, source, sounds}`.
+/// Every filler phrase, for the web app: `{id, text, source, sounds, audio}`
+/// (`audio`: the URL of its latest sound, if kept).
 pub async fn list(store: &Arc<dyn VectorStore>) -> anyhow::Result<serde_json::Value> {
     let actuals = store.list(ACTUALS).await?;
     Ok(store
@@ -254,8 +255,9 @@ pub async fn list(store: &Arc<dyn VectorStore>) -> anyhow::Result<serde_json::Va
         .await?
         .into_iter()
         .map(|(_, p)| {
-            let sounds = actuals.iter().filter(|(_, a)| a["phrase_id"] == p["phrase_id"]).count();
-            json!({ "id": p["phrase_id"], "text": p["text"], "source": p["source"], "sounds": sounds })
+            let mine: Vec<_> = actuals.iter().filter(|(_, a)| a["phrase_id"] == p["phrase_id"]).collect();
+            let audio = mine.iter().filter_map(|(id, a)| a["audio_url"].as_str().map(|u| (id, u))).max_by_key(|(id, _)| **id).map(|(_, u)| u);
+            json!({ "id": p["phrase_id"], "text": p["text"], "source": p["source"], "sounds": mine.len(), "audio": audio })
         })
         .collect())
 }

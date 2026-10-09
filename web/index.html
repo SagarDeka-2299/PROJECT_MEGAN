@@ -189,6 +189,11 @@ header .btn { height: 34px; }
 .cap button:hover { background: color-mix(in srgb, var(--error) 14%, var(--card)); color: var(--error); }
 .cap button:focus-visible { outline: 2px solid var(--ink-2); outline-offset: 1px; }
 .cap button:disabled { opacity: 0.35; cursor: default; background: transparent; color: var(--muted); }
+/* The filler's words: click to hear it */
+.cap .say { width: auto; height: 100%; padding: 0; border-radius: 0; background: none; font: inherit; color: inherit; }
+.cap .say:hover { background: none; color: var(--ink); text-decoration: underline; }
+.cap .say:disabled { opacity: 1; color: inherit; }
+.cap.playing { box-shadow: 0 0 0 2px var(--vesper); }
 .fillers .eyebrow { margin: 0; }
 .note.ok { color: var(--success); }
 .note.bad { color: var(--error); }
@@ -1005,14 +1010,14 @@ function fillerNote(text, kind = '') { $('fillerNote').textContent = text; $('fi
 function fillerUi() {
   const live = !!ws && ws.readyState === 1 && control;
   $('fillerAdd').disabled = !live || !!fl.adding; $('fillerText').disabled = !live;
-  $('fillerList').querySelectorAll('button').forEach((b) => (b.disabled = !live));
+  $('fillerList').querySelectorAll('[data-del]').forEach((b) => (b.disabled = !live));
 }
 function drawFillers(items) {
   fl.items = items;
   if (fl.adding && items.some((f) => f.text === fl.adding)) { fillerNote(`Added “${fl.adding}” in your voice.`, 'ok'); fl.adding = null; }
   $('fillerCount').textContent = `${items.length} filler${items.length === 1 ? '' : 's'}`;
   $('fillerList').innerHTML = items.length ? items.map((f) =>
-    `<span class="cap ${esc(f.source)}" title="${f.sounds} sound${f.sounds === 1 ? '' : 's'} learned · ${esc(f.source)}">${esc(f.text)}<button type="button" data-del="${f.id}" aria-label="Remove ${esc(f.text)}">×</button></span>`).join('')
+    `<span class="cap ${esc(f.source)}" title="${f.sounds} sound${f.sounds === 1 ? '' : 's'} learned · ${esc(f.source)}">${f.audio ? `<button type="button" class="say" data-play="${esc(f.audio)}" aria-label="Play ${esc(f.text)}">${esc(f.text)}</button>` : esc(f.text)}<button type="button" data-del="${f.id}" aria-label="Remove ${esc(f.text)}">×</button></span>`).join('')
     : '<span class="note">No fillers yet. Enroll your voice, or add one.</span>';
   fillerUi();
 }
@@ -1023,7 +1028,19 @@ $('fillerForm').onsubmit = (e) => {
   fl.adding = text; fillerUi(); fillerNote(`Speaking “${text}” in your cloned voice…`);
   ws.send(JSON.stringify({ op: 'add_filler', text })); $('fillerText').value = '';
 };
+let fillerAudio = null;
 $('fillerList').onclick = (e) => {
+  const play = e.target.closest('[data-play]');
+  if (play) {
+    const cap = play.closest('.cap');
+    if (fillerAudio) { fillerAudio.pause(); document.querySelectorAll('.cap.playing').forEach((c) => c.classList.remove('playing')); }
+    fillerAudio = new Audio(`${httpBase()}${play.dataset.play}`);
+    cap.classList.add('playing');
+    const done = () => cap.classList.remove('playing');
+    fillerAudio.onended = done; fillerAudio.onerror = () => { done(); toast('Could not play that filler'); };
+    fillerAudio.play().catch(done);
+    return;
+  }
   const d = e.target.closest('[data-del]');
   if (d && ws && ws.readyState === 1) { d.disabled = true; ws.send(JSON.stringify({ op: 'remove_filler', id: +d.dataset.del })); }
 };
