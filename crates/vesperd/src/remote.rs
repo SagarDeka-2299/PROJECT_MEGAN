@@ -140,7 +140,8 @@ fn timeline(rows: &[serde_json::Value]) -> Vec<serde_json::Value> {
     const FRAME_MS: i64 = 20;
     let mut out = Vec::new();
     // (start, end, lag at the start)
-    let (mut speech, mut play): (Option<(i64, i64, i64)>, Option<(i64, i64, i64)>) = (None, None);
+    type Run = Option<(i64, i64, i64)>;
+    let (mut speech, mut play): (Run, Run) = (None, None);
     let (mut hearing, mut mic) = (false, None::<i64>);
     let span = |out: &mut Vec<serde_json::Value>, kind: &str, s: Option<(i64, i64, i64)>| {
         if let Some((a, b, lag)) = s {
