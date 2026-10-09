@@ -293,6 +293,9 @@ async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Tts, run: u64, sentences: &
                 }
                 let piece = spaced(&all, &text, tokens);
                 // Sentences are spoken one by one; tokens at each sentence's end.
+                if tokens && unflushed.is_empty() && !piece.trim().is_empty() {
+                    ctx.events.emit(SessionEvent::TtsTextStarted { sentence_idx: *idx + 1 });
+                }
                 unflushed.push_str(&piece);
                 let speak = !tokens || unflushed.trim_end().ends_with(['.', '!', '?']);
                 let sent_ok = match s.say(&piece).await {

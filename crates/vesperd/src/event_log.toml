@@ -182,6 +182,10 @@ quiet = true
 ["event.mic_started"]
 text = "Your microphone's audio started arriving"
 
+["event.tts_text_started"]
+text = "Sentence {{ data.sentence_idx }}'s words start going to the voice as the LLM writes them"
+quiet = true
+
 ["event.turn_judging"]
 text = "Asking system 1 whether your turn is over"
 

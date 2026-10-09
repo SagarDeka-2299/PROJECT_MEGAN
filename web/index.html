@@ -778,7 +778,15 @@ function tlEvent(type, data) {
     case 'insert_dropped': spanClose('agent', null, 'bad'); break;
     case 'agent_interrupt': mark('agent', 'the agent interrupted VESPER', 'warn'); break;
     case 'cache_updated': mark('agent', `semantic cache now holds ${data.entries}`); break;
-    case 'tts_active': spanOpen('tts', `sentence ${data.sentence_idx}`, '', data.sentence_idx); break;
+    // A voice that takes tokens: the sentence's words go in as the LLM writes them,
+    // then the flush tells it to speak the sentence (a mark on its bar).
+    case 'tts_text_started': spanOpen('tts', `sentence ${data.sentence_idx}: words going in as the LLM writes them`, '', data.sentence_idx); break;
+    case 'tts_active': {
+      const s = tl.open[`tts|${data.sentence_idx}`];
+      if (s) { s.label = `sentence ${data.sentence_idx}: flushed, the voice is speaking it`; mark('tts', `sentence ${data.sentence_idx} flushed (${data.chars} characters): speak it now`); }
+      else spanOpen('tts', `sentence ${data.sentence_idx}`, '', data.sentence_idx);
+      break;
+    }
     // Done up to sentence N (a live TTS voices the whole reply in one go and says so once, for the last).
     case 'tts_synthesized':
       for (const k of Object.keys(tl.open)) if (k.startsWith('tts|') && +k.slice(4) <= data.sentence_idx) spanClose('tts', +k.slice(4) === data.sentence_idx && data.cached ? `sentence ${data.sentence_idx} (from the phrase cache)` : null, 'ok', k.slice(4));

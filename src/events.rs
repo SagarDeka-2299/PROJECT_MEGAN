@@ -156,6 +156,10 @@ pub enum SessionEvent {
     },
     /// The mic's first audio reached the session: time 0 of `audio_ms`.
     MicStarted,
+    /// A voice that takes tokens got the first words of sentence
+    /// `sentence_idx` (the rest follow as the LLM writes them; `TtsActive`
+    /// when the sentence is flushed to be spoken).
+    TtsTextStarted { sentence_idx: usize },
     /// The turn judge (system 1) was asked whether the user's turn is over
     /// (its answer: `TurnJudged`, or `TurnJudgeFailed`).
     TurnJudging,
