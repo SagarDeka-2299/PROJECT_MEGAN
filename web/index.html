@@ -56,8 +56,7 @@ header { display: flex; align-items: center; gap: 12px; height: 64px; }
 @keyframes pulse { 50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--success) 6%, transparent); } }
 
 /* Pages: Live · History · Voices · Config, switched in the header */
-.tabs { display: flex; gap: 2px; padding: 3px; margin-left: 16px; border-radius: 999px; background: var(--card); border: 1px solid var(--hairline); box-shadow: var(--shadow); overflow-x: auto; scrollbar-width: none; }
-.tabs::-webkit-scrollbar { display: none; }
+.tabs { display: flex; gap: 2px; padding: 3px; margin-left: 16px; border-radius: 999px; background: var(--card); border: 1px solid var(--hairline); box-shadow: var(--shadow); overflow-x: auto; }
 .tab { flex: none; height: 30px; padding: 0 16px; border-radius: 999px; border: 0; background: transparent; color: var(--body); font: 500 13px/1 var(--sans); cursor: pointer; white-space: nowrap; }
 .tab:hover { color: var(--ink); }
 .tab[aria-selected=true] { background: var(--ink-2); color: var(--canvas); }
@@ -76,11 +75,16 @@ header { display: flex; align-items: center; gap: 12px; height: 64px; }
 .live { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr) auto; grid-template-areas: "status convo" "voices convo" "pipe convo" "pipe agent"; }
 #statusCard { grid-area: status; } #voicesCard { grid-area: voices; } #pipeCard { grid-area: pipe; } #convoCard { grid-area: convo; } #agentCard { grid-area: agent; }
 /* History: the conversations (closable), usage over latency, the conversation over its pipeline */
-.history { grid-template-columns: 260px 340px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "list mid convo" "list mid pipe"; }
-.history.nolist { grid-template-columns: 340px minmax(0, 1fr); grid-template-areas: "mid convo" "mid pipe"; }
-.history.nolist #callsCard { display: none; }
-#callsCard { grid-area: list; }
-.mid { grid-area: mid; display: flex; flex-direction: column; gap: 16px; min-height: 0; min-width: 0; }
+.history { grid-template-columns: 260px minmax(0, 1fr) minmax(360px, 0.8fr); grid-template-rows: auto minmax(0, 0.7fr) minmax(0, 1.5fr); grid-template-areas: "list convo usage" "list convo lat" "list convo pipe"; }
+.history.nolist { grid-template-columns: 48px minmax(0, 1fr) minmax(360px, 0.8fr); }
+#callsCard { grid-area: list; } #usageCard { grid-area: usage; } #latencyCard { grid-area: lat; }
+/* The closed list: a rail that opens it again */
+.rail { display: none; flex-direction: column; align-items: center; gap: 10px; width: 100%; padding: 10px 0; border: 0; border-radius: 10px; background: transparent; color: var(--muted); font: 600 11.5px/1 var(--sans); letter-spacing: 0.96px; text-transform: uppercase; cursor: pointer; }
+.rail:hover { color: var(--ink); background: var(--strong); }
+.rail span { writing-mode: vertical-rl; }
+.history.nolist #callsCard { padding: 8px 4px; }
+.history.nolist #callsCard > :not(.rail) { display: none; }
+.history.nolist .rail { display: flex; }
 .voices2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); align-content: start; }
 #fillersCard { grid-column: 1 / -1; align-self: start; max-height: 100%; }
 #fillersCard .caps { overflow-y: auto; min-height: 0; }
@@ -124,13 +128,12 @@ canvas.wave.split { height: 32px; }
 .pview { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .tl { flex: 1; min-height: 0; overflow: hidden; display: grid; grid-template-columns: 92px 1fr; grid-template-rows: repeat(12, minmax(0, 1fr)); }
 .tl .lane { display: flex; flex-direction: column; justify-content: center; min-width: 0; padding-right: 8px; container-type: size; }
-@container (max-height: 27px) { .tl .lane .state { display: none; } }
+@container (max-height: 29px) { .tl .lane .state { display: none; } }
 .tl .lane .name { font: 500 12px/1.15 var(--sans); color: var(--ink-2); }
 .tl .lane .state { font-size: 10.5px; line-height: 1.25; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tl .lane.on .state { color: var(--ink-2); }
 .tl canvas { grid-column: 2; width: 100%; height: 100%; min-height: 0; display: block; }
 .history .tl canvas { cursor: pointer; }
-.logbar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin: -2px 0 6px; flex: none; }
 
 /* History: the saved conversations, newest first */
 .calls { padding: 18px 10px 10px; }
@@ -142,13 +145,15 @@ canvas.wave.split { height: 32px; }
 .callitem:focus-visible { outline: 2px solid var(--ink-2); outline-offset: -2px; }
 .callitem .nm { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .callitem .mt { display: block; font: 400 12px/1.4 var(--sans); color: var(--muted); margin-top: 2px; }
-.latency { flex: 1; }
+
 .latbody { flex: 1; min-height: 0; overflow-y: auto; padding-right: 4px; }
-.mid .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.mid .stat { padding: 9px 12px; }
-.mid .stat .n { font-size: 21px; }
-.mid .mod { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.mid .mod .name { grid-column: 1 / -1; }
+.history .stats { gap: 8px; }
+.history .stat { padding: 8px 12px; }
+.history .stat .n { font-size: 19px; }
+.evtools { display: inline-flex; align-items: center; gap: 8px; }
+/* Scrolling everywhere, scrollbars nowhere */
+* { scrollbar-width: none; }
+*::-webkit-scrollbar { display: none; }
 
 /* external agent, compact: it acts on the live call */
 .minis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
@@ -354,8 +359,9 @@ header .btn { height: 34px; }
 @media (max-width: 1080px) {
   .live, .history, .history.nolist, .voices2, .config { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
   .live { grid-template-areas: "status" "voices" "convo" "pipe" "agent"; }
-  .history { grid-template-areas: "list" "convo" "pipe" "mid"; }
-  .history.nolist { grid-template-areas: "convo" "pipe" "mid"; }
+  .history, .history.nolist { grid-template-areas: "list" "convo" "pipe" "usage" "lat"; }
+  .history.nolist .rail { flex-direction: row; justify-content: center; }
+  .rail span { writing-mode: horizontal-tb; }
   header { flex-wrap: wrap; height: auto; padding: 12px 0; row-gap: 10px; }
   .tabs { order: 10; flex: 1 1 100%; margin-left: 0; }
   .tab { flex: 1; }
@@ -411,19 +417,17 @@ header .btn { height: 34px; }
     </section>
 
     <section class="card" id="pipeCard">
-      <p class="eyebrow">Pipeline <span class="aside"><span class="note" id="pipeAside">same time axis as the voices</span><span class="segs"><button class="seg on" data-pview="timeline" aria-pressed="true">Timeline</button><button class="seg" data-pview="events" aria-pressed="false">Events</button></span></span></p>
+      <p class="eyebrow">Pipeline <span class="aside"><span class="note" id="pipeAside">same time axis as the voices</span></span></p>
       <div class="pview" id="tlView"><div class="tl" id="tl"><canvas id="tlCanvas" aria-label="pipeline timeline"></canvas></div></div>
-      <div class="pview" id="logView" hidden>
-        <div class="logbar"><span class="note" id="evCount">0 events</span><button class="seg" id="evAll" title="also show mic levels, tokens and other per-frame changes">every frame</button></div>
-        <div class="log" id="log" aria-label="events of the conversation"></div>
-      </div>
     </section>
 
     <section class="card" id="convoCard">
-      <p class="eyebrow"><button class="seg" id="listOpen" hidden aria-controls="callsCard">☰ Conversations</button>Conversation <span class="aside"><span class="note" id="convoAside"></span></span></p>
+      <p class="eyebrow"><span class="segs" role="tablist" aria-label="Conversation view"><button class="seg on" role="tab" data-cview="chat" aria-selected="true">Conversation</button><button class="seg" role="tab" data-cview="events" aria-selected="false">Events</button></span>
+        <span class="aside"><span class="note" id="convoAside"></span><span class="evtools" id="evTools" hidden><span class="note" id="evCount">0 events</span><button class="seg" id="evAll" title="also show mic levels, tokens and other per-frame changes">every frame</button></span></span></p>
       <div class="player callplayer" id="callPlayer" hidden></div>
       <div class="lanekey" id="callKey" hidden><span><i class="you"></i>You</span><span id="keySplit" hidden><i class="split"></i>Others (split)</span><span><i class="vesper"></i>VESPER</span></div>
       <div class="convo" id="convo"><div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div></div>
+      <div class="log" id="log" aria-label="events of the conversation" hidden></div>
     </section>
 
     <section class="card agent" id="agentCard">
@@ -447,10 +451,10 @@ header .btn { height: 34px; }
 
   <main class="page history" id="page-history" role="tabpanel" aria-labelledby="tabHistory" hidden>
     <section class="card calls" id="callsCard">
+      <button class="rail" id="listOpen" type="button" aria-label="Show the conversations"><b aria-hidden="true">☰</b><span>Conversations</span></button>
       <p class="eyebrow">Conversations <span class="aside"><span class="note" id="callCount"></span><button class="iconbtn" id="listClose" aria-label="Hide the conversations">×</button></span></p>
       <div class="calllist" id="callList" role="listbox" aria-label="Saved conversations"></div>
     </section>
-    <div class="mid">
       <section class="card" id="usageCard">
         <p class="eyebrow">Usage <span class="aside segs"><button class="seg on" data-scope="call">this call</button><button class="seg" data-scope="total">all time</button></span></p>
         <div class="stats" id="usage">
@@ -472,7 +476,6 @@ header .btn { height: 34px; }
           <div class="mods" id="mods"></div>
         </div>
       </section>
-    </div>
   </main>
 
   <main class="page voices2" id="page-voices" role="tabpanel" aria-labelledby="tabVoices" hidden>
@@ -1526,7 +1529,6 @@ function setTab(t) {
   for (const p of PAGES) $('page-' + p).hidden = p !== t;
   if (t !== 'live' && t !== 'history') return;
   $('page-' + t).append($('convoCard'), $('pipeCard'));
-  $('listOpen').hidden = !(t === 'history' && $('page-history').classList.contains('nolist'));
   $('pipeAside').textContent = t === 'history' ? 'the whole call · click to jump there' : 'same time axis as the voices';
   if (t === 'history') { show(calls.some((c) => c.id === view) ? view : calls[0] ? calls[0].id : 'none'); loadCalls(); } else show('live');
 }
@@ -1538,14 +1540,15 @@ $('tabLive').parentElement.addEventListener('keydown', (e) => {
   setTab(next); $('tab' + next[0].toUpperCase() + next.slice(1)).focus();
 });
 // History's list of conversations closes, giving the rest its room.
-function setList(open) { $('page-history').classList.toggle('nolist', !open); $('listOpen').hidden = open || tab !== 'history'; }
+function setList(open) { $('page-history').classList.toggle('nolist', !open); (open ? $('listClose') : $('listOpen')).focus(); }
 $('listClose').onclick = () => setList(false);
 $('listOpen').onclick = () => setList(true);
-// The pipeline card: its timeline, or its events in plain words.
-document.querySelectorAll('[data-pview]').forEach((b) => (b.onclick = () => {
-  const events = b.dataset.pview === 'events';
-  document.querySelectorAll('[data-pview]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', String(x === b)); });
-  $('tlView').hidden = events; $('logView').hidden = !events;
+// The conversation card: the chat, or the events in plain words (the
+// recording stays above both).
+document.querySelectorAll('[data-cview]').forEach((b) => (b.onclick = () => {
+  const events = b.dataset.cview === 'events';
+  document.querySelectorAll('[data-cview]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', String(x === b)); });
+  $('convo').hidden = events; $('log').hidden = !events; $('convoAside').hidden = events; $('evTools').hidden = !events;
 }));
 
 // ── Config: the config agent's chat (not connected yet) and the library ──
