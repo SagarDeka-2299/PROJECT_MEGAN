@@ -92,6 +92,10 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
     let mut pause_since: Option<Instant> = None;
     let mut deadline: Option<Instant> = None;
     let mut vad_failures = 0u32;
+    // Mic samples the VAD has returned so far: the audio time of what comes next.
+    let mut heard: u64 = 0;
+    let mut mic_started = false;
+    let ms_of = |samples: u64| samples * 1000 / u64::from(spec.input_sample_rate_hz.max(1));
     // A sound over the assistant being checked against the fillers before it
     // is paused: where it starts in `speech`.
     let mut probe: Option<usize> = None;
@@ -131,6 +135,9 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                     break;
                 };
                 let _busy = hb.busy();
+                if !std::mem::replace(&mut mic_started, true) {
+                    ctx.events.emit(SessionEvent::MicStarted);
+                }
                 // The audio Pulse works on, with the VAD's verdicts (the voice gate's a hop at a time).
                 vad.assistant_speaking(ctx.halt.is_turn_active());
                 let pieces = match vad.filter(&chunk).await {
@@ -150,11 +157,13 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         vec![(chunk, false)]
                     }
                 };
-                if let Some((levels, user)) = vad.take_split() {
-                    ctx.events.emit(SessionEvent::VoicesSplit { levels, user });
+                if let Some((levels, user, hop)) = vad.take_split() {
+                    let end = heard + pieces.iter().map(|(c, _)| c.len() as u64).sum::<u64>();
+                    ctx.events.emit(SessionEvent::VoicesSplit { levels, user, audio_ms: ms_of(end.saturating_sub(hop as u64)), hop_ms: ms_of(hop as u64) });
                 }
                 for (chunk, is_speech) in pieces {
-                    ctx.events.emit(SessionEvent::VadFrame { is_speech, rms: rms(&chunk) });
+                    ctx.events.emit(SessionEvent::VadFrame { is_speech, rms: rms(&chunk), audio_ms: ms_of(heard) });
+                    heard += chunk.len() as u64;
 
                     if is_speech {
                         if !talking {

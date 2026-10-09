@@ -179,6 +179,12 @@ quiet = true
 text = "Voices split: {% for l in data.levels %}{{ l|round(3) }}{% if not loop.last %}, {% endif %}{% endfor %}{% if data.user is not none %} — yours is voice {{ data.user + 1 }}{% else %} — none is yours{% endif %}"
 quiet = true
 
+["event.mic_started"]
+text = "Your microphone's audio started arriving"
+
+["event.turn_judging"]
+text = "Asking system 1 whether your turn is over"
+
 ["event.compaction_started"]
 text = "Summarising the oldest {{ data.turns }} turns in the background"
 

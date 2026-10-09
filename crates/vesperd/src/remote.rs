@@ -129,32 +129,48 @@ fn enroll(backbone: &Backbone, cmd: impl FnOnce(crate::backbone::Reply) -> Cmd) 
 }
 
 /// A call's events for the pipeline timeline, `{t, type, data}` in time
-/// order. The per-frame ones become spans: speech (`vad_segment`) and audio
-/// sent to the speaker (`playback_segment`), each `{end}`; streaming words
-/// become the moment they start (`hearing_start`). Tokens are left out.
+/// order, all on the call's clock (the recording's). The per-frame ones
+/// become spans: speech (`vad_segment`) and audio sent to the speaker
+/// (`playback_segment`), each `{end, lag}`; streaming words become the moment
+/// they start (`hearing_start`). Speech and split hops are placed where their
+/// audio is (`MicStarted` + `audio_ms`), not when the VAD decided; `lag` is
+/// how much later it decided. Tokens are left out.
 fn timeline(rows: &[serde_json::Value]) -> Vec<serde_json::Value> {
     const GAP_MS: i64 = 300; // frames closer than this are one span
     const FRAME_MS: i64 = 20;
     let mut out = Vec::new();
-    let (mut speech, mut play): (Option<(i64, i64)>, Option<(i64, i64)>) = (None, None);
-    let mut hearing = false;
-    let span = |out: &mut Vec<serde_json::Value>, kind: &str, s: Option<(i64, i64)>| {
-        if let Some((a, b)) = s {
-            out.push(serde_json::json!({ "t": a, "type": kind, "data": { "end": b + FRAME_MS } }));
+    // (start, end, lag at the start)
+    let (mut speech, mut play): (Option<(i64, i64, i64)>, Option<(i64, i64, i64)>) = (None, None);
+    let (mut hearing, mut mic) = (false, None::<i64>);
+    let span = |out: &mut Vec<serde_json::Value>, kind: &str, s: Option<(i64, i64, i64)>| {
+        if let Some((a, b, lag)) = s {
+            out.push(serde_json::json!({ "t": a, "type": kind, "data": { "end": b + FRAME_MS, "lag": lag } }));
         }
     };
     for r in rows {
         let (t, ty, data) = (r["t_ms"].as_i64().unwrap_or_default(), r["event"]["type"].as_str().unwrap_or_default(), &r["event"]["data"]);
-        let grow = |cur: &mut Option<(i64, i64)>, out: &mut Vec<serde_json::Value>, kind: &str| match cur {
-            Some((_, end)) if t - *end <= GAP_MS => *end = t,
+        // Where the audio is on the call's clock (older calls: when it was decided).
+        let at = match (mic, data["audio_ms"].as_i64()) {
+            (Some(m), Some(a)) => m + a,
+            _ => t,
+        };
+        let grow = |cur: &mut Option<(i64, i64, i64)>, out: &mut Vec<serde_json::Value>, kind: &str| match cur {
+            Some((_, end, _)) if at - *end <= GAP_MS => *end = at,
             _ => {
                 span(out, kind, cur.take());
-                *cur = Some((t, t));
+                *cur = Some((at, at, t - at));
             }
         };
         match ty {
+            "mic_started" => mic = Some(t),
             "vad_frame" if data["is_speech"] == true => grow(&mut speech, &mut out, "vad_segment"),
             "playback_queued" => grow(&mut play, &mut out, "playback_segment"),
+            "voices_split" => {
+                let mut d = data.clone();
+                d["end"] = (at + data["hop_ms"].as_i64().unwrap_or(250)).into();
+                d["lag"] = (t - at).into();
+                out.push(serde_json::json!({ "t": at, "type": ty, "data": d }));
+            }
             "vad_frame" | "assistant_token" | "llm_token_count" => {}
             "user_hearing" => {
                 let now = data.as_str().is_some_and(|s| !s.is_empty());
@@ -280,5 +296,19 @@ mod tests {
         let want = [(100, "vad_segment"), (150, "hearing_start"), (1_000, "vad_segment"), (1_100, "user_transcript"), (1_200, "playback_segment")];
         assert_eq!(got, want.map(|(t, k)| (t, k.to_string())));
         assert_eq!(timeline(&rows)[0]["data"]["end"], 160, "the first span ends a frame after its last frame");
+    }
+
+    #[test]
+    fn speech_and_split_go_where_their_audio_is() {
+        // The mic started at 50 ms; the VAD decided on audio at 100 ms only at 600 ms.
+        let rows = vec![
+            row(50, serde_json::json!({ "type": "mic_started", "data": null })),
+            row(600, serde_json::json!({ "type": "vad_frame", "data": { "is_speech": true, "rms": 0.1, "audio_ms": 50 } })),
+            row(620, serde_json::json!({ "type": "vad_frame", "data": { "is_speech": true, "rms": 0.1, "audio_ms": 70 } })),
+            row(900, serde_json::json!({ "type": "voices_split", "data": { "levels": [0.1, 0.0, 0.0], "user": 0, "audio_ms": 300, "hop_ms": 250 } })),
+        ];
+        let t = timeline(&rows);
+        assert_eq!((t[0]["t"].as_i64(), t[0]["data"]["end"].as_i64(), t[0]["data"]["lag"].as_i64()), (Some(100), Some(140), Some(500)), "speech at its audio, decided 500 ms later");
+        assert_eq!((t[1]["type"].as_str(), t[1]["t"].as_i64(), t[1]["data"]["end"].as_i64(), t[1]["data"]["lag"].as_i64()), (Some("voices_split"), Some(350), Some(600), Some(550)));
     }
 }

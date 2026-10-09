@@ -273,8 +273,8 @@ impl VoiceActivation for VoiceGate {
         self.shared.assistant_speaking.store(on, Ordering::Relaxed);
     }
 
-    fn take_split(&self) -> Option<(Vec<f32>, Option<usize>)> {
-        self.shared.last_split.lock().unwrap_or_else(|p| p.into_inner()).take()
+    fn take_split(&self) -> Option<(Vec<f32>, Option<usize>, usize)> {
+        self.shared.last_split.lock().unwrap_or_else(|p| p.into_inner()).take().map(|(levels, user)| (levels, user, HOP))
     }
 }
 

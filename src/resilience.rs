@@ -426,7 +426,7 @@ impl Vad {
         self.inner.filter(chunk).await
     }
 
-    pub fn take_split(&self) -> Option<(Vec<f32>, Option<usize>)> {
+    pub fn take_split(&self) -> Option<(Vec<f32>, Option<usize>, usize)> {
         self.inner.take_split()
     }
 }

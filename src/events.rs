@@ -105,7 +105,15 @@ pub enum SessionEvent {
     Fatal(String),
 
     // ── Telemetry (sheddable) ─────────────────────────────────────────────
-    VadFrame { is_speech: bool, rms: f32 },
+    /// `audio_ms`: where the chunk's audio starts in the mic stream (ms
+    /// since [`SessionEvent::MicStarted`]); the event itself comes when the
+    /// VAD decided, which for a windowed VAD is later.
+    VadFrame {
+        is_speech: bool,
+        rms: f32,
+        #[serde(default)]
+        audio_ms: u64,
+    },
     /// The words heard so far while the user speaks (streaming STT); the
     /// final text follows as `UserTranscript`. Empty: nothing pending.
     UserHearing(String),
@@ -137,7 +145,20 @@ pub enum SessionEvent {
     Aside { said: String, heard: Option<String>, ago_ms: u64 },
     /// The voice gate split the mic into voices (one hop): each voice's
     /// level, and which one is the user's (`None`: none was).
-    VoicesSplit { levels: Vec<f32>, user: Option<usize> },
+    /// `audio_ms`/`hop_ms`: the hop's audio in the mic stream (as for `VadFrame`).
+    VoicesSplit {
+        levels: Vec<f32>,
+        user: Option<usize>,
+        #[serde(default)]
+        audio_ms: u64,
+        #[serde(default)]
+        hop_ms: u64,
+    },
+    /// The mic's first audio reached the session: time 0 of `audio_ms`.
+    MicStarted,
+    /// The turn judge (system 1) was asked whether the user's turn is over
+    /// (its answer: `TurnJudged`, or `TurnJudgeFailed`).
+    TurnJudging,
     /// The context engine began folding its oldest `turns` into the rolling
     /// summary (in the background; the conversation goes on)…
     CompactionStarted { turns: usize },
@@ -305,7 +326,7 @@ mod tests {
     async fn telemetry_is_shed_but_lifecycle_kept_under_backpressure() {
         let (ev, mut rx) = Events::channel(64);
         for _ in 0..200 {
-            ev.emit(SessionEvent::VadFrame { is_speech: false, rms: 0.0 });
+            ev.emit(SessionEvent::VadFrame { is_speech: false, rms: 0.0, audio_ms: 0 });
         }
         ev.emit(SessionEvent::BargeIn);
         drop(ev);

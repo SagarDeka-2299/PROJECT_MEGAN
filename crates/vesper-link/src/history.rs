@@ -353,8 +353,8 @@ mod tests {
         let queued = || SessionEvent::PlaybackQueued { bytes: 2, total_so_far: 2, level: 0.1 };
         for _ in 0..2 {
             for ev in [
-                SessionEvent::VadFrame { is_speech: true, rms: 0.2 },
-                SessionEvent::VadFrame { is_speech: false, rms: 0.0 },
+                SessionEvent::VadFrame { is_speech: true, rms: 0.2, audio_ms: 0 },
+                SessionEvent::VadFrame { is_speech: false, rms: 0.0, audio_ms: 0 },
                 SessionEvent::UserTranscript("hello".into()),
                 SessionEvent::GateFired { path: GatePath::Fast },
                 SessionEvent::State(Phase::Speaking),

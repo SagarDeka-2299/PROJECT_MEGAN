@@ -35,8 +35,9 @@ pub trait VoiceActivation: Send + Sync + 'static {
     }
 
     /// The voices the last [`Self::filter`] split the mic into, if it did:
-    /// each voice's level and which is the user's (taken once).
-    fn take_split(&self) -> Option<(Vec<f32>, Option<usize>)> {
+    /// each voice's level, which is the user's, and the hop's length in
+    /// samples (the newest audio `filter` returned); taken once.
+    fn take_split(&self) -> Option<(Vec<f32>, Option<usize>, usize)> {
         None
     }
 }

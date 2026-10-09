@@ -207,7 +207,7 @@ impl Snapshot {
                     self.user.silence_left_ms = None;
                 }
             }
-            SessionEvent::VadFrame { is_speech, rms } => {
+            SessionEvent::VadFrame { is_speech, rms, .. } => {
                 if self.user.speaking && !is_speech {
                     self.marks.user_stopped = Some(t_ms);
                 }
@@ -281,7 +281,7 @@ impl Snapshot {
             SessionEvent::PlaybackHeld => self.notice(t_ms, false, "paused — checking whether that was speech".into()),
             SessionEvent::PlaybackResumed => self.notice(t_ms, false, "not speech — resumed where it stopped".into()),
             SessionEvent::FillerHeard { text, score } => self.notice(t_ms, false, format!("filler “{text}” ({score:.2}) — kept talking")),
-            SessionEvent::Aside { .. } | SessionEvent::VoicesSplit { .. } | SessionEvent::CompactionStarted { .. } => {}
+            SessionEvent::Aside { .. } | SessionEvent::VoicesSplit { .. } | SessionEvent::CompactionStarted { .. } | SessionEvent::MicStarted | SessionEvent::TurnJudging => {}
             SessionEvent::CompactionDone { ok: false, .. } => self.notice(t_ms, false, "summarising older turns failed — retried next turn".into()),
             SessionEvent::CompactionDone { .. } => {}
             SessionEvent::EventsShed { count } => self.notice(t_ms, false, format!("{count} telemetry events dropped (the observer fell behind)")),
@@ -428,8 +428,8 @@ mod tests {
         use SessionEvent::*;
         let s = fold(&[
             (0, State(Phase::HearingUser)),
-            (0, VadFrame { is_speech: true, rms: 0.2 }),
-            (1_000, VadFrame { is_speech: false, rms: 0.0 }),
+            (0, VadFrame { is_speech: true, rms: 0.2, audio_ms: 0 }),
+            (1_000, VadFrame { is_speech: false, rms: 0.0, audio_ms: 0 }),
             (1_250, AsrBusy(true)),
             (1_550, AsrBusy(false)),
             (1_550, UserTranscript("what time is it".into())),
@@ -463,8 +463,8 @@ mod tests {
     fn filler_audio_is_not_reply_latency() {
         use SessionEvent::*;
         let s = fold(&[
-            (0, VadFrame { is_speech: true, rms: 0.2 }),
-            (500, VadFrame { is_speech: false, rms: 0.0 }),
+            (0, VadFrame { is_speech: true, rms: 0.2, audio_ms: 0 }),
+            (500, VadFrame { is_speech: false, rms: 0.0, audio_ms: 0 }),
             (900, TurnJudged { complete: false, filler: Some("Go on.".into()), garbled: false }),
             (950, PlaybackQueued { bytes: 640, total_so_far: 640, level: 0.1 }),
         ]);
