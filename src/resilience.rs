@@ -186,32 +186,12 @@ impl Stt {
     }
 }
 
-/// A live voice session that lived less than this is reopened only after
-/// this long (a provider that closes each one at once is not hammered).
-const LIVE_REOPEN_MIN: Duration = Duration::from_secs(2);
-
 /// Text-to-speech with deadlines, retries and failover. Returns the audio and
 /// the rate of the provider that produced it.
 pub struct Tts {
     chain: Chain<dyn SpeechSynth>,
     policy: CallPolicy,
     phrases: Mutex<PhraseCache>,
-    /// The live session kept open across replies (see [`Tts::prepare_live`]).
-    ready: tokio::sync::Mutex<Option<Prep>>,
-    events: Events,
-}
-
-/// A live session opened before the reply that will use it, its audio rate
-/// and where its audio arrives.
-pub struct ReadyLive {
-    pub session: Box<dyn LiveSpeech>,
-    pub rate: u32,
-    pub rx: mpsc::Receiver<Voiced>,
-}
-
-enum Prep {
-    Opening(tokio::task::JoinHandle<Option<ReadyLive>>),
-    Ready(ReadyLive),
 }
 
 /// Synthesised speech; `cached` = replayed from the phrase cache, no TTS call.
@@ -263,97 +243,9 @@ impl PhraseCache {
 impl Tts {
     pub fn new(providers: Vec<Arc<dyn SpeechSynth>>, spec: &Spec, events: Events) -> Self {
         Self {
-            chain: Chain::new("tts", providers, Spec::ms(spec.provider_cooldown_ms), events.clone()),
+            chain: Chain::new("tts", providers, Spec::ms(spec.provider_cooldown_ms), events),
             policy: policy(spec),
             phrases: Mutex::default(),
-            ready: tokio::sync::Mutex::new(None),
-            events,
-        }
-    }
-
-    /// Make sure a live session is open (or opening) for the next reply, in
-    /// the background: nothing if one is, a new one if it is not (never
-    /// opened, or closed). The primary voice must stream text.
-    pub fn prepare_live(self: &Arc<Self>) {
-        if !self.streams_text() {
-            return;
-        }
-        let this = self.clone();
-        tokio::spawn(async move {
-            let mut slot = this.ready.lock().await;
-            // One done opening is looked at (it may have closed since).
-            let ready = match slot.take() {
-                Some(Prep::Opening(h)) if !h.is_finished() => Some(Prep::Opening(h)),
-                Some(Prep::Opening(h)) => h.await.ok().flatten().map(Prep::Ready),
-                other => other,
-            };
-            *slot = ready.filter(|p| !matches!(p, Prep::Ready(r) if r.rx.is_closed()));
-            if slot.is_none() {
-                let opener = this.clone();
-                *slot = Some(Prep::Opening(tokio::spawn(async move { opener.open_live().await })));
-            }
-        });
-    }
-
-    /// Open a live session now (reported as [`SessionEvent::Prepared`]). Its
-    /// audio passes through a watcher, so the session closing — idle or
-    /// mid-reply, by the provider or by a barge-in — is seen at once:
-    /// reported ([`SessionEvent::Disconnected`]) and a new one opened.
-    async fn open_live(self: &Arc<Self>) -> Option<ReadyLive> {
-        let started = Instant::now();
-        let (tx, mut from_voice) = mpsc::channel(64);
-        let opened = self.live(&tx).await;
-        drop(tx); // the session holds the sender: `from_voice` closes when it ends
-        let ms = started.elapsed().as_millis() as u64;
-        self.events.emit(SessionEvent::Prepared { module: "tts".into(), what: "live voice connection".into(), ms, ok: opened.is_some() });
-        let (session, rate) = opened?;
-        let (out, rx) = mpsc::channel(64);
-        let this = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let opened = Instant::now();
-            while let Some(v) = from_voice.recv().await {
-                if out.send(v).await.is_err() {
-                    break; // the reply dropped the session (a barge-in)
-                }
-            }
-            drop(out); // `rx` closes: whoever holds the session sees it ended
-            match this.upgrade() {
-                Some(tts) => tts.events.emit(SessionEvent::Disconnected { module: "tts".into(), what: "live voice connection closed".into() }),
-                None => return, // the call is over
-            }
-            if opened.elapsed() < LIVE_REOPEN_MIN {
-                tokio::time::sleep(LIVE_REOPEN_MIN).await; // one that closes at once: not in a tight loop
-            }
-            if let Some(tts) = this.upgrade() {
-                tts.prepare_live();
-            }
-        });
-        Some(ReadyLive { session, rate, rx })
-    }
-
-    /// The live session for a reply: the open one (waiting if it is still
-    /// opening), checked first — a closed one is replaced by a new one now.
-    /// Audio still queued from an earlier reply is dropped.
-    pub async fn take_live(self: &Arc<Self>) -> Option<ReadyLive> {
-        let prep = self.ready.lock().await.take();
-        let kept = match prep {
-            Some(Prep::Ready(r)) => Some(r),
-            Some(Prep::Opening(h)) => h.await.ok().flatten(),
-            None => None,
-        };
-        let mut live = match kept.filter(|r| !r.rx.is_closed()) {
-            Some(r) => r,
-            None => self.open_live().await?,
-        };
-        while live.rx.try_recv().is_ok() {}
-        Some(live)
-    }
-
-    /// A taken session that was not used, kept for the next reply.
-    pub async fn give_back(&self, ready: ReadyLive) {
-        let mut slot = self.ready.lock().await;
-        if slot.is_none() {
-            *slot = Some(Prep::Ready(ready));
         }
     }
 

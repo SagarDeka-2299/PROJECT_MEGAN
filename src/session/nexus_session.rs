@@ -147,7 +147,6 @@ impl NexusSession {
         {
             let llm = bus.llm.clone();
             bus.context.on_change(Arc::new(move |prompt| llm.warm_when_free(prompt)));
-            bus.tts.prepare_live();
             if let Some(mut links) = bus.stt.links() {
                 let events = events.clone();
                 tokio::spawn(async move {

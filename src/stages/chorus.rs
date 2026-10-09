@@ -15,7 +15,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -23,7 +22,7 @@ use tracing::{info, warn};
 use crate::audio::{level, Chunker, Clause, Piece, Resampler};
 use crate::control::{PipeRx, PipeTx};
 use crate::events::SessionEvent;
-use crate::resilience::{ReadyLive, Speech, Tts};
+use crate::resilience::{Speech, Tts};
 use crate::stages::ledger::Ledger;
 use crate::stages::oracle::{Body, Turn};
 use crate::stages::{Ctx, Heartbeat, Shared, Trouble};
@@ -72,9 +71,7 @@ pub async fn chorus_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ChorusIo, tts: Arc<Tt
         tokio::select! {
             biased;
             _ = ctx.halt.killed() => break,
-            _ = ctx.halt.interrupted(run) => {
-                info!(target: "chorus", "⚡ turn abandoned"); // a live session closed with it: the TTS reopens one
-            }
+            _ = ctx.halt.interrupted(run) => info!(target: "chorus", "⚡ turn abandoned"),
             _ = synth_turn(&ctx, &hb, &tts, run, &mut turn, &io.seg_tx, &mut resamplers, io.tokens) => {}
         }
     }
@@ -85,7 +82,7 @@ pub async fn chorus_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ChorusIo, tts: Arc<Tt
 async fn synth_turn(
     ctx: &Ctx,
     hb: &Heartbeat,
-    tts: &Arc<Tts>,
+    tts: &Tts,
     run: u64,
     turn: &mut Turn,
     seg_tx: &PipeTx<Segment>,
@@ -258,31 +255,18 @@ enum Live {
     Rest(VecDeque<String>),
 }
 
-/// A kept-open live voice says no "done" for a flushed reply: the reply's
-/// audio is taken as complete once this long has passed since its last
-/// flush (the voice's start-up time with room to spare)…
-const LIVE_END_AFTER_FLUSH: Duration = Duration::from_millis(1_500);
-/// …and its audio has been quiet this long.
-const LIVE_END_QUIET: Duration = Duration::from_millis(600);
-
-/// Voice the turn over the **kept** live TTS session: each piece is sent as
-/// it arrives (tokens at once, flushed where the text accumulator cuts;
-/// sentences flushed one by one), and the audio streams to playback as one
-/// sentence of the ledger whose text grows (no word timings). The session is
-/// not closed at the end: once the reply's audio is complete it goes back to
-/// the TTS for the next reply. A barge-in drops it mid-reply (which closes
-/// it); the chorus loop then opens a new one.
+/// Voice the turn's sentences over one live TTS session: each is sent as it
+/// arrives, and the audio streams to playback as one sentence of the ledger
+/// whose text grows (no word timings). Audio and text run concurrently, and
+/// the session is finished while its last audio is still being drained.
 #[allow(clippy::too_many_arguments)]
-async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Arc<Tts>, run: u64, sentences: &mut mpsc::Receiver<String>, seg_tx: &PipeTx<Segment>, ledger: &Arc<Ledger>, idx: &mut usize, tokens: bool) -> Live {
-    // The kept session (checked — reopened if it closed) while the LLM writes its first words.
-    let (live, first) = tokio::join!(tts.take_live(), sentences.recv());
-    let Some(first) = first else {
-        if let Some(live) = live {
-            tts.give_back(live).await; // nothing to say: kept for the next reply
-        }
-        return Live::Done;
-    };
-    let Some(ReadyLive { session, rate, mut rx }) = live else { return Live::Rest([first].into()) };
+async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Tts, run: u64, sentences: &mut mpsc::Receiver<String>, seg_tx: &PipeTx<Segment>, ledger: &Arc<Ledger>, idx: &mut usize, tokens: bool) -> Live {
+    // Connect while the LLM writes the first sentence: opening takes ~0.8 s.
+    let (tx, mut rx) = mpsc::channel::<Voiced>(64);
+    let (opened, first) = tokio::join!(tts.live(&tx), sentences.recv());
+    drop(tx); // the session holds the sender: `rx` closes when it ends
+    let Some(first) = first else { return Live::Done }; // nothing to say (an unused session just drops)
+    let Some((session, rate)) = opened else { return Live::Rest([first].into()) };
     ledger.set_live();
     let _busy = hb.busy();
     let out_rate = ctx.spec.output_sample_rate_hz;
@@ -293,7 +277,8 @@ async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Arc<Tts>, run: u64, sentenc
             return Live::Rest([first].into());
         }
     };
-    let mut session = session;
+    let mut session = Some(session);
+    let mut finishing: Option<futures::future::BoxFuture<'static, anyhow::Result<()>>> = None;
     let (mut unsent, mut sent) = (VecDeque::from([first]), Vec::<String>::new());
     let (mut fresh, mut started, mut samples, mut open) = (String::new(), false, 0usize, true);
     // Everything sent so far (for spacing), and what was sent since the last flush.
@@ -302,71 +287,75 @@ async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Arc<Tts>, run: u64, sentenc
     // voice buffers on its side). Sentences (not tokens) are flushed one by one.
     let mut chunker = Chunker::new(ctx.spec.str_accumulator_min_len, ctx.spec.str_accumulator_max_len);
     let mut failure: Option<anyhow::Error> = None;
-    // When the reply's last flush went out, and when its audio last arrived.
-    let mut ended: Option<tokio::time::Instant> = None;
-    let mut last_audio = tokio::time::Instant::now();
-    let mut closed = false;
+    let mut finished: Option<anyhow::Result<()>> = None;
     loop {
-        while let Some(text) = unsent.pop_front() {
-            if !tokens && audio_tags(&text).0.trim().is_empty() {
-                continue; // a sentence of only tags: nothing to say
-            }
-            let piece = spaced(&all, &text, tokens);
-            let parts = if tokens { chunker.push(&piece) } else { vec![Piece::Text(piece.clone()), Piece::Cut] };
-            let mut sent_ok = Ok(());
-            for part in parts {
-                sent_ok = match part {
-                    Piece::Text(t) => {
-                        if tokens && unflushed.is_empty() && !t.trim().is_empty() {
-                            ctx.events.emit(SessionEvent::TtsTextStarted { sentence_idx: *idx + 1 });
+        if let Some(s) = session.as_mut() {
+            while let Some(text) = unsent.pop_front() {
+                if !tokens && audio_tags(&text).0.trim().is_empty() {
+                    continue; // a sentence of only tags: nothing to say
+                }
+                let piece = spaced(&all, &text, tokens);
+                let parts = if tokens { chunker.push(&piece) } else { vec![Piece::Text(piece.clone()), Piece::Cut] };
+                let mut sent_ok = Ok(());
+                for part in parts {
+                    sent_ok = match part {
+                        Piece::Text(t) => {
+                            if tokens && unflushed.is_empty() && !t.trim().is_empty() {
+                                ctx.events.emit(SessionEvent::TtsTextStarted { sentence_idx: *idx + 1 });
+                            }
+                            unflushed.push_str(&t);
+                            s.say(&t).await
                         }
-                        unflushed.push_str(&t);
-                        session.say(&t).await
+                        Piece::Cut => s.flush().await.map(|()| {
+                            *idx += 1;
+                            ctx.events.emit(SessionEvent::TtsActive { sentence_idx: *idx, chars: unflushed.trim().chars().count() });
+                            unflushed.clear();
+                        }),
+                    };
+                    if sent_ok.is_err() {
+                        break;
                     }
-                    Piece::Cut => session.flush().await.map(|()| {
-                        *idx += 1;
-                        ctx.events.emit(SessionEvent::TtsActive { sentence_idx: *idx, chars: unflushed.trim().chars().count() });
-                        unflushed.clear();
-                    }),
-                };
-                if sent_ok.is_err() {
+                }
+                if let Err(e) = sent_ok {
+                    unsent.push_front(text);
+                    failure = Some(e);
                     break;
                 }
+                all.push_str(&piece);
+                fresh.push_str(&piece);
+                sent.push(text);
             }
-            if let Err(e) = sent_ok {
-                unsent.push_front(text);
-                failure = Some(e);
-                break;
-            }
-            all.push_str(&piece);
-            fresh.push_str(&piece);
-            sent.push(text);
         }
         if failure.is_some() {
             break;
         }
-        if !open && unsent.is_empty() && ended.is_none() {
-            // The reply's last words: flushed (the session stays open).
-            if let Some(Piece::Cut) = chunker.finish() {
-                if let Err(e) = session.flush().await {
-                    failure = Some(e);
-                    break;
+        if !open && unsent.is_empty() && finishing.is_none() && finished.is_none() {
+            if let Some(mut s) = session.take() {
+                // The reply's last words: flushed before the session finishes.
+                if let Some(Piece::Cut) = chunker.finish() {
+                    match s.flush().await {
+                        Ok(()) => {
+                            *idx += 1;
+                            ctx.events.emit(SessionEvent::TtsActive { sentence_idx: *idx, chars: unflushed.trim().chars().count() });
+                            unflushed.clear();
+                        }
+                        Err(e) => warn!(target: "chorus", "last flush failed (finishing anyway): {e:#}"),
+                    }
                 }
-                *idx += 1;
-                ctx.events.emit(SessionEvent::TtsActive { sentence_idx: *idx, chars: unflushed.trim().chars().count() });
-                unflushed.clear();
+                finishing = Some(s.finish());
             }
-            ended = Some(tokio::time::Instant::now());
         }
-        let done_at = ended.map(|e| (e + LIVE_END_AFTER_FLUSH).max(last_audio + LIVE_END_QUIET));
         tokio::select! {
             s = sentences.recv(), if open => match s {
                 Some(s) => unsent.push_back(s),
                 None => open = false,
             },
+            r = async { finishing.as_mut().expect("guarded").await }, if finishing.is_some() => {
+                finishing = None;
+                finished = Some(r);
+            }
             piece = rx.recv() => match piece {
                 Some(Voiced { pcm, .. }) => {
-                    last_audio = tokio::time::Instant::now();
                     samples += pcm.len();
                     let pcm = match resampler.as_mut() {
                         Some(r) => {
@@ -387,25 +376,28 @@ async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Arc<Tts>, run: u64, sentenc
                     }
                     started = true;
                 }
-                None => {
-                    closed = true; // the provider closed the connection
-                    break;
-                }
+                None => break, // the session ended
             },
-            () = sleep_until(done_at), if done_at.is_some() => break, // the reply's audio is complete
         }
     }
-    if failure.is_none() && !open && unsent.is_empty() && (ended.is_some() || started) {
-        if samples > 0 {
-            ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: *idx, samples, cached: false, ago_ms: last_audio.elapsed().as_millis() as u64 });
+    // The stream is over (or a send failed): how did the session end?
+    let result = match (failure, finished, finishing, session) {
+        (Some(e), ..) => Err(e),
+        (None, Some(r), ..) => r,
+        (None, None, Some(f), _) => f.await,
+        (None, None, None, Some(s)) => s.finish().await.and_then(|()| anyhow::bail!("the live session ended before the reply did")),
+        (None, None, None, None) => Ok(()),
+    };
+    let why = match result {
+        Ok(()) if !open && unsent.is_empty() => {
+            if samples > 0 {
+                ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: *idx, samples, cached: false, ago_ms: 0 });
+            }
+            return Live::Done;
         }
-        if !closed {
-            session.reply_done();
-            tts.give_back(ReadyLive { session, rate, rx }).await; // kept open for the next reply
-        }
-        return Live::Done;
-    }
-    let why = failure.unwrap_or_else(|| anyhow::anyhow!("the live voice connection closed before the reply was voiced"));
+        Ok(()) => anyhow::anyhow!("the live session ended before the reply did"),
+        Err(e) => e,
+    };
     warn!(target: "chorus", "live TTS failed — voicing the rest sentence by sentence: {why:#}");
     ctx.events.emit(SessionEvent::Warn(format!("live TTS failed, voicing sentence by sentence: {why:#}")));
     // Nothing played: every sentence goes again. Something played: only the
@@ -415,13 +407,6 @@ async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Arc<Tts>, run: u64, sentenc
         unsent = sent.into_iter().chain(unsent).collect();
     }
     Live::Rest(unsent)
-}
-
-async fn sleep_until(at: Option<tokio::time::Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
 }
 
 /// The TTS failed (`err`): log it and say "There is something wrong with my

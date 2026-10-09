@@ -148,10 +148,6 @@ impl LiveSpeech for FishLive {
         Ok(())
     }
 
-    fn reply_done(&mut self) {
-        close_record(self.reply.lock().unwrap_or_else(|p| p.into_inner()).take(), Ok(()));
-    }
-
     async fn finish(mut self: Box<Self>) -> anyhow::Result<()> {
         let stopped = self.sink.send(Message::binary(pack(vec![("event", "stop".into())]))).await;
         let reader = self.reader.take().expect("finished once");

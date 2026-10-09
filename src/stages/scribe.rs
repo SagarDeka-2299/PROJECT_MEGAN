@@ -114,7 +114,6 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
     let pending = || io.slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let judge_now = |judging: &mut JoinSet<_>, query: String| {
         ctx.events.emit(SessionEvent::TurnJudging);
-        io.voice.prepare_live(); // the reply may start right after this verdict
         let (judge, context) = (judge.clone(), context.clone());
         judging.spawn(async move {
             let history = context.history().await;

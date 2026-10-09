@@ -296,7 +296,7 @@ header .btn { height: 34px; }
 .lanekey .you { background: var(--you); }
 .lanekey .vesper { background: var(--vesper); }
 .lanekey .split { background: linear-gradient(90deg, var(--lavender), var(--mint)); }
-.tlkey { flex-wrap: wrap; gap: 6px 14px; margin: 6px 0 0 4px; font-size: 11px; }
+.tlkey { flex-wrap: wrap; gap: 6px 12px; margin: 8px 0 0 4px; font-size: 11px; }
 .tlkey .busy { background: var(--sky); }
 .tlkey .life { background: color-mix(in srgb, var(--success) 30%, transparent); border: 1.2px solid var(--success); }
 .tlkey .moment { width: 8px; height: 8px; border-radius: 1px; transform: rotate(45deg); background: var(--muted); }
@@ -464,7 +464,7 @@ header .btn { height: 34px; }
 
     <section class="card" id="pipeCard">
       <p class="eyebrow">Pipeline <span class="aside"><span class="note" id="pipeAside">same time axis as the voices</span></span></p>
-      <div class="pview" id="tlView"><div class="tl" id="tl"><canvas id="tlCanvas" aria-label="pipeline timeline"></canvas></div><div class="lanekey tlkey"><span><i class="busy"></i>working (to its output)</span><span><i class="life"></i>getting ready: model load + warm-up, connection opening, cache warm-up, summary</span><span><i class="moment"></i>a moment: a decision or a result</span><span><i class="lost"></i>connection closed</span><span>green done · red failed · hover any piece for what and when</span></div></div>
+      <div class="pview" id="tlView"><div class="tl" id="tl"><canvas id="tlCanvas" aria-label="pipeline timeline"></canvas></div><div class="lanekey tlkey"><span><i class="busy"></i>work</span><span><i class="life"></i>setup</span><span><i class="moment"></i>event</span><span><i class="lost"></i>connection lost</span></div></div>
     </section>
 
     <section class="card" id="convoCard">
@@ -858,7 +858,7 @@ function drawTimeline() {
     t0 = zoom.from; t1 = t0 + span; zero = 0;
   } else {
     if (inCall) T.t = now(); // between calls the timeline stands still
-    t1 = T.t; t0 = t1 - windowOf(w); zero = T.t - (Date.now() - callStart); // the call's 0 on this page's clock
+    t1 = T.t; t0 = t1 - windowOf(w); zero = inCall ? T.t - (Date.now() - callStart) : T.t; // freeze every coordinate when idle
     for (const [k, s] of Object.entries(T.open)) if (s.gap && t1 - (s.seen ?? s.last) > s.gap) { s.b = s.last; delete T.open[k]; }
     T.spans = T.spans.filter((s) => s.b == null || s.b > t0 - 1000); T.marks = T.marks.filter((m) => m.t > t0 - 1000);
   }

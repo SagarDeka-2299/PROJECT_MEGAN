@@ -78,9 +78,6 @@ pub trait LiveSpeech: Send {
     /// An error: the session failed (some of the text may be unvoiced).
     async fn finish(self: Box<Self>) -> anyhow::Result<()>;
 
-    /// One reply is voiced and the session stays open for the next one: a
-    /// session that records each reply separately closes its record here.
-    fn reply_done(&mut self) {}
 }
 
 /// One streamed piece of a sentence's speech.
