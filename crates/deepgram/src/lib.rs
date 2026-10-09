@@ -65,6 +65,8 @@ struct Live {
     fed: std::sync::Mutex<Vec<u8>>,
     /// What the live stream has heard of the current segment so far.
     hearing: watch::Receiver<String>,
+    /// How long the first connection took to open (once it has).
+    opened: watch::Receiver<Option<Duration>>,
 }
 
 impl Live {
@@ -103,8 +105,9 @@ impl DeepgramStt {
             let (cmd, rx) = mpsc::unbounded_channel();
             let (conn, attempt) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(1)));
             let (heard, hearing) = watch::channel(String::new());
-            rt.spawn(live_task(url, api_key.trim().to_string(), rx, conn.clone(), attempt.clone(), heard));
-            Live { cmd, conn, attempt, seg_conn: AtomicU64::new(0), finalizing: tokio::sync::Mutex::new(()), fed: Default::default(), hearing }
+            let (open_tx, opened) = watch::channel(None);
+            rt.spawn(live_task(url, api_key.trim().to_string(), rx, conn.clone(), attempt.clone(), heard, open_tx));
+            Live { cmd, conn, attempt, seg_conn: AtomicU64::new(0), finalizing: tokio::sync::Mutex::new(()), fed: Default::default(), hearing, opened }
         });
         Ok(Self { base: base.to_string(), model: model.to_string(), batch_url, live_url, api_key: api_key.trim().into(), sample_rate, live, http })
     }
@@ -204,6 +207,19 @@ impl SpeechDecoder for DeepgramStt {
         }
     }
 
+    async fn ready(&self) -> Option<Duration> {
+        let mut opened = self.live.as_ref()?.opened.clone();
+        let wait = async {
+            loop {
+                if let Some(d) = *opened.borrow_and_update() {
+                    return Some(d);
+                }
+                opened.changed().await.ok()?;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait).await.ok().flatten()
+    }
+
     fn hearing(&self) -> Option<watch::Receiver<String>> {
         self.live.as_ref().map(|l| l.hearing.clone())
     }
@@ -221,8 +237,9 @@ impl SpeechDecoder for DeepgramStt {
 
 /// Own the live socket for the call: connect (and reconnect), stream audio,
 /// finalize on request, keep it alive. Ends when the backend is dropped.
-async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd>, conn: Arc<AtomicU64>, attempt: Arc<AtomicU64>, heard: watch::Sender<String>) {
+async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd>, conn: Arc<AtomicU64>, attempt: Arc<AtomicU64>, heard: watch::Sender<String>, opened: watch::Sender<Option<Duration>>) {
     let mut first = true;
+    let started = std::time::Instant::now();
     loop {
         // Commands queue in the channel while this connects.
         let ws = match connect(&url, &key).await {
@@ -238,6 +255,7 @@ async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd
         };
         if first {
             info!(target: "deepgram", "🎙️ live stream open");
+            let _ = opened.send(Some(started.elapsed()));
             first = false;
         } else {
             info!(target: "deepgram", "🎙️ live stream reconnected");

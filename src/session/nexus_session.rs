@@ -80,6 +80,15 @@ pub struct SessionIo {
     pub events_rx: SessionEventRx,
     /// For external agents: interrupt, or insert events, speech and sound.
     pub director: Director,
+    events: Events,
+}
+
+impl SessionIo {
+    /// Where the application reports what it did for the session, e.g. a
+    /// `SessionEvent::Prepared` for a local model it loaded before the call.
+    pub fn events(&self) -> Events {
+        self.events.clone()
+    }
 }
 
 /// A running voice conversation. Dropping it shuts everything down.
@@ -129,7 +138,23 @@ impl NexusSession {
             }
         };
         let director = Director::new(bus.insert_tx.clone(), halt.clone(), events.clone(), bus.cache.clone());
-        let io = SessionIo { input_tx: bus.input_tx.clone(), output_rx, events_rx, director };
+        let io = SessionIo { input_tx: bus.input_tx.clone(), output_rx, events_rx, director, events: events.clone() };
+
+        // Ready before the first turn: the LLM's prompt cache (warmed again
+        // whenever the history changes — a turn settled, a compaction done —
+        // as soon as the LLM is free), the live voice connection, and how
+        // long the STT's live connection took to open.
+        {
+            let llm = bus.llm.clone();
+            bus.context.on_change(Arc::new(move |prompt| llm.warm_when_free(prompt)));
+            bus.tts.prepare_live();
+            let (stt, events) = (bus.stt.clone(), events.clone());
+            tokio::spawn(async move {
+                if let Some(took) = stt.ready().await {
+                    events.emit(SessionEvent::Prepared { module: "stt".into(), what: "live speech-to-text connection".into(), ms: took.as_millis() as u64, ok: true });
+                }
+            });
+        }
 
         // Each closure builds a fresh stage from the bus, so restarts reuse its queues.
         let stages = vec![
@@ -272,6 +297,7 @@ impl Bus {
             on_air: self.on_air.clone(),
             check: self.check.clone(),
             fillers: self.fillers.clone(),
+            voice: self.tts.clone(),
         }
     }
 

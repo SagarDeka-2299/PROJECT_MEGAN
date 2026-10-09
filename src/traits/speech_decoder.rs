@@ -40,6 +40,12 @@ pub trait SpeechDecoder: Send + Sync + 'static {
     fn hearing(&self) -> Option<tokio::sync::watch::Receiver<String>> {
         None
     }
+
+    /// A provider with a live connection: wait until it is open, and how long
+    /// opening it took (`None`: no live connection, or it did not open).
+    async fn ready(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────

@@ -19,12 +19,12 @@
 //!   retried or failed-over sentence can never be heard twice.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::config::Spec;
 use crate::error::{is_transient, transient};
@@ -158,6 +158,12 @@ impl Stt {
         Self { chain: Chain::new("stt", providers, Spec::ms(spec.provider_cooldown_ms), events), policy: policy(spec) }
     }
 
+    /// The primary provider's live connection: how long it took to open
+    /// (see [`SpeechDecoder::ready`]).
+    pub async fn ready(&self) -> Option<Duration> {
+        self.chain.providers.first()?.ready().await
+    }
+
     pub async fn transcribe(&self, pcm: &[f32]) -> anyhow::Result<Option<String>> {
         self.chain
             .call(|_, p| async move { attempt(self.policy, "stt", || p.transcribe(pcm)).await })
@@ -186,6 +192,22 @@ pub struct Tts {
     chain: Chain<dyn SpeechSynth>,
     policy: CallPolicy,
     phrases: Mutex<PhraseCache>,
+    /// The live session kept open across replies (see [`Tts::prepare_live`]).
+    ready: tokio::sync::Mutex<Option<Prep>>,
+    events: Events,
+}
+
+/// A live session opened before the reply that will use it, its audio rate
+/// and where its audio arrives.
+pub struct ReadyLive {
+    pub session: Box<dyn LiveSpeech>,
+    pub rate: u32,
+    pub rx: mpsc::Receiver<Voiced>,
+}
+
+enum Prep {
+    Opening(tokio::task::JoinHandle<Option<ReadyLive>>),
+    Ready(ReadyLive),
 }
 
 /// Synthesised speech; `cached` = replayed from the phrase cache, no TTS call.
@@ -237,9 +259,71 @@ impl PhraseCache {
 impl Tts {
     pub fn new(providers: Vec<Arc<dyn SpeechSynth>>, spec: &Spec, events: Events) -> Self {
         Self {
-            chain: Chain::new("tts", providers, Spec::ms(spec.provider_cooldown_ms), events),
+            chain: Chain::new("tts", providers, Spec::ms(spec.provider_cooldown_ms), events.clone()),
             policy: policy(spec),
             phrases: Mutex::default(),
+            ready: tokio::sync::Mutex::new(None),
+            events,
+        }
+    }
+
+    /// Make sure a live session is open (or opening) for the next reply, in
+    /// the background: nothing if one is, a new one if it is not (never
+    /// opened, closed by a barge-in, or dropped by the provider). The
+    /// primary voice must stream text.
+    pub fn prepare_live(self: &Arc<Self>) {
+        if !self.streams_text() {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut slot = this.ready.lock().await;
+            let alive = match &*slot {
+                Some(Prep::Ready(r)) => !r.rx.is_closed(),
+                Some(Prep::Opening(_)) => true,
+                None => false,
+            };
+            if !alive {
+                let opener = this.clone();
+                *slot = Some(Prep::Opening(tokio::spawn(async move { opener.open_live().await })));
+            }
+        });
+    }
+
+    /// Open a live session now (reported as [`SessionEvent::Prepared`]).
+    async fn open_live(&self) -> Option<ReadyLive> {
+        let started = Instant::now();
+        let (tx, rx) = mpsc::channel(64);
+        let opened = self.live(&tx).await;
+        drop(tx); // the session holds the sender: `rx` closes when it ends
+        let ms = started.elapsed().as_millis() as u64;
+        self.events.emit(SessionEvent::Prepared { module: "tts".into(), what: "live voice connection".into(), ms, ok: opened.is_some() });
+        opened.map(|(session, rate)| ReadyLive { session, rate, rx })
+    }
+
+    /// The live session for a reply: the open one (waiting if it is still
+    /// opening), checked first — a closed one is replaced by a new one now.
+    /// Audio still queued from an earlier reply is dropped.
+    pub async fn take_live(&self) -> Option<ReadyLive> {
+        let prep = self.ready.lock().await.take();
+        let kept = match prep {
+            Some(Prep::Ready(r)) => Some(r),
+            Some(Prep::Opening(h)) => h.await.ok().flatten(),
+            None => None,
+        };
+        let mut live = match kept.filter(|r| !r.rx.is_closed()) {
+            Some(r) => r,
+            None => self.open_live().await?,
+        };
+        while live.rx.try_recv().is_ok() {}
+        Some(live)
+    }
+
+    /// A taken session that was not used, kept for the next reply.
+    pub async fn give_back(&self, ready: ReadyLive) {
+        let mut slot = self.ready.lock().await;
+        if slot.is_none() {
+            *slot = Some(Prep::Ready(ready));
         }
     }
 
@@ -371,17 +455,76 @@ impl Tts {
 pub struct Llm {
     chain: Chain<dyn ThinkingEngine>,
     policy: CallPolicy,
+    /// Replies being generated now, and a wake-up when that drops to none.
+    busy: Arc<AtomicUsize>,
+    idle: Arc<Notify>,
+    /// The prompt to warm next (the latest wins) and whether a warm-up task runs.
+    pending: Arc<Mutex<Option<ChatPrompt>>>,
+    warming: Arc<AtomicBool>,
+    events: Events,
+}
+
+/// Counts a reply as generating until its stream is dropped.
+struct Generating(Arc<AtomicUsize>, Arc<Notify>);
+
+impl Drop for Generating {
+    fn drop(&mut self) {
+        if self.0.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.1.notify_one();
+        }
+    }
 }
 
 impl Llm {
     pub fn new(providers: Vec<Arc<dyn ThinkingEngine>>, spec: &Spec, events: Events) -> Self {
         Self {
-            chain: Chain::new("llm", providers, Spec::ms(spec.provider_cooldown_ms), events),
+            chain: Chain::new("llm", providers, Spec::ms(spec.provider_cooldown_ms), events.clone()),
             policy: policy(spec),
+            busy: Arc::default(),
+            idle: Arc::default(),
+            pending: Arc::default(),
+            warming: Arc::default(),
+            events,
         }
     }
 
+    /// Warm the primary provider's prompt cache with `prompt` (the start of
+    /// the next request) as soon as no reply is generating; a newer prompt
+    /// replaces one still waiting. Reported as [`SessionEvent::Prepared`].
+    pub fn warm_when_free(&self, prompt: ChatPrompt) {
+        *self.pending.lock().unwrap_or_else(|p| p.into_inner()) = Some(prompt);
+        if self.warming.swap(true, Ordering::SeqCst) {
+            return; // the running warm-up task takes it
+        }
+        let Some(provider) = self.chain.providers.first().cloned() else { return };
+        let (busy, idle, pending, warming, events) = (self.busy.clone(), self.idle.clone(), self.pending.clone(), self.warming.clone(), self.events.clone());
+        tokio::spawn(async move {
+            loop {
+                while busy.load(Ordering::SeqCst) > 0 {
+                    idle.notified().await;
+                }
+                let Some(prompt) = pending.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+                    warming.store(false, Ordering::SeqCst);
+                    // A prompt set as this was ending: carry on with it (once).
+                    if pending.lock().unwrap_or_else(|p| p.into_inner()).is_some() && !warming.swap(true, Ordering::SeqCst) {
+                        continue;
+                    }
+                    break;
+                };
+                let started = Instant::now();
+                let r = provider.warm(&prompt).await;
+                let ms = started.elapsed().as_millis() as u64;
+                if let Err(e) = &r {
+                    tracing::warn!(target: "llm", "prompt cache warm-up failed: {e:#}");
+                }
+                events.emit(SessionEvent::Prepared { module: "llm".into(), what: format!("LLM prompt cache warmed ({} turns)", prompt.messages.len()), ms, ok: r.is_ok() });
+            }
+        });
+    }
+
     pub async fn generate(&self, prompt: &ChatPrompt) -> anyhow::Result<TokenStream> {
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        let generating = Generating(self.busy.clone(), self.idle.clone()); // until the stream is dropped
         let (first, rest) = self
             .chain
             .call(|_, p| async move {
@@ -399,7 +542,10 @@ impl Llm {
                 .await
             })
             .await?;
-        Ok(Box::pin(futures::stream::iter(first.map(Ok)).chain(rest)))
+        Ok(Box::pin(futures::stream::iter(first.map(Ok)).chain(rest).map(move |item| {
+            let _ = &generating;
+            item
+        })))
     }
 }
 

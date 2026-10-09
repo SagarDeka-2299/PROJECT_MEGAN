@@ -156,6 +156,10 @@ pub enum SessionEvent {
     },
     /// The mic's first audio reached the session: time 0 of `audio_ms`.
     MicStarted,
+    /// A step that gets a module ready finished, `ms` after it began: a
+    /// local model loaded, a live connection opened, the LLM's prompt cache
+    /// warmed (`ok`: it worked).
+    Prepared { module: Cow<'static, str>, what: String, ms: u64, ok: bool },
     /// A voice that takes tokens got the first words of sentence
     /// `sentence_idx` (the rest follow as the LLM writes them; `TtsActive`
     /// when the sentence is flushed to be spoken).

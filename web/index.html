@@ -671,6 +671,8 @@ const ROWS = [
   ['tts', 'TTS', '--peach'], ['play', 'Playback', '--peach'], ['filler', 'Fillers', '--mint'], ['agent', 'Back brain', '--rose'], ['fault', 'Faults', '--error'],
 ];
 const ROW = Object.fromEntries(ROWS.map(([id], i) => [id, i]));
+// Which row a module's lifecycle steps (Prepared events) go on.
+const LIFE_ROW = { vad: 'vad', split: 'split', stt: 'asr', judge: 'judge', context: 'context', cache: 'vector', llm: 'brain', tts: 'tts', filler: 'filler' };
 const AXIS = 46; // px under the rows: the time labels
 const tlEl = $('tl');
 tlEl.insertAdjacentHTML('afterbegin', ROWS.map(([id, name, hue], i) => `<div class="lane" id="tr-${id}" style="grid-row:${i + 1};--hue:var(${hue})"><span class="name">${name}</span><span class="state" id="ts-${id}">—</span></div>`).join(''));
@@ -710,12 +712,15 @@ function buildPast(events, endMs) {
   for (const s of Object.values(t.open)) s.b = s.gap ? s.last : Math.max(s.last, endMs);
   t.open = {};
   t.end = Math.max(endMs, 1000, ...t.spans.map((s) => s.b), ...t.marks.map((m) => m.t));
+  t.start = Math.min(0, ...t.spans.map((s) => s.a)); // setup before the call starts
   return t;
 }
 const quote = (t, n = 40) => `“${t.length > n ? t.slice(0, n) + '…' : t}”`;
 function tlEvent(type, data) {
   switch (type) {
     case 'mic_started': tl.micAt = tnow(); break;
+    // A step that got a module ready (a model loaded, a connection opened, the prompt cache warmed): its bar ends now.
+    case 'prepared': addSpan(LIFE_ROW[data.module] || 'fault', tnow() - data.ms, tnow(), `${data.what} · ${data.ms} ms`, data.ok ? 'ok' : 'bad', { life: true }); break;
     // Where the audio is (the mic's start + its audio time), not when the VAD decided.
     case 'vad_frame': if (data.is_speech) touch('vad', 'you are speaking', 200, '', tl.micAt != null && data.audio_ms != null ? tl.micAt + data.audio_ms : tnow()); break;
     case 'vad_segment': addSpan('vad', tnow(), data.end, 'you are speaking', '', { lag: data.lag }); break;
@@ -763,7 +768,7 @@ function tlEvent(type, data) {
     case 'playback_held': spanOpen('filler', 'paused: transcribing the sound'); break;
     case 'playback_resumed': spanClose('filler', 'no words: VESPER resumed', 'ok'); break;
     case 'aside': spanClose('filler', 'words: VESPER went on', 'ok'); mark('filler', `${quote(data.said, 24)} after ASR: VESPER went on`, 'ok'); break;
-    case 'compaction_started': spanOpen('context', `summarising ${data.turns} turns (in the background)`); break;
+    case 'compaction_started': spanOpen('context', `summarising ${data.turns} turns (in the background)`).life = true; break;
     case 'compaction_done': spanClose('context', data.ok ? `folded ${data.turns} turns into the summary` : 'summary failed', data.ok ? 'ok' : 'bad'); break;
     case 'cache_lookup': mark('vector', `semantic cache: ${{ as_is: 'used as it is', as_context: 'used as context', miss: 'no match' }[data.route]} (${data.score.toFixed(2)})`, data.route === 'miss' ? 'bad' : 'ok'); break;
     case 'state':
@@ -804,7 +809,7 @@ function tlEvent(type, data) {
 const SLOT = 40, windowOf = (w) => Math.min(240, Math.floor(w / 4)) * SLOT;
 // Ticks at least ~44 px apart on a round step (from 10 ms up).
 const tickMs = (span, w) => [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 15000, 30000, 60000, 120000, 300000, 600000].find((s) => (w * s) / span >= 44) || 1200000;
-const tickLabel = (ms, step) => (ms >= 60000 && step >= 1000 ? `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, '0')}` : `${(ms / 1000).toFixed(step < 100 ? 2 : step < 1000 ? 1 : 0)} s`);
+const tickLabel = (ms, step) => ms < 0 ? `−${tickLabel(-ms, step)}` : (ms >= 60000 && step >= 1000 ? `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, '0')}` : `${(ms / 1000).toFixed(step < 100 ? 2 : step < 1000 ? 1 : 0)} s`);
 const fmtMs = (v) => `${Math.round(v).toLocaleString()} ms`;
 // History: zoom (1× = the whole call) and the window's start (ms); what was drawn last, for hovering.
 const zoom = { z: 1, from: 0 };
@@ -822,24 +827,31 @@ function drawTimeline() {
   let t0, t1, zero, play = null;
   if (past) {
     const end = callPlayer.duration ? callPlayer.duration * 1000 : T.end; // the recording's own length: the playhead and the events on one clock
-    const span = end / zoom.z;
+    const lo = T.start || 0, span = (end - lo) / zoom.z;
     play = callPlayer.peaks ? callPlayer.audio.currentTime * 1000 : null;
     if (play != null && zoom.z > 1 && !callPlayer.audio.paused && (play < zoom.from || play > zoom.from + span)) zoom.from = play - span * 0.1; // follow playback
-    zoom.from = Math.max(0, Math.min(zoom.from, end - span));
+    if (zoom.z === 1) zoom.from = lo;
+    zoom.from = Math.max(lo, Math.min(zoom.from, end - span));
     t0 = zoom.from; t1 = t0 + span; zero = 0;
   } else {
     if (inCall) T.t = now(); // between calls the timeline stands still
-    t1 = T.t; t0 = t1 - windowOf(w); zero = now() - (Date.now() - callStart); // the call's 0 on this page's clock
+    t1 = T.t; t0 = t1 - windowOf(w); zero = T.t - (Date.now() - callStart); // the call's 0 on this page's clock
     for (const [k, s] of Object.entries(T.open)) if (s.gap && t1 - (s.seen ?? s.last) > s.gap) { s.b = s.last; delete T.open[k]; }
     T.spans = T.spans.filter((s) => s.b == null || s.b > t0 - 1000); T.marks = T.marks.filter((m) => m.t > t0 - 1000);
   }
   const span = t1 - t0, x = (t) => ((t - t0) / span) * w, step = tickMs(span, w);
+  // Before the call starts: models loading, connections opening, the cache warming.
+  if (zero > t0) {
+    const X0 = Math.min(w, x(zero));
+    g.fillStyle = cssVar('--strong'); g.globalAlpha = 0.6; g.fillRect(0, 0, X0, h0); g.globalAlpha = 1;
+    g.fillStyle = cssVar('--muted'); g.fillRect(Math.round(X0), 0, 1, h0);
+  }
   // The time axis: a line per tick, its label turned up, ending at the rows.
   g.font = `500 10.5px ${cssVar('--mono')}`; g.textAlign = 'right'; g.textBaseline = 'middle';
   for (let tc = Math.ceil((t0 - zero) / step) * step; zero + tc <= t1; tc += step) {
     const X = Math.round(x(zero + tc)) + 0.5;
     g.globalAlpha = 0.5; g.beginPath(); g.moveTo(X, 0); g.lineTo(X, h0); g.stroke(); g.globalAlpha = 1;
-    if (tc >= 0 && X > 6 && X < w - 2) { g.save(); g.translate(X, h0 + 5); g.rotate(-Math.PI / 2); g.fillStyle = cssVar('--muted'); g.fillText(tickLabel(tc, step), 0, 0); g.restore(); }
+    if (X > 6 && X < w - 2) { g.save(); g.translate(X, h0 + 5); g.rotate(-Math.PI / 2); g.fillStyle = cssVar('--muted'); g.fillText(tickLabel(tc, step), 0, 0); g.restore(); }
   }
   // Each turn's end: a faint line through every row.
   g.save(); g.setLineDash([3, 4]); g.strokeStyle = cssVar('--muted-soft');
@@ -857,8 +869,9 @@ function drawTimeline() {
     const n = Math.max(1, ends.length), top = i * rh + rh * 0.16, full = rh * 0.68, sub = full / n;
     for (const s of row) {
       const a = Math.max(-2, x(s.a)), b = Math.min(w + 2, x(s.b ?? t1)), y = top + s.k * sub, bh = Math.max(2, sub - (n > 1 ? 1 : 0));
-      g.fillStyle = kindColor(s.kind, hue); g.globalAlpha = s.b == null ? 0.95 : 0.75;
+      g.fillStyle = kindColor(s.kind, hue); g.globalAlpha = s.life ? 0.3 : s.b == null ? 0.95 : 0.75;
       g.beginPath(); g.roundRect(a, y, Math.max(2, b - a), bh, Math.min(4, bh / 2)); g.fill(); g.globalAlpha = 1;
+      if (s.life) { g.strokeStyle = kindColor(s.kind, hue); g.lineWidth = 1.2; g.stroke(); g.strokeStyle = cssVar('--hairline'); g.lineWidth = 1; }
       pieces.push({ s, i, x0: Math.min(a, b - 3), x1: Math.max(b, a + 3), y0: y, y1: y + bh });
     }
   }

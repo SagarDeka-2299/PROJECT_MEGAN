@@ -281,7 +281,8 @@ impl Snapshot {
             SessionEvent::PlaybackHeld => self.notice(t_ms, false, "paused — checking whether that was speech".into()),
             SessionEvent::PlaybackResumed => self.notice(t_ms, false, "not speech — resumed where it stopped".into()),
             SessionEvent::FillerHeard { text, score } => self.notice(t_ms, false, format!("filler “{text}” ({score:.2}) — kept talking")),
-            SessionEvent::Aside { .. } | SessionEvent::VoicesSplit { .. } | SessionEvent::CompactionStarted { .. } | SessionEvent::MicStarted | SessionEvent::TurnJudging | SessionEvent::TtsTextStarted { .. } => {}
+            SessionEvent::Aside { .. } | SessionEvent::VoicesSplit { .. } | SessionEvent::CompactionStarted { .. } | SessionEvent::MicStarted | SessionEvent::TurnJudging | SessionEvent::TtsTextStarted { .. } | SessionEvent::Prepared { ok: true, .. } => {}
+            SessionEvent::Prepared { what, .. } => self.notice(t_ms, false, format!("{what} failed")),
             SessionEvent::CompactionDone { ok: false, .. } => self.notice(t_ms, false, "summarising older turns failed — retried next turn".into()),
             SessionEvent::CompactionDone { .. } => {}
             SessionEvent::EventsShed { count } => self.notice(t_ms, false, format!("{count} telemetry events dropped (the observer fell behind)")),

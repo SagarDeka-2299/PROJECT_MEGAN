@@ -117,6 +117,7 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
     let heard_after = std::time::Duration::from_millis(u64::from(spec.output_lead_ms) + u64::from(spec.output_latency_ms));
     let capacity = spec.output_queue_capacity;
     let (session, io) = NexusSession::awaken(spec, built.backends, context)?;
+    let report = io.events();
     // One time 0 for the events and the recording, so they line up exactly.
     let t0 = std::time::Instant::now();
     let observer = Observer::spawn_at(io.events_rx, t0);
@@ -134,7 +135,12 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
             _ => Audio::Devices(Duplex::start(rates.0, rates.1, input_tx, output_rx)?),
         },
     };
-    Ok(SessionHandle { events: observer.events(), observer, director: io.director, judge_armed, rates, session: Some(session), audio, recorder })
+    // Subscribed first, so the local models' load times reach the call's timeline.
+    let events = observer.events();
+    for (module, what, ms) in built.prepared {
+        report.emit(SessionEvent::Prepared { module: module.into(), what, ms, ok: true });
+    }
+    Ok(SessionHandle { events, observer, director: io.director, judge_armed, rates, session: Some(session), audio, recorder })
 }
 
 async fn next_event(events: &mut broadcast::Receiver<Stamped>) -> SessionEvent {
