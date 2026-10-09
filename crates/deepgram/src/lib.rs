@@ -27,7 +27,7 @@ use vesper::audio::{f32_to_i16_bytes, rms, wav};
 use vesper::error::transient;
 use vesper::trace::Task;
 use vesper_http::{Http, Session};
-use vesper::traits::SpeechDecoder;
+use vesper::traits::{Link, SpeechDecoder};
 
 pub const BASE_URL: &str = "https://api.deepgram.com/v1";
 
@@ -65,8 +65,8 @@ struct Live {
     fed: std::sync::Mutex<Vec<u8>>,
     /// What the live stream has heard of the current segment so far.
     hearing: watch::Receiver<String>,
-    /// How long the first connection took to open (once it has).
-    opened: watch::Receiver<Option<Duration>>,
+    /// What happens to the connection, until taken (see `links`).
+    links: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Link>>>,
 }
 
 impl Live {
@@ -105,9 +105,9 @@ impl DeepgramStt {
             let (cmd, rx) = mpsc::unbounded_channel();
             let (conn, attempt) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(1)));
             let (heard, hearing) = watch::channel(String::new());
-            let (open_tx, opened) = watch::channel(None);
-            rt.spawn(live_task(url, api_key.trim().to_string(), rx, conn.clone(), attempt.clone(), heard, open_tx));
-            Live { cmd, conn, attempt, seg_conn: AtomicU64::new(0), finalizing: tokio::sync::Mutex::new(()), fed: Default::default(), hearing, opened }
+            let (link_tx, links) = mpsc::unbounded_channel();
+            rt.spawn(live_task(url, api_key.trim().to_string(), rx, conn.clone(), attempt.clone(), heard, link_tx));
+            Live { cmd, conn, attempt, seg_conn: AtomicU64::new(0), finalizing: tokio::sync::Mutex::new(()), fed: Default::default(), hearing, links: std::sync::Mutex::new(Some(links)) }
         });
         Ok(Self { base: base.to_string(), model: model.to_string(), batch_url, live_url, api_key: api_key.trim().into(), sample_rate, live, http })
     }
@@ -207,17 +207,8 @@ impl SpeechDecoder for DeepgramStt {
         }
     }
 
-    async fn ready(&self) -> Option<Duration> {
-        let mut opened = self.live.as_ref()?.opened.clone();
-        let wait = async {
-            loop {
-                if let Some(d) = *opened.borrow_and_update() {
-                    return Some(d);
-                }
-                opened.changed().await.ok()?;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), wait).await.ok().flatten()
+    fn links(&self) -> Option<mpsc::UnboundedReceiver<Link>> {
+        self.live.as_ref()?.links.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
     fn hearing(&self) -> Option<watch::Receiver<String>> {
@@ -237,15 +228,17 @@ impl SpeechDecoder for DeepgramStt {
 
 /// Own the live socket for the call: connect (and reconnect), stream audio,
 /// finalize on request, keep it alive. Ends when the backend is dropped.
-async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd>, conn: Arc<AtomicU64>, attempt: Arc<AtomicU64>, heard: watch::Sender<String>, opened: watch::Sender<Option<Duration>>) {
-    let mut first = true;
-    let started = std::time::Instant::now();
+async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd>, conn: Arc<AtomicU64>, attempt: Arc<AtomicU64>, heard: watch::Sender<String>, links: mpsc::UnboundedSender<Link>) {
+    // Since the connection was first tried, or lost.
+    let mut since = std::time::Instant::now();
     loop {
         // Commands queue in the channel while this connects.
         let ws = match connect(&url, &key).await {
             Ok(ws) => ws,
             Err(e) => {
                 warn!(target: "deepgram", "live stream: {e:#}");
+                let _ = links.send(Link::Failed(since.elapsed(), format!("{e:#}")));
+                since = std::time::Instant::now();
                 attempt.fetch_add(1, Ordering::Relaxed); // its queued audio is dropped
                 if !drain_for(&mut rx, Duration::from_secs(2)).await {
                     return;
@@ -253,13 +246,8 @@ async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd
                 continue;
             }
         };
-        if first {
-            info!(target: "deepgram", "🎙️ live stream open");
-            let _ = opened.send(Some(started.elapsed()));
-            first = false;
-        } else {
-            info!(target: "deepgram", "🎙️ live stream reconnected");
-        }
+        info!(target: "deepgram", "🎙️ live stream open");
+        let _ = links.send(Link::Open(since.elapsed()));
         conn.store(attempt.load(Ordering::Relaxed), Ordering::Relaxed);
         let (mut tx, mut incoming) = ws.split();
         // Finals since the last Finalize, and who waits for each Finalize.
@@ -268,6 +256,7 @@ async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd
         let mut raw: Vec<String> = Vec::new();
         let mut waiting: std::collections::VecDeque<Option<oneshot::Sender<(String, Vec<String>)>>> = Default::default();
         let mut keepalive = tokio::time::interval(KEEPALIVE);
+        let mut lost: Option<String> = None;
         let closed = loop {
             tokio::select! {
                 cmd = rx.recv() => match cmd {
@@ -311,9 +300,13 @@ async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd
                     Some(Ok(_)) => {}
                     Some(Err(e)) => {
                         warn!(target: "deepgram", "live stream: {e}");
+                        lost = Some(e.to_string());
                         break false;
                     }
-                    None => break false,
+                    None => {
+                        lost = Some("the server closed it".into());
+                        break false;
+                    }
                 },
                 _ = keepalive.tick() => if tx.send(Message::text(r#"{"type":"KeepAlive"}"#)).await.is_err() { break false },
             }
@@ -323,6 +316,8 @@ async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd
         if closed {
             return;
         }
+        let _ = links.send(Link::Lost(lost.unwrap_or_else(|| "closed".into())));
+        since = std::time::Instant::now();
     }
 }
 

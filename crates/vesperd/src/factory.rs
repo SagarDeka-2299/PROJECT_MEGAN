@@ -61,14 +61,14 @@ pub fn build(cfg: &AppConfig, http: &Http, vectors: Option<&Arc<vesper_store::St
         _ => None,
     };
     if fillers.is_some() {
-        prepared.push(("filler", "filler sound embedder (local model) loaded".to_string(), started.elapsed().as_millis() as u64));
+        prepared.push(("filler", "filler sound embedder (local model) loaded + warmed up".to_string(), started.elapsed().as_millis() as u64));
     }
     let started = std::time::Instant::now();
     let vad = build_vad(cfg)?;
     let what = match gate(cfg) {
-        Some(g) if g.split => "voice gate (CAM++) + voice splitter (local models) loaded",
-        Some(_) => "voice gate (CAM++, local model) loaded",
-        None => "VAD (local model) loaded",
+        Some(g) if g.split => "voice gate (CAM++) + voice splitter (local models) loaded + warmed up",
+        Some(_) => "voice gate (CAM++, local model) loaded + warmed up",
+        None => "VAD (local model) loaded + warmed up",
     };
     prepared.push(("vad", what.to_string(), started.elapsed().as_millis() as u64));
     Ok(Built { summarizer, prepared, backends: Backends { vad, stt, llm, tts, turn_judge, embedder, answer_check, store, fillers } })

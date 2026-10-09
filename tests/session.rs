@@ -854,6 +854,40 @@ impl LiveSpeech for ToneSession {
     }
 }
 
+/// A live voice whose connection the provider closes 100 ms after it opens.
+struct ShortLived(AtomicU32);
+#[async_trait]
+impl SpeechSynth for ShortLived {
+    async fn synthesize(&self, _: &str) -> anyhow::Result<Vec<f32>> {
+        Ok(vec![0.01; 800])
+    }
+    fn sample_rate_hz(&self) -> u32 {
+        16_000
+    }
+    async fn live(&self, out: tokio::sync::mpsc::Sender<Voiced>) -> anyhow::Result<Option<Box<dyn LiveSpeech>>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(100)).await;
+            drop(out); // the provider hung up
+        });
+        Ok(Some(Box::new(ToneSession { out: tokio::sync::mpsc::channel(1).0, broken: false, log: Arc::default() })))
+    }
+    fn streams_text(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn a_live_voice_connection_that_closes_is_reported_and_reopened_at_once() {
+    let tts = Arc::new(ShortLived(AtomicU32::new(0)));
+    let mut rig = start(Arc::new(EchoStt), vec![Arc::new(EchoLlm)], tts.clone(), spec());
+    let (events, _) = run_for(&mut rig, Duration::from_millis(2_800)).await;
+    let opened = events.iter().filter(|e| matches!(e, SessionEvent::Prepared { module, ok: true, .. } if module == "tts")).count();
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::Disconnected { module, .. } if module == "tts")), "{events:?}");
+    assert!(opened >= 2 && tts.0.load(Ordering::SeqCst) >= 2, "reopened without waiting for a reply ({opened} opened)");
+    rig.session.decommission().await;
+}
+
 const REPLY: &str = "I am VESPER, your voice assistant. I am always listening. How can I help you today?";
 
 #[tokio::test]

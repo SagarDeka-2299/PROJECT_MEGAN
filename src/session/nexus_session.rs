@@ -40,7 +40,7 @@ use crate::stages::{
     shared, Ctx, Heartbeat, Shared,
 };
 use crate::context::SemanticCache;
-use crate::traits::{AnswerCheck, Embedder, FillerBank, MemoryStore, SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VectorStore, VoiceActivation};
+use crate::traits::{AnswerCheck, Embedder, FillerBank, MemoryStore, Link, SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VectorStore, VoiceActivation};
 
 /// Every injected backend. Multi-provider slots are in priority order: the
 /// first is primary, the rest are runtime fallbacks.
@@ -142,18 +142,25 @@ impl NexusSession {
 
         // Ready before the first turn: the LLM's prompt cache (warmed again
         // whenever the history changes — a turn settled, a compaction done —
-        // as soon as the LLM is free), the live voice connection, and how
-        // long the STT's live connection took to open.
+        // as soon as the LLM is free), the live voice connection, and the
+        // STT's live connection opening (and any drop and reopen) reported.
         {
             let llm = bus.llm.clone();
             bus.context.on_change(Arc::new(move |prompt| llm.warm_when_free(prompt)));
             bus.tts.prepare_live();
-            let (stt, events) = (bus.stt.clone(), events.clone());
-            tokio::spawn(async move {
-                if let Some(took) = stt.ready().await {
-                    events.emit(SessionEvent::Prepared { module: "stt".into(), what: "live speech-to-text connection".into(), ms: took.as_millis() as u64, ok: true });
-                }
-            });
+            if let Some(mut links) = bus.stt.links() {
+                let events = events.clone();
+                tokio::spawn(async move {
+                    let what = "live speech-to-text connection";
+                    while let Some(link) = links.recv().await {
+                        events.emit(match link {
+                            Link::Open(took) => SessionEvent::Prepared { module: "stt".into(), what: what.into(), ms: took.as_millis() as u64, ok: true },
+                            Link::Failed(took, why) => SessionEvent::Prepared { module: "stt".into(), what: format!("{what}: {why}"), ms: took.as_millis() as u64, ok: false },
+                            Link::Lost(why) => SessionEvent::Disconnected { module: "stt".into(), what: format!("{what} lost: {why}") },
+                        });
+                    }
+                });
+            }
         }
 
         // Each closure builds a fresh stage from the bus, so restarts reuse its queues.

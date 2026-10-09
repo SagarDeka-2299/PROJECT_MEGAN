@@ -296,6 +296,11 @@ header .btn { height: 34px; }
 .lanekey .you { background: var(--you); }
 .lanekey .vesper { background: var(--vesper); }
 .lanekey .split { background: linear-gradient(90deg, var(--lavender), var(--mint)); }
+.tlkey { flex-wrap: wrap; gap: 6px 14px; margin: 6px 0 0 4px; font-size: 11px; }
+.tlkey .busy { background: var(--sky); }
+.tlkey .life { background: color-mix(in srgb, var(--success) 30%, transparent); border: 1.2px solid var(--success); }
+.tlkey .moment { width: 8px; height: 8px; border-radius: 1px; transform: rotate(45deg); background: var(--muted); }
+.tlkey .lost { border-radius: 50%; background: var(--error); }
 .msg[data-from] .body { cursor: pointer; transition: box-shadow 150ms; }
 .msg.you.now .body { box-shadow: 0 0 0 2px var(--you); }
 .msg.vesper.now .body { box-shadow: 0 0 0 2px var(--vesper); }
@@ -459,7 +464,7 @@ header .btn { height: 34px; }
 
     <section class="card" id="pipeCard">
       <p class="eyebrow">Pipeline <span class="aside"><span class="note" id="pipeAside">same time axis as the voices</span></span></p>
-      <div class="pview" id="tlView"><div class="tl" id="tl"><canvas id="tlCanvas" aria-label="pipeline timeline"></canvas></div></div>
+      <div class="pview" id="tlView"><div class="tl" id="tl"><canvas id="tlCanvas" aria-label="pipeline timeline"></canvas></div><div class="lanekey tlkey"><span><i class="busy"></i>working (to its output)</span><span><i class="life"></i>getting ready: model load + warm-up, connection opening, cache warm-up, summary</span><span><i class="moment"></i>a moment: a decision or a result</span><span><i class="lost"></i>connection closed</span><span>green done · red failed · hover any piece for what and when</span></div></div>
     </section>
 
     <section class="card" id="convoCard">
@@ -702,6 +707,14 @@ function addSpan(row, a, b, label, kind = '', extra = {}) {
   tl.spans.push({ row, a, b, last: b, label, kind, ...extra });
 }
 function mark(row, label, kind = '', extra = {}) { tl.marks.push({ row, t: tnow(), label, kind, ...extra }); }
+// The ASR's open bar (a new one if none, or if the last output was over HEAR_GAP ago: it ends there).
+const HEAR_GAP = 2000;
+function hearing() {
+  const o = tl.open['asr|stream'];
+  if (o && tnow() - o.last <= HEAR_GAP) return o;
+  if (o) { o.b = o.last; delete tl.open['asr|stream']; }
+  const s = spanOpen('asr', 'hearing you: no words yet', '', 'stream'); s.gap = HEAR_GAP; s.seen = tnow(); return s;
+}
 function tlReset() { liveTl.spans = []; liveTl.marks = []; liveTl.open = {}; }
 // A saved call's timeline from its events (`/api/calls/<id>/timeline`).
 function buildPast(events, endMs) {
@@ -721,19 +734,20 @@ function tlEvent(type, data) {
     case 'mic_started': tl.micAt = tnow(); break;
     // A step that got a module ready (a model loaded, a connection opened, the prompt cache warmed): its bar ends now.
     case 'prepared': addSpan(LIFE_ROW[data.module] || 'fault', tnow() - data.ms, tnow(), `${data.what} · ${data.ms} ms`, data.ok ? 'ok' : 'bad', { life: true }); break;
+    case 'disconnected': mark(LIFE_ROW[data.module] || 'fault', data.what, 'bad', { dot: true }); break;
     // Where the audio is (the mic's start + its audio time), not when the VAD decided.
     case 'vad_frame': if (data.is_speech) touch('vad', 'you are speaking', 200, '', tl.micAt != null && data.audio_ms != null ? tl.micAt + data.audio_ms : tnow()); break;
     case 'vad_segment': addSpan('vad', tnow(), data.end, 'you are speaking', '', { lag: data.lag }); break;
-    case 'barge_in': mark('vad', 'barge-in: you cut VESPER off', 'warn'); spanClose('filler', 'words → barge-in', 'bad'); break;
+    case 'barge_in': mark('vad', 'barge-in: you cut VESPER off', 'warn'); spanClose('filler', 'words → barge-in', 'bad'); closeAll('tts|'); break;
     case 'voices_split': { // one hop of audio, where it is
       const hop = data.hop_ms || 250, a = data.end != null ? tnow() : tl.micAt != null && data.audio_ms != null ? tl.micAt + data.audio_ms : tnow() - hop;
       addSpan('split', a, data.end ?? a + hop, data.user == null ? 'split: none of the voices is yours' : `split: voice ${data.user + 1} is yours`, data.user == null ? 'bad' : 'ok', { lag: data.lag });
       break;
     }
-    case 'hearing_start': spanOpen('asr', 'streaming the words', '', 'stream'); break;
-    case 'user_hearing': if (data && !tl.open['asr|stream']) spanOpen('asr', 'streaming the words', '', 'stream'); break;
-    case 'asr_busy': if (data) spanOpen('asr', 'final transcription', '', 'final'); else spanClose('asr', null, null, 'final'); break;
-    case 'user_transcript': spanClose('asr', null, 'ok', 'stream'); mark('asr', `heard ${quote(data)}`, 'ok'); break;
+    // ASR: from when your voice reaches it to its last output (the words so far, then the transcript).
+    case 'user_hearing': if (data) { const s = hearing(); s.last = s.seen = tnow(); s.words = true; s.label = `words so far: ${quote(data)}`; } break;
+    case 'asr_busy': if (data) spanOpen('asr', 'final transcription', '', 'final'); else { spanClose('asr', null, null, 'final'); spanClose('asr', 'the words are final', 'ok', 'stream'); } break;
+    case 'user_transcript': spanClose('asr', `heard ${quote(data)}`, 'ok', 'stream'); mark('asr', `heard ${quote(data)}`, 'ok'); break;
     // The silence timer, only while it counts: from when your pause began
     // (now − what has elapsed) until you speak again or it runs out. While you
     // speak it reports its full length without counting.
@@ -771,11 +785,15 @@ function tlEvent(type, data) {
     case 'compaction_started': spanOpen('context', `summarising ${data.turns} turns (in the background)`).life = true; break;
     case 'compaction_done': spanClose('context', data.ok ? `folded ${data.turns} turns into the summary` : 'summary failed', data.ok ? 'ok' : 'bad'); break;
     case 'cache_lookup': mark('vector', `semantic cache: ${{ as_is: 'used as it is', as_context: 'used as context', miss: 'no match' }[data.route]} (${data.score.toFixed(2)})`, data.route === 'miss' ? 'bad' : 'ok'); break;
-    case 'state':
+    case 'state': {
       if (data === 'thinking') spanOpen('brain', 'waiting for the first token');
       else if (tl.open['brain|'] && tl.open['brain|'].label === 'waiting for the first token') spanClose('brain');
-      if (data === 'listening' || data === 'hearing_user') closeAll('tts|'); // the reply is over, or cut off
+      if (data === 'listening') closeAll('tts|'); // the reply is over
+      if (data === 'hearing_user') hearing();
+      const h = tl.open['asr|stream'];
+      if (data !== 'hearing_user' && h && !h.words) h.last = h.seen = tnow(); // your voice stopped: words may still come
       break;
+    }
     case 'llm_streaming': if (data) spanOpen('brain', 'writing the reply'); else spanClose('brain', null, 'ok'); break;
     case 'insert_queued': mark('agent', `the agent queued ${data.kind === 'event' ? 'an event' : 'a ' + data.kind}`); break;
     case 'insert_started': spanOpen('agent', data.kind === 'event' ? `event ${quote(data.text, 24)}` : `inserted ${data.kind}`); break;
@@ -785,17 +803,22 @@ function tlEvent(type, data) {
     case 'cache_updated': mark('agent', `semantic cache now holds ${data.entries}`); break;
     // A voice that takes tokens: the sentence's words go in as the LLM writes them,
     // then the flush tells it to speak the sentence (a mark on its bar).
-    case 'tts_text_started': spanOpen('tts', `sentence ${data.sentence_idx}: words going in as the LLM writes them`, '', data.sentence_idx); break;
-    case 'tts_active': {
-      const s = tl.open[`tts|${data.sentence_idx}`];
-      if (s) { s.label = `sentence ${data.sentence_idx}: flushed, the voice is speaking it`; mark('tts', `sentence ${data.sentence_idx} flushed (${data.chars} characters): speak it now`); }
+    // A live voice gets the whole reply over one connection: one bar, from the
+    // first words in to its last audio out.
+    case 'tts_text_started': if (!tl.open['tts|live']) spanOpen('tts', 'voicing the reply live: words go in as the LLM writes them', '', 'live'); break;
+    case 'tts_active':
+      if (tl.open['tts|live']) tl.open['tts|live'].parts = (tl.open['tts|live'].parts || 0) + 1;
       else spanOpen('tts', `sentence ${data.sentence_idx}`, '', data.sentence_idx);
       break;
-    }
-    // Done up to sentence N (a live TTS voices the whole reply in one go and says so once, for the last).
-    case 'tts_synthesized':
-      for (const k of Object.keys(tl.open)) if (k.startsWith('tts|') && +k.slice(4) <= data.sentence_idx) spanClose('tts', +k.slice(4) === data.sentence_idx && data.cached ? `sentence ${data.sentence_idx} (from the phrase cache)` : null, 'ok', k.slice(4));
+    // Done up to sentence N, its last audio `ago_ms` before (a live voice says so once, for the whole reply).
+    case 'tts_synthesized': {
+      const end = tnow() - (data.ago_ms || 0);
+      for (const k of Object.keys(tl.open)) if (k === 'tts|live' || (k.startsWith('tts|') && +k.slice(4) <= data.sentence_idx)) {
+        const s = tl.open[k]; s.b = Math.max(s.a, end); s.kind = 'ok'; delete tl.open[k];
+        if (k === 'tts|live') s.label = `voiced the reply live: ${s.parts || 0} parts flushed, to its last audio`; else if (data.cached) s.label = `sentence ${k.slice(4)} (from the phrase cache)`;
+      }
       break;
+    }
     case 'playback_queued': touch('play', 'audio to the speaker', 250); break;
     case 'playback_segment': addSpan('play', tnow(), data.end, 'audio to the speaker'); break;
     case 'error': case 'fatal': mark('fault', String(data), 'bad'); break;
@@ -880,7 +903,9 @@ function drawTimeline() {
     const i = ROW[m.row], mx = x(m.t), y = i * rh + rh / 2;
     if (mx < -dia || mx > w + dia) continue;
     g.fillStyle = kindColor(m.kind, ROWS[i][2]);
-    g.beginPath(); g.moveTo(mx, y - dia); g.lineTo(mx + dia, y); g.lineTo(mx, y + dia); g.lineTo(mx - dia, y); g.closePath(); g.fill();
+    g.beginPath();
+    if (m.dot) g.arc(mx, y, dia * 0.9, 0, 2 * Math.PI); else { g.moveTo(mx, y - dia); g.lineTo(mx + dia, y); g.lineTo(mx, y + dia); g.lineTo(mx - dia, y); g.closePath(); }
+    g.fill();
     pieces.push({ m, i, x0: mx - dia - 2, x1: mx + dia + 2, y0: y - dia - 2, y1: y + dia + 2 });
   }
   if (play != null) { g.fillStyle = cssVar('--ink-2'); g.fillRect(Math.round(x(play)), 0, 1.5, h0); }
@@ -1049,7 +1074,9 @@ const log = $('log');
 const QUIET = new Set(['vad_frame', 'silence_countdown', 'playback_queued', 'assistant_token', 'llm_token_count', 'user_hearing']);
 function onEvent(t, ev) {
   const { type, data } = ev; events++; lastEventAt = now();
-  tlEvent(type, data);
+  // On the call's own clock (as History replays it), not when the event got here.
+  tlClock = callStart && t != null ? now() - (Date.now() - callStart) + t : null;
+  tlEvent(type, data); tlClock = null;
   switch (type) {
     case 'voices_split': onSplit(data.levels, data.user); break;
     case 'vad_frame': lvlYou = data.is_speech ? data.rms : data.rms * 0.3; break;

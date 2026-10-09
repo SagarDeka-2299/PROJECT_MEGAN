@@ -158,10 +158,10 @@ impl Stt {
         Self { chain: Chain::new("stt", providers, Spec::ms(spec.provider_cooldown_ms), events), policy: policy(spec) }
     }
 
-    /// The primary provider's live connection: how long it took to open
-    /// (see [`SpeechDecoder::ready`]).
-    pub async fn ready(&self) -> Option<Duration> {
-        self.chain.providers.first()?.ready().await
+    /// What happens to the primary provider's live connection (see
+    /// [`SpeechDecoder::links`]).
+    pub fn links(&self) -> Option<mpsc::UnboundedReceiver<crate::traits::Link>> {
+        self.chain.providers.first()?.links()
     }
 
     pub async fn transcribe(&self, pcm: &[f32]) -> anyhow::Result<Option<String>> {
@@ -185,6 +185,10 @@ impl Stt {
         self.chain.providers.iter().find_map(|p| p.hearing())
     }
 }
+
+/// A live voice session that lived less than this is reopened only after
+/// this long (a provider that closes each one at once is not hammered).
+const LIVE_REOPEN_MIN: Duration = Duration::from_secs(2);
 
 /// Text-to-speech with deadlines, retries and failover. Returns the audio and
 /// the rate of the provider that produced it.
@@ -269,8 +273,7 @@ impl Tts {
 
     /// Make sure a live session is open (or opening) for the next reply, in
     /// the background: nothing if one is, a new one if it is not (never
-    /// opened, closed by a barge-in, or dropped by the provider). The
-    /// primary voice must stream text.
+    /// opened, or closed). The primary voice must stream text.
     pub fn prepare_live(self: &Arc<Self>) {
         if !self.streams_text() {
             return;
@@ -278,33 +281,60 @@ impl Tts {
         let this = self.clone();
         tokio::spawn(async move {
             let mut slot = this.ready.lock().await;
-            let alive = match &*slot {
-                Some(Prep::Ready(r)) => !r.rx.is_closed(),
-                Some(Prep::Opening(_)) => true,
-                None => false,
+            // One done opening is looked at (it may have closed since).
+            let ready = match slot.take() {
+                Some(Prep::Opening(h)) if !h.is_finished() => Some(Prep::Opening(h)),
+                Some(Prep::Opening(h)) => h.await.ok().flatten().map(Prep::Ready),
+                other => other,
             };
-            if !alive {
+            *slot = ready.filter(|p| !matches!(p, Prep::Ready(r) if r.rx.is_closed()));
+            if slot.is_none() {
                 let opener = this.clone();
                 *slot = Some(Prep::Opening(tokio::spawn(async move { opener.open_live().await })));
             }
         });
     }
 
-    /// Open a live session now (reported as [`SessionEvent::Prepared`]).
-    async fn open_live(&self) -> Option<ReadyLive> {
+    /// Open a live session now (reported as [`SessionEvent::Prepared`]). Its
+    /// audio passes through a watcher, so the session closing — idle or
+    /// mid-reply, by the provider or by a barge-in — is seen at once:
+    /// reported ([`SessionEvent::Disconnected`]) and a new one opened.
+    async fn open_live(self: &Arc<Self>) -> Option<ReadyLive> {
         let started = Instant::now();
-        let (tx, rx) = mpsc::channel(64);
+        let (tx, mut from_voice) = mpsc::channel(64);
         let opened = self.live(&tx).await;
-        drop(tx); // the session holds the sender: `rx` closes when it ends
+        drop(tx); // the session holds the sender: `from_voice` closes when it ends
         let ms = started.elapsed().as_millis() as u64;
         self.events.emit(SessionEvent::Prepared { module: "tts".into(), what: "live voice connection".into(), ms, ok: opened.is_some() });
-        opened.map(|(session, rate)| ReadyLive { session, rate, rx })
+        let (session, rate) = opened?;
+        let (out, rx) = mpsc::channel(64);
+        let this = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let opened = Instant::now();
+            while let Some(v) = from_voice.recv().await {
+                if out.send(v).await.is_err() {
+                    break; // the reply dropped the session (a barge-in)
+                }
+            }
+            drop(out); // `rx` closes: whoever holds the session sees it ended
+            match this.upgrade() {
+                Some(tts) => tts.events.emit(SessionEvent::Disconnected { module: "tts".into(), what: "live voice connection closed".into() }),
+                None => return, // the call is over
+            }
+            if opened.elapsed() < LIVE_REOPEN_MIN {
+                tokio::time::sleep(LIVE_REOPEN_MIN).await; // one that closes at once: not in a tight loop
+            }
+            if let Some(tts) = this.upgrade() {
+                tts.prepare_live();
+            }
+        });
+        Some(ReadyLive { session, rate, rx })
     }
 
     /// The live session for a reply: the open one (waiting if it is still
     /// opening), checked first — a closed one is replaced by a new one now.
     /// Audio still queued from an earlier reply is dropped.
-    pub async fn take_live(&self) -> Option<ReadyLive> {
+    pub async fn take_live(self: &Arc<Self>) -> Option<ReadyLive> {
         let prep = self.ready.lock().await.take();
         let kept = match prep {
             Some(Prep::Ready(r)) => Some(r),

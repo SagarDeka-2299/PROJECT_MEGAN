@@ -89,7 +89,9 @@ impl Fillers {
                 l.fetch_max(items.iter().filter_map(|(_, p)| p["ms"].as_u64()).max().unwrap_or(0) as u32, Ordering::Relaxed);
             }
         });
-        Ok(Self { embedder: Arc::new(Mutex::new(SoundEmbedder::new()?)), store, start: start.clamp(BARS.0, BARS.1), longest, audio: Some(voice_dir().join("fillers")) })
+        let mut embedder = SoundEmbedder::new()?;
+        embedder.windows(&[0.01; RATE as usize])?; // the first run is the slow one: not on the first sound
+        Ok(Self { embedder: Arc::new(Mutex::new(embedder)), store, start: start.clamp(BARS.0, BARS.1), longest, audio: Some(voice_dir().join("fillers")) })
     }
 
     /// `pcm` as one unit vector.

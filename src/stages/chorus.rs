@@ -73,8 +73,7 @@ pub async fn chorus_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ChorusIo, tts: Arc<Tt
             biased;
             _ = ctx.halt.killed() => break,
             _ = ctx.halt.interrupted(run) => {
-                info!(target: "chorus", "⚡ turn abandoned");
-                tts.prepare_live(); // the live session closed with the turn: a new one now
+                info!(target: "chorus", "⚡ turn abandoned"); // a live session closed with it: the TTS reopens one
             }
             _ = synth_turn(&ctx, &hb, &tts, run, &mut turn, &io.seg_tx, &mut resamplers, io.tokens) => {}
         }
@@ -86,7 +85,7 @@ pub async fn chorus_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ChorusIo, tts: Arc<Tt
 async fn synth_turn(
     ctx: &Ctx,
     hb: &Heartbeat,
-    tts: &Tts,
+    tts: &Arc<Tts>,
     run: u64,
     turn: &mut Turn,
     seg_tx: &PipeTx<Segment>,
@@ -213,7 +212,7 @@ async fn synth_turn(
         let (result, played) = tokio::join!(synth, play);
         let Some((samples, cached, pieces)) = played else { return }; // Echo is gone
         if samples > 0 {
-            ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: idx, samples, cached });
+            ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: idx, samples, cached, ago_ms: 0 });
         }
         match result {
             // The sentence stays in the ledger as unspoken — never silently lost.
@@ -274,7 +273,7 @@ const LIVE_END_QUIET: Duration = Duration::from_millis(600);
 /// the TTS for the next reply. A barge-in drops it mid-reply (which closes
 /// it); the chorus loop then opens a new one.
 #[allow(clippy::too_many_arguments)]
-async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Tts, run: u64, sentences: &mut mpsc::Receiver<String>, seg_tx: &PipeTx<Segment>, ledger: &Arc<Ledger>, idx: &mut usize, tokens: bool) -> Live {
+async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Arc<Tts>, run: u64, sentences: &mut mpsc::Receiver<String>, seg_tx: &PipeTx<Segment>, ledger: &Arc<Ledger>, idx: &mut usize, tokens: bool) -> Live {
     // The kept session (checked — reopened if it closed) while the LLM writes its first words.
     let (live, first) = tokio::join!(tts.take_live(), sentences.recv());
     let Some(first) = first else {
@@ -398,7 +397,7 @@ async fn live_reply(ctx: &Ctx, hb: &Heartbeat, tts: &Tts, run: u64, sentences: &
     }
     if failure.is_none() && !open && unsent.is_empty() && (ended.is_some() || started) {
         if samples > 0 {
-            ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: *idx, samples, cached: false });
+            ctx.events.emit(SessionEvent::TtsSynthesized { sentence_idx: *idx, samples, cached: false, ago_ms: last_audio.elapsed().as_millis() as u64 });
         }
         if !closed {
             session.reply_done();

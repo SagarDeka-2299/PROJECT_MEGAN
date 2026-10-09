@@ -134,8 +134,16 @@ pub enum SessionEvent {
     LlmStreaming(bool),
     LlmTokenCount(usize),
     TtsActive { sentence_idx: usize, chars: usize },
-    /// `cached`: replayed from the phrase cache, no TTS call.
-    TtsSynthesized { sentence_idx: usize, samples: usize, cached: bool },
+    /// `cached`: replayed from the phrase cache, no TTS call. `ago_ms`: its
+    /// last audio came this long before (a live voice is only known to be
+    /// done once its audio has been quiet a while).
+    TtsSynthesized {
+        sentence_idx: usize,
+        samples: usize,
+        cached: bool,
+        #[serde(default)]
+        ago_ms: u64,
+    },
     /// `level`: RMS of the chunk (for level meters and waveforms).
     PlaybackQueued { bytes: usize, total_so_far: u64, level: f32 },
     /// The user said `said` over the answer, which went on, `ago_ms` before
@@ -160,6 +168,9 @@ pub enum SessionEvent {
     /// local model loaded, a live connection opened, the LLM's prompt cache
     /// warmed (`ok`: it worked).
     Prepared { module: Cow<'static, str>, what: String, ms: u64, ok: bool },
+    /// A module's live connection closed (`what`: which, and why); a new one
+    /// is opened at once (its `Prepared` follows).
+    Disconnected { module: Cow<'static, str>, what: String },
     /// A voice that takes tokens got the first words of sentence
     /// `sentence_idx` (the rest follow as the LLM writes them; `TtsActive`
     /// when the sentence is flushed to be spoken).
