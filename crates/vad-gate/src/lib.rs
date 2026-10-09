@@ -11,13 +11,13 @@
 //! ([`VoiceGate::lag_ms`]; Pulse's pre-roll covers it). A match
 //! holds one extra hop so the gaps between words don't end the utterance.
 //!
-//! **Voice split** (feature `split`, config `split`): a window with voice that
-//! is not clearly the user's — the user over someone else, say — is split
-//! into voices (Conv-TasNet, `split`); the one closest to the voiceprint is
-//! scored, and if it is the user, that voice (not the mix) reaches STT. Only
-//! then: the user alone and silence cost nothing extra (~17 ms a hop); a hop
-//! with someone else's voice costs a split (~220 ms of its 250 ms). The split is skipped when the gate runs behind real time, so it
-//! never builds up a delay.
+//! **Voice split** (feature `split`, config `split`): every hop the user is
+//! heard in is split into voices (Conv-TasNet, `split`), and the voice closest
+//! to the voiceprint — the most probably the user's — reaches STT instead of
+//! the mix. Silence and other people cost nothing extra (~17 ms a hop); a hop
+//! with the user costs a split (~220 ms of its 250 ms). The split is skipped
+//! when the gate runs behind real time (the mix passes on), so it never
+//! builds up a delay.
 //!
 //! Files: `campplus-zh-en-advanced.onnx` (fetched at build), the voiceprint JSON written
 //! at enrollment ([`voiceprint`]) and, to split, `convtasnet-libri3mix-16k.onnx`.
@@ -173,13 +173,11 @@ impl Shared {
         let score = model.embed(window, self.floor_dbfs, MIN_FRAMES)?.map(|e| cosine(&e, &self.voiceprint));
         let threshold = if self.assistant_speaking.load(Ordering::Relaxed) { self.threshold_over_assistant } else { self.threshold };
         let (present, voice) = match score {
-            Some(s) if s >= threshold => (true, None), // clearly the user: no split
+            // The user: split, and pass on the voice most like theirs.
             #[cfg(feature = "split")]
-            // Voice, not clearly the user's: maybe the user behind someone else.
-            // (Neither this score nor skipping hops predicts when the split
-            // finds the user — measured: both lose most of them.)
-            Some(_) if may_split && self.splitter.is_some() => self.split(&mut model, window, threshold)?,
-            _ => (false, None), // silence, or nothing to split
+            Some(s) if s >= threshold && may_split && self.splitter.is_some() => (true, self.split(&mut model, window)?),
+            Some(s) if s >= threshold => (true, None), // the user, unsplit (no splitter, or behind)
+            _ => (false, None),                         // silence, or someone else
         };
         let _ = may_split;
         if let Some(score) = score {
@@ -190,10 +188,10 @@ impl Shared {
         Ok((speaking, voice))
     }
 
-    /// Voice that is not clearly the user's: split it, and score the voice
-    /// closest to the user's. `(present, the user's voice for the hop)`.
+    /// The user's window, split into voices: the hop of the voice closest to
+    /// the voiceprint (`None`: no voice had enough voiced audio to tell).
     #[cfg(feature = "split")]
-    fn split(&self, model: &mut CamPlus, window: &[f32], threshold: f32) -> anyhow::Result<(bool, Option<Vec<f32>>)> {
+    fn split(&self, model: &mut CamPlus, window: &[f32]) -> anyhow::Result<Option<Vec<f32>>> {
         let t = Instant::now();
         let voices = self.splitter.as_ref().expect("guarded").lock().unwrap_or_else(|p| p.into_inner()).voices(window)?;
         let mut best: Option<(f32, usize)> = None;
@@ -207,12 +205,9 @@ impl Shared {
         }
         tracing::debug!(target: "vad_gate", best = ?best.map(|b| format!("{:.2}", b.0)), ms = t.elapsed().as_millis() as u64, "voices split");
         let levels = voices.iter().map(|v| vesper::audio::wave::rms(&v[window.len() - HOP..])).collect();
-        let user = best.filter(|(s, _)| *s >= threshold).map(|(_, i)| i);
+        let user = best.map(|(_, i)| i);
         *self.last_split.lock().unwrap_or_else(|p| p.into_inner()) = Some((levels, user));
-        Ok(match best {
-            Some((s, i)) if s >= threshold => (true, Some(voices[i][window.len() - HOP..].to_vec())),
-            _ => (false, None),
-        })
+        Ok(best.map(|(_, i)| voices[i][window.len() - HOP..].to_vec()))
     }
 }
 
