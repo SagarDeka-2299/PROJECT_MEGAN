@@ -1046,9 +1046,10 @@ $('tlCanvas').addEventListener('mousemove', (e) => {
   const why = cause ? `<span class="why">← caused by ${esc(ROWS[ROW[cause.row]][1])}: ${esc(cause.label)} · ${d < 1 ? 'at once' : `${fmtMs(d)} later`}${cp ? '' : ' (off screen)'}</span>` : '';
   tip.innerHTML = pieceText(p) + why;
   tip.hidden = false;
-  const box = tlEl.getBoundingClientRect(), tw = tip.offsetWidth;
-  tip.style.left = `${Math.min(box.width - tw - 4, Math.max(4, e.clientX - box.left + 12))}px`;
-  tip.style.top = `${Math.max(4, e.clientY - box.top - 60)}px`;
+  // Above the pointer, centred on it, so it never covers what is hovered (below it only when there is no room above).
+  const box = tlEl.getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight, px = e.clientX - box.left, py = e.clientY - box.top;
+  tip.style.left = `${Math.min(box.width - tw - 4, Math.max(4, px - tw / 2))}px`;
+  tip.style.top = `${py - th - 14 >= 4 ? py - th - 14 : py + 18}px`;
 });
 $('tlCanvas').addEventListener('mouseleave', () => { hoverAt = null; $('tlTip').hidden = true; });
 // History: drag to move, pinch or ctrl+scroll to zoom (around the pointer), scroll sideways to move, click to jump.
