@@ -987,17 +987,12 @@ function drawTimeline() {
     if (cp) {
       g.strokeStyle = cssVar('--vesper'); g.lineWidth = 2;
       g.beginPath(); g.roundRect(cp.x0 - 3, cp.y0 - 3, cp.x1 - cp.x0 + 6, cp.y1 - cp.y0 + 6, 6); g.stroke();
-      // From the cause's bottom edge to the effect's top edge (top to bottom when
-      // the cause sits lower), at the moments that link them.
-      const self = hp.s || hp.m, at = self.t ?? self.a, ct = cause.t ?? (cause.b != null && cause.b <= at ? cause.b : cause.solidAt ?? cause.a);
-      const fx = Math.min(cp.x1, Math.max(cp.x0, x(ct))), tx = Math.min(hp.x1, Math.max(hp.x0, x(at)));
-      const down = cp.cy <= hp.cy, fy = down ? cp.y1 + 3 : cp.y0 - 3, ty = down ? hp.y0 - 3 : hp.y1 + 3;
-      // One smooth curve, leaving and entering vertically.
-      g.lineWidth = 1.6; g.beginPath();
-      if (cp.i === hp.i) { const y0 = cp.y1 + 2, y1 = hp.y1 + 2, dip = Math.max(y0, y1) + Math.min(14, 6 + Math.abs(tx - fx) / 8); g.moveTo(fx, y0); g.bezierCurveTo(fx, dip, tx, dip, tx, y1); } // same row: a loop underneath
-      else { const k = Math.abs(ty - fy) * 0.5 * (down ? 1 : -1); g.moveTo(fx, fy); g.bezierCurveTo(fx, fy + k, tx, ty - k, tx, ty); }
-      g.stroke();
-      g.beginPath(); g.arc(tx, cp.i === hp.i ? hp.y1 + 2 : ty, 2.2, 0, 2 * Math.PI); g.fillStyle = cssVar('--vesper'); g.fill(); // where it lands
+      // Always from the middle of the cause's bottom edge to the middle of the
+      // hovered piece's top edge: one smooth curve, leaving down and entering down.
+      const mid = (q) => (Math.max(0, q.x0) + Math.min(w, q.x1)) / 2;
+      const fx = mid(cp), fy = cp.y1 + 3, tx = mid(hp), ty = hp.y0 - 3, k = Math.max(18, Math.abs(ty - fy) * 0.5);
+      g.lineWidth = 1.6; g.beginPath(); g.moveTo(fx, fy); g.bezierCurveTo(fx, fy + k, tx, ty - k, tx, ty); g.stroke();
+      g.beginPath(); g.arc(tx, ty, 2.2, 0, 2 * Math.PI); g.fillStyle = cssVar('--vesper'); g.fill(); // where it lands
     }
     g.restore();
   }
@@ -1045,12 +1040,21 @@ $('tlCanvas').addEventListener('mousemove', (e) => {
   const why = cause ? `<span class="why">← caused by ${esc(ROWS[ROW[cause.row]][1])}: ${esc(cause.label)} · ${d < 1 ? 'at once' : `${fmtMs(d)} later`}${cp ? '' : ' (off screen)'}</span>` : '';
   tip.innerHTML = pieceText(p) + why;
   tip.hidden = false;
-  // Above the pointer, centred on it, so it never covers what is hovered — below it
-  // when the cause sits above (or there is no room above), so the cause stays in view.
-  const box = tlEl.getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight, px = e.clientX - box.left, py = e.clientY - box.top;
-  const above = py - th - 14, below = py + 18, causeAbove = cp && cp.cy < p.cy;
-  tip.style.left = `${Math.min(box.width - tw - 4, Math.max(4, px - tw / 2))}px`;
-  tip.style.top = `${(causeAbove && below + th <= box.height - 4) || above < 4 ? below : above}px`;
+  // Outside the hovered piece, past the edge the pointer is nearest (then the next
+  // nearest), wherever it fits in the timeline — it never covers what is hovered.
+  const box = tlEl.getBoundingClientRect(), cv = $('tlCanvas').getBoundingClientRect(), ox = cv.left - box.left, oy = cv.top - box.top;
+  const tw = tip.offsetWidth, th = tip.offsetHeight, px = e.clientX - box.left, py = e.clientY - box.top, gap = 8;
+  const L = Math.max(0, p.x0) + ox, Rr = Math.min(cv.width, p.x1) + ox, T = p.y0 + oy, B = p.y1 + oy;
+  const clampX = (v) => Math.min(box.width - tw - 4, Math.max(4, v)), clampY = (v) => Math.min(box.height - th - 4, Math.max(4, v));
+  const sides = [
+    [py - T, { left: clampX(px - tw / 2), top: T - th - gap }],
+    [B - py, { left: clampX(px - tw / 2), top: B + gap }],
+    [px - L, { left: L - tw - gap, top: clampY(py - th / 2) }],
+    [Rr - px, { left: Rr + gap, top: clampY(py - th / 2) }],
+  ].sort((a, b2) => a[0] - b2[0]).map(([, at]) => at);
+  const fits = (at) => at.left >= 4 && at.left + tw <= box.width - 4 && at.top >= 4 && at.top + th <= box.height - 4;
+  const place = sides.find(fits) || sides[0];
+  tip.style.left = `${clampX(place.left)}px`; tip.style.top = `${clampY(place.top)}px`;
 });
 $('tlCanvas').addEventListener('mouseleave', () => { hoverAt = null; $('tlTip').hidden = true; });
 // History: drag to move, pinch or ctrl+scroll to zoom (around the pointer), scroll sideways to move, click to jump.
