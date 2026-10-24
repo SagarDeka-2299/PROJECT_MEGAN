@@ -164,7 +164,8 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                     let end = heard + pieces.iter().map(|(c, _)| c.len() as u64).sum::<u64>();
                     let at = end.saturating_sub(split.hop as u64);
                     ctx.events.emit(SessionEvent::VoicesSplit { levels: split.levels, user: split.user, audio_ms: ms_of(at), hop_ms: ms_of(split.hop as u64) });
-                    let _ = io.splits.send((at, split.voices)); // nobody records: dropped
+                    let tracks = split.voices.into_iter().chain(split.sent).collect();
+                    let _ = io.splits.send((at, tracks)); // nobody records: dropped
                 }
                 let other = vad.heard_other();
                 for (chunk, is_speech) in pieces {

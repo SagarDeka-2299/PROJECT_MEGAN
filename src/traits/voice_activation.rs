@@ -57,6 +57,8 @@ pub struct VoiceSplit {
     pub hop: usize,
     /// Each voice's audio over the hop.
     pub voices: Vec<Vec<f32>>,
+    /// What went on to STT instead of the mic: the user's voice, cleaned.
+    pub sent: Option<Vec<f32>>,
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────

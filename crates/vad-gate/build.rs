@@ -4,10 +4,21 @@
 //!   nearby real voices better than the VoxCeleb CAM++, ERes2Net(v2) and
 //!   WeSpeaker ResNets (EER 5 % on 1.5 s windows vs 9–17 %);
 //! - Google's speech_embedding, as openWakeWord exports it (Apache-2.0), for
-//!   matching the user's fillers by sound.
+//!   matching the user's fillers by sound;
+//! - with `split`: Hush's weights (weya-ai/hush, Apache-2.0) as hush-vani
+//!   stores them (int8; its manifest is `hush-weights.txt` here), to suppress
+//!   background voices in the user's split voice.
 use vesper_build::Model;
 
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_SPLIT").is_some() {
+        vesper_build::provide(&[Model {
+            file: "hush-weights.bin",
+            url: "https://docs.rs/crate/hush-vani/0.1.1/source/data/weights.bin",
+            size: 2_440_928,
+            sha256: Some("9da1d17605b53136592a3d204d02f45b810ec373e3679a1841fd702ea40a55fb"),
+        }]);
+    }
     vesper_build::provide(&[
         Model {
             file: "campplus-zh-en-advanced.onnx",

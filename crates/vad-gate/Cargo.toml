@@ -21,9 +21,12 @@ tracing     = { workspace = true }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
 realfft     = "3.5"
+# Hush (weya-ai): background voices out of the user's split voice.
+hush-vani   = { version = "0.1.1", default-features = false, optional = true }
 
 [features]
-# Split the window into voices (Conv-TasNet) when it holds voice that is not
-# clearly the user's, and pass on only the user's. Needs
-# `convtasnet-libri3mix-16k.onnx` in the models dir (`export_convtasnet.py`).
-split = []
+# Split the window into 2 voices (Conv-TasNet) and pass on only the user's,
+# background voices suppressed in it (Hush). Needs
+# `convtasnet-libri2mix-16k.onnx` in the models dir (`export_convtasnet.py`);
+# Hush's weights are fetched at build.
+split = ["dep:hush-vani"]

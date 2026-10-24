@@ -1,6 +1,8 @@
 //! Voices out of the gate's window: **Conv-TasNet** (Asteroid, noisy
-//! 3-speaker Libri3Mix at 16 kHz; `export_convtasnet.py`) splits it into 3
-//! voices, each fitted back to its level in the mix.
+//! 2-speaker Libri2Mix at 16 kHz; `export_convtasnet.py`) splits it into 2
+//! voices, each fitted back to its level in the mix. **Hush** (weya-ai, a
+//! DeepFilterNet3 trained to suppress background speakers) then cleans the
+//! user's.
 
 use std::path::Path;
 
@@ -8,7 +10,8 @@ use ndarray::Array2;
 use ort::session::Session;
 use ort::value::Value;
 
-pub const MODEL_FILE: &str = "convtasnet-libri3mix-16k.onnx";
+pub const MODEL_FILE: &str = "convtasnet-libri2mix-16k.onnx";
+pub const HUSH_FILE: &str = "hush-weights.bin";
 
 pub struct Splitter(Session);
 
@@ -41,4 +44,22 @@ impl Splitter {
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Background voices (and noise) suppressed in one voice: Hush, via hush-vani.
+pub struct Hush(hush_vani::Hush);
+
+impl Hush {
+    pub fn new() -> anyhow::Result<Self> {
+        let path = vesper::resolve_model!(HUSH_FILE, None::<&Path>)?;
+        Ok(Self(hush_vani::Hush::from_bytes(&std::fs::read(path)?, include_str!("../hush-weights.txt"))?))
+    }
+
+    /// The newest `n` samples of `voice`, cleaned (the model's memory starts
+    /// afresh each call: the rest of `voice` warms it up). They lag by the model's 10 ms, the
+    /// same every hop, so successive hops still join up.
+    pub fn clean(&self, voice: &[f32], n: usize) -> anyhow::Result<Vec<f32>> {
+        let out = self.0.enhance(voice)?;
+        Ok(out[out.len().saturating_sub(n)..].to_vec())
+    }
 }

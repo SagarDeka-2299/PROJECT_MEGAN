@@ -26,9 +26,10 @@ zip    = { version = "0.6", default-features = false, features = ["deflate"] }
 #              noise suppression, zero extra deps. No-op off macOS.
 #   aec-webrtc           — WebRTC AEC3 for the cpal backend (cross-platform;
 #              builds vendored C++ with meson + ninja). Wins over VPIO if both set.
-#   voice-split (default) — the voice gate splits voice that is not clearly the
-#              user's into voices (Conv-TasNet) and passes on only theirs; needs
-#              `crates/vad-gate/export_convtasnet.py` run once. No extra deps.
+#   voice-split (default) — the voice gate splits voice into 2 voices
+#              (Conv-TasNet) and passes on only the user's, background voices
+#              suppressed in it (Hush, pure Rust); needs
+#              `crates/vad-gate/export_convtasnet.py` run once.
 #
 #   cargo build -p vesperd --no-default-features --features remote,aec-vpio   # web only
 default    = ["local", "remote", "aec-vpio", "voice-split"]

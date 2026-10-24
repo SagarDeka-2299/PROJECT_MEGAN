@@ -12,15 +12,16 @@
 //! holds one extra hop so the gaps between words don't end the utterance.
 //!
 //! **Voice split** (feature `split`, config `split`): every hop the user is
-//! heard in is split into voices (Conv-TasNet, `split`), and the voice closest
+//! heard in is split into 2 voices (Conv-TasNet, `split`), and the voice closest
 //! to the voiceprint — the most probably the user's — reaches STT instead of
-//! the mix. Silence and other people cost nothing extra (~17 ms a hop); a hop
+//! the mix, with what is left of other voices in it suppressed (Hush). Silence and other people cost nothing extra (~17 ms a hop); a hop
 //! with the user costs a split (~220 ms of its 250 ms). The split is skipped
 //! when the gate runs behind real time (the mix passes on), so it never
 //! builds up a delay.
 //!
 //! Files: `campplus-zh-en-advanced.onnx` (fetched at build), the voiceprint JSON written
-//! at enrollment ([`voiceprint`]) and, to split, `convtasnet-libri3mix-16k.onnx`.
+//! at enrollment ([`voiceprint`]) and, to split, `convtasnet-libri2mix-16k.onnx`
+//! and `hush-weights.bin` (fetched at build).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,6 +49,10 @@ const MIN_FRAMES: usize = 50;
 /// Running this far behind real time, the gate stops splitting until it
 /// catches up.
 const MAX_BEHIND_S: f64 = 0.5;
+/// The newest audio of the user's voice Hush cleans each hop (it costs
+/// about 1/8 of it on CPUs without AVX2).
+#[cfg_attr(not(feature = "split"), allow(dead_code))]
+const HUSH_CONTEXT: usize = HOP + 800;
 
 
 #[derive(Debug, Clone)]
@@ -86,6 +91,9 @@ struct Shared {
     hold: AtomicU64,
     #[cfg(feature = "split")]
     splitter: Option<Mutex<split::Splitter>>,
+    /// Cleans the user's split voice (`None`: it passes on as split).
+    #[cfg(feature = "split")]
+    hush: Option<split::Hush>,
     /// The voice tracks so far (the splitter lists voices in any order).
     #[cfg(feature = "split")]
     tracks: Mutex<Tracks>,
@@ -113,6 +121,10 @@ impl VoiceGate {
             None => None,
         };
         #[cfg(feature = "split")]
+        let hush = splitter.as_ref().and_then(|_| {
+            split::Hush::new().map_err(|e| tracing::warn!(target: "vad_gate", "no background-voice suppression (Hush): {e:#}")).ok()
+        });
+        #[cfg(feature = "split")]
         let splitting = splitter.is_some();
         #[cfg(not(feature = "split"))]
         let splitting = {
@@ -133,6 +145,8 @@ impl VoiceGate {
                 hold: AtomicU64::new(0),
                 #[cfg(feature = "split")]
                 splitter,
+                #[cfg(feature = "split")]
+                hush,
                 pace: Mutex::new((None, 0, 0.0)),
                 last_split: Mutex::new(None),
                 other: AtomicBool::new(false),
@@ -190,7 +204,7 @@ impl Shared {
         // theirs, is passed on. Not while behind real time (`may_split`).
         #[cfg(feature = "split")]
         let voice = match score {
-            Some(_) if may_split && self.splitter.is_some() => self.split(&mut model, window, present, hop)?.filter(|_| present),
+            Some(_) if may_split && self.splitter.is_some() => self.split(&mut model, window, present, hop)?,
             _ => None,
         };
         #[cfg(not(feature = "split"))]
@@ -207,9 +221,9 @@ impl Shared {
         Ok((speaking, voice))
     }
 
-    /// The window, split into voices: the hop of the voice closest to the
-    /// voiceprint (`None`: no voice had enough voiced audio to tell). The
-    /// hop's voices are kept for `take_split` (the user's marked if `present`).
+    /// The window, split into voices: when `present`, the hop of the voice
+    /// closest to the voiceprint, cleaned (`None`: not present, or no voice had
+    /// enough voiced audio to tell). The hop's voices are kept for `take_split`.
     #[cfg(feature = "split")]
     fn split(&self, model: &mut CamPlus, window: &[f32], present: bool, hop: u64) -> anyhow::Result<Option<Vec<f32>>> {
         let t = Instant::now();
@@ -227,12 +241,18 @@ impl Shared {
                 }
             }
         }
-        tracing::debug!(target: "vad_gate", best = ?best.map(|b| format!("{:.2}", b.0)), ms = t.elapsed().as_millis() as u64, "voices split");
         let hops: Vec<Vec<f32>> = voices.iter().map(|v| v[window.len() - HOP..].to_vec()).collect();
         let levels = hops.iter().map(|h| vesper::audio::wave::rms(h)).collect();
         let user = best.map(|(_, i)| i).filter(|_| present);
-        *self.last_split.lock().unwrap_or_else(|p| p.into_inner()) = Some(VoiceSplit { levels, user, hop: HOP, voices: hops });
-        Ok(best.map(|(_, i)| voices[i][window.len() - HOP..].to_vec()))
+        // Only the user's voice goes on (to STT): only it is cleaned.
+        let sent = match (user, &self.hush) {
+            (Some(i), Some(hush)) => Some(hush.clean(&voices[i][window.len().saturating_sub(HUSH_CONTEXT)..], HOP)?),
+            (Some(i), None) => Some(hops[i].clone()),
+            _ => None,
+        };
+        tracing::debug!(target: "vad_gate", best = ?best.map(|b| format!("{:.2}", b.0)), ms = t.elapsed().as_millis() as u64, "voices split");
+        *self.last_split.lock().unwrap_or_else(|p| p.into_inner()) = Some(VoiceSplit { levels, user, hop: HOP, voices: hops, sent: sent.clone() });
+        Ok(sent)
     }
 }
 
@@ -470,5 +490,48 @@ async fn gate_a_folder() {
         }
         let per_hop = t.elapsed().as_millis() as usize / pcm.len().div_ceil(HOP);
         println!("{} {marks} ({per_hop} ms a hop)", f.file_name().unwrap().to_string_lossy());
+    }
+}
+
+/// What reaches STT from the split, with and without Hush, for each
+/// `*_mic.wav` (16 kHz mono) in `GATE_IN`: `<name>_sent.wav` and
+/// `<name>_unhushed.wav` in `GATE_OUT` (silent where nothing was sent).
+/// `cargo test -p vad-gate --features split hush_a_folder -- --ignored --nocapture`
+#[cfg(all(test, feature = "split"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn hush_a_folder() {
+    let var = |k| std::env::var(k).unwrap();
+    let cfg = GateConfig { voiceprint: var("GATE_VOICEPRINT"), model: String::new(), floor_dbfs: -45.0, threshold: 0.36, threshold_over_assistant: 0.2, num_threads: 4, split: true };
+    let mut files: Vec<_> = std::fs::read_dir(var("GATE_IN")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.to_string_lossy().ends_with("_mic.wav")).collect();
+    files.sort();
+    for f in files {
+        let pcm = vesper::audio::i16_bytes_to_f32(&std::fs::read(&f).unwrap()[44..]);
+        let name = f.file_name().unwrap().to_string_lossy().replace("_mic.wav", "");
+        for (tag, hush) in [("sent", true), ("unhushed", false)] {
+            let mut gate = VoiceGate::new(&cfg).unwrap();
+            if !hush {
+                Arc::get_mut(&mut gate.shared).unwrap().hush = None;
+            }
+            let (mut out, t) = (Vec::with_capacity(pcm.len()), Instant::now());
+            for hop in pcm.chunks(HOP) {
+                gate.filter(hop).await.unwrap();
+                out.extend(gate.take_split().and_then(|s| s.sent).unwrap_or_else(|| vec![0.0; hop.len()]));
+            }
+            let mut wav = Vec::new();
+            for (k, v) in [(b"RIFF", 36 + 2 * out.len() as u32), (b"WAVE", 0), (b"fmt ", 16)] {
+                wav.extend_from_slice(k);
+                if k != b"WAVE" { wav.extend_from_slice(&v.to_le_bytes()); }
+            }
+            wav.extend_from_slice(&[1, 0, 1, 0]);
+            wav.extend_from_slice(&16_000u32.to_le_bytes());
+            wav.extend_from_slice(&32_000u32.to_le_bytes());
+            wav.extend_from_slice(&[2, 0, 16, 0]);
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&(2 * out.len() as u32).to_le_bytes());
+            wav.extend(out.iter().flat_map(|s| ((s * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes()));
+            std::fs::write(format!("{}/{name}_{tag}.wav", var("GATE_OUT")), wav).unwrap();
+            println!("{name} {tag}: {} ms a hop", t.elapsed().as_millis() as usize / pcm.len().div_ceil(HOP));
+        }
     }
 }

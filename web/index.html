@@ -471,7 +471,6 @@ header .btn { height: 34px; }
         <div class="who">You<small id="youState">quiet</small></div><canvas class="wave" id="waveYou"></canvas>
         <div class="who dim">Voice 1<small id="vState0">not split</small></div><canvas class="wave split" id="waveV0" aria-label="the first voice the splitter found"></canvas>
         <div class="who dim">Voice 2<small id="vState1">not split</small></div><canvas class="wave split" id="waveV1" aria-label="the second voice the splitter found"></canvas>
-        <div class="who dim">Voice 3<small id="vState2">not split</small></div><canvas class="wave split" id="waveV2" aria-label="the third voice the splitter found"></canvas>
         <div class="who">VESPER<small id="vesState">quiet</small></div><canvas class="wave" id="waveVes"></canvas>
       </div>
     </section>
@@ -1099,19 +1098,19 @@ $('zoomFit').onclick = () => setZoom(1);
 
 // ── waveforms: 1 sample / 40 ms, drawn every frame: you, the other voices the
 // splitter found (one lane: the louder above the line, the other below), VESPER ──
-const hist = { you: new Array(240).fill(0), ves: new Array(240).fill(0), v0: new Array(240).fill(0), v1: new Array(240).fill(0), v2: new Array(240).fill(0) };
+const hist = { you: new Array(240).fill(0), ves: new Array(240).fill(0), v0: new Array(240).fill(0), v1: new Array(240).fill(0) };
 // The splitter's voices: each one's level, and which is yours (none: -1).
-let lvlYou = 0, lvlVes = 0, vesAt = 0, lvlV = [0, 0, 0], userV = -1, splitAt = -1e9;
-const VOICE_HUE = ['--lavender', '--mint', '--rose'];
+let lvlYou = 0, lvlVes = 0, vesAt = 0, lvlV = [0, 0], userV = -1, splitAt = -1e9;
+const VOICE_HUE = ['--lavender', '--mint'];
 setInterval(() => {
   if (!inCall) return; // between calls the lanes stand still
   if (now() - vesAt > 120) lvlVes *= 0.5; // no playback events → falls to silence
   if (now() - splitAt > 300) lvlV = lvlV.map((v) => v * 0.5); // a split covers a hop (250 ms)
-  for (const [k, v] of [['you', lvlYou], ['ves', lvlVes], ['v0', lvlV[0]], ['v1', lvlV[1]], ['v2', lvlV[2]]]) { hist[k].push(v); hist[k].shift(); }
+  for (const [k, v] of [['you', lvlYou], ['ves', lvlVes], ['v0', lvlV[0]], ['v1', lvlV[1]]]) { hist[k].push(v); hist[k].shift(); }
 }, SLOT);
 // One hop split into voices: each one's level, and which is yours.
 function onSplit(levels, user) {
-  lvlV = [0, 1, 2].map((i) => levels[i] || 0); userV = user ?? -1; splitAt = now();
+  lvlV = [0, 1].map((i) => levels[i] || 0); userV = user ?? -1; splitAt = now();
 }
 function drawWave(canvas, data, color) {
   const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
@@ -1131,7 +1130,7 @@ const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValu
 function frame() {
   drawWave($('waveYou'), hist.you, cssVar('--you'));
   drawWave($('waveVes'), hist.ves, cssVar('--vesper'));
-  for (let i = 0; i < 3; i++) drawWave($('waveV' + i), hist['v' + i], cssVar(VOICE_HUE[i]));
+  for (let i = 0; i < 2; i++) drawWave($('waveV' + i), hist['v' + i], cssVar(VOICE_HUE[i]));
   drawTimeline();
   const orb = $('orb'), level = snap && snap.phase === 'speaking' ? lvlVes : lvlYou;
   orb.style.setProperty('--s', (1 + Math.min(0.14, Math.sqrt(level / 0.2) * 0.14)).toFixed(3));
@@ -1273,7 +1272,7 @@ function laneStates() {
   const t = now(), playing = t - vesAt < 250 && lvlVes > 0.002, split = t - splitAt < 400;
   $('vesState').textContent = playing ? 'speaking' : 'quiet';
   $('youState').textContent = snap.user.speaking ? 'speaking' : 'quiet';
-  for (let i = 0; i < 3; i++) $('vState' + i).textContent = split ? (i === userV ? 'yours' : lvlV[i] > 0.004 ? 'heard' : 'quiet') : splitAt > 0 ? 'quiet' : 'not split';
+  for (let i = 0; i < 2; i++) $('vState' + i).textContent = split ? (i === userV ? 'yours' : lvlV[i] > 0.004 ? 'heard' : 'quiet') : splitAt > 0 ? 'quiet' : 'not split';
 }
 
 // ── controls ─────────────────────────────────────────────────────────────
@@ -1494,7 +1493,7 @@ const EAR_OFF = EAR.replace('</svg>', '<path d="M4 4l16 16"/></svg>');
 // The recording's tracks, in the order they are shown: channel, name, colour.
 // The split voices start silenced: what came in and VESPER play.
 const QUIET_TRACKS = [2, 3, 4];
-const TRACKS = [[0, 'You (mic)', '--you'], [2, 'Voice 1', '--lavender'], [3, 'Voice 2', '--mint'], [4, 'Voice 3', '--rose'], [1, 'VESPER', '--vesper']];
+const TRACKS = [[0, 'You (mic)', '--you'], [2, 'Voice 1', '--lavender'], [3, 'Voice 2', '--mint'], [4, 'Sent to STT', '--rose'], [1, 'VESPER', '--vesper']];
 class CallPlayer {
   constructor(el, onTime) {
     this.el = el; this.onTime = onTime; this.peaks = null; this.url = null;
@@ -2005,7 +2004,7 @@ function resetLive() {
   for (const k in hist) hist[k].fill(0);
   lvlYou = lvlVes = 0;
   msgs = []; liveTokens = ''; liveYou = ''; pendingTag = null; latHist.length = 0; tlReset();
-  lvlV = [0, 0, 0]; userV = -1; splitAt = -1e9;
+  lvlV = [0, 0]; userV = -1; splitAt = -1e9;
   if (view === 'live') { convo.innerHTML = '<div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div>'; $('convoAside').textContent = ''; evReset(null); }
 }
 // ── events: each one in plain words (vesperd renders them from its

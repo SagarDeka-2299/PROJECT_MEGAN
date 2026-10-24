@@ -1,6 +1,6 @@
 //! The whole call as one WAV, written as it happens: channel 1 the user's
-//! mic, 2 VESPER as heard and — with the voice splitter on — 3 to 5 the
-//! voices it split the mic into; 16-bit at the input rate, on one timeline
+//! mic, 2 VESPER as heard and — with the voice splitter on — 3 and 4 the
+//! voices it split the mic into, 5 the user's voice cleaned, as sent to STT; 16-bit at the input rate, on one timeline
 //! from the start of the call (`trace-audio/<call>/call.wav`, so the remote
 //! door serves it at `/audio/<call>/call.wav`).
 //!
@@ -24,7 +24,7 @@ use vesper::audio::{i16_bytes_to_f32, Resampler};
 /// audio can no longer land (it is placed at most `lead + latency` ahead).
 const KEEP: Duration = Duration::from_secs(3);
 
-/// Channels at most: the mic, VESPER, and the splitter's three voices.
+/// Channels at most: the mic, VESPER, the splitter's two voices and what went to STT.
 const MAX_CHANNELS: usize = 5;
 type Frame = [i16; MAX_CHANNELS];
 
@@ -55,7 +55,7 @@ struct Rec {
 impl Recorder {
     /// A new recording at `path` whose time 0 is `t0`: the mic at `rate`,
     /// VESPER at `reply_rate`, heard `heard_after` after it leaves the session;
-    /// `voices`: room for the splitter's three voices too.
+    /// `voices`: room for the splitter's voices and what went to STT too.
     pub fn create(path: &Path, rate: u32, reply_rate: u32, heard_after: Duration, t0: Instant, voices: bool) -> anyhow::Result<Arc<Self>> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -109,8 +109,8 @@ impl Recorder {
         r.place(at, &samples, 1);
     }
 
-    /// One hop of the mic split into voices, from mic sample `at` (the voices
-    /// line up with the mic they came from). Without room for voices: ignored.
+    /// One hop of the mic split into voices (then what went to STT, if any),
+    /// from mic sample `at` (they line up with the mic they came from). Without room for voices: ignored.
     pub fn voices(&self, at: u64, voices: &[Vec<f32>]) {
         let mut r = self.lock();
         if r.channels < MAX_CHANNELS || !r.mic_started {
