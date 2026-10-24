@@ -35,6 +35,10 @@ pub struct TranscriptEntry {
     /// the reply (its time, `from_ms`, says when it was said).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub floating: bool,
+    /// A phrase from the turn judge (a filler like "Mm-hmm.", a nudge, a
+    /// repair), said while the user's turn was still open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filler: bool,
     /// When it was heard, in ms from the call's start (and its recording's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_ms: Option<u64>,
@@ -44,7 +48,7 @@ pub struct TranscriptEntry {
 
 impl TranscriptEntry {
     fn new(speaker: Speaker, text: String) -> Self {
-        Self { at: Utc::now(), speaker, text, interrupted: false, aside: false, floating: false, from_ms: None, to_ms: None }
+        Self { at: Utc::now(), speaker, text, interrupted: false, aside: false, floating: false, filler: false, from_ms: None, to_ms: None }
     }
 }
 
@@ -97,9 +101,9 @@ impl CallRecord {
     }
 
     /// The reply being delivered: the last line that is not a floating aside,
-    /// if it is the assistant's.
+    /// if it is the assistant's (a filler is a line of its own, never a reply).
     fn reply(&mut self) -> Option<&mut TranscriptEntry> {
-        self.transcript.iter_mut().rev().find(|e| !e.floating).filter(|e| matches!(e.speaker, Speaker::Assistant))
+        self.transcript.iter_mut().rev().find(|e| !e.floating).filter(|e| matches!(e.speaker, Speaker::Assistant) && !e.filler)
     }
 
     /// Append one transcribed speech segment (`t_ms` into the call): segments
@@ -229,6 +233,9 @@ impl CallRecord {
                 InsertKind::Sound => "inserted sound".into(),
             }),
             SessionEvent::AgentInterrupt => self.push(Speaker::Agent, "interrupt".into()),
+            SessionEvent::PhraseSaid { text } => {
+                self.transcript.push(TranscriptEntry { filler: true, from_ms: Some(t_ms), to_ms: Some(t_ms), ..TranscriptEntry::new(Speaker::Assistant, text.clone()) });
+            }
             _ => {}
         }
     }
@@ -353,8 +360,8 @@ mod tests {
         let queued = || SessionEvent::PlaybackQueued { bytes: 2, total_so_far: 2, level: 0.1 };
         for _ in 0..2 {
             for ev in [
-                SessionEvent::VadFrame { is_speech: true, rms: 0.2, audio_ms: 0 },
-                SessionEvent::VadFrame { is_speech: false, rms: 0.0, audio_ms: 0 },
+                SessionEvent::VadFrame { is_speech: true, other: false, rms: 0.2, audio_ms: 0 },
+                SessionEvent::VadFrame { is_speech: false, other: false, rms: 0.0, audio_ms: 0 },
                 SessionEvent::UserTranscript("hello".into()),
                 SessionEvent::GateFired { path: GatePath::Fast },
                 SessionEvent::State(Phase::Speaking),

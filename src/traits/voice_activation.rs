@@ -40,6 +40,12 @@ pub trait VoiceActivation: Send + Sync + 'static {
     fn take_split(&self) -> Option<(Vec<f32>, Option<usize>, usize)> {
         None
     }
+
+    /// Whether the audio of the last [`Self::filter`] held a voice that is
+    /// not the user's (a speaker gate tells them apart); taken once.
+    fn heard_other(&self) -> bool {
+        false
+    }
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────

@@ -487,6 +487,10 @@ impl Vad {
     pub fn take_split(&self) -> Option<(Vec<f32>, Option<usize>, usize)> {
         self.inner.take_split()
     }
+
+    pub fn heard_other(&self) -> bool {
+        self.inner.heard_other()
+    }
 }
 
 /// Attempts per system 1 call. System 1 has no time limit (the turn waits

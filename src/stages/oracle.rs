@@ -318,6 +318,7 @@ async fn start(
         }
         Next::Phrase(text) => {
             info!(target: "oracle", phrase = %text, "💬 phrase");
+            ctx.events.emit(SessionEvent::PhraseSaid { text: text.clone() });
             (What::Phrase, Body::Phrase(text), None)
         }
         Next::Insert(insert) => {

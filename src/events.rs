@@ -108,8 +108,12 @@ pub enum SessionEvent {
     /// `audio_ms`: where the chunk's audio starts in the mic stream (ms
     /// since [`SessionEvent::MicStarted`]); the event itself comes when the
     /// VAD decided, which for a windowed VAD is later.
+    /// `other`: a voice was heard that is not the user's (a speaker gate
+    /// told it apart; never set with `is_speech`).
     VadFrame {
         is_speech: bool,
+        #[serde(default)]
+        other: bool,
         rms: f32,
         #[serde(default)]
         audio_ms: u64,
@@ -163,6 +167,10 @@ pub enum SessionEvent {
     /// The turn judge (system 1) was asked whether the user's turn is over
     /// (its answer: `TurnJudged`, or `TurnJudgeFailed`).
     TurnJudging,
+    /// A phrase from the turn judge — a filler ("Mm-hmm."), a nudge or a
+    /// repair — is said as a turn of its own (not part of the conversation
+    /// the LLM sees).
+    PhraseSaid { text: String },
     /// The context engine began folding its oldest `turns` into the rolling
     /// summary (in the background; the conversation goes on)…
     CompactionStarted { turns: usize },

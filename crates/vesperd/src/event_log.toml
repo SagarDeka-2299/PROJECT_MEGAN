@@ -6,6 +6,12 @@
 #
 # The call's first event (no state before it) uses "call.start".
 #
+# Every event also gets a headline of its own from "event.<type>": what
+# happened, the module it happened in (the pipeline timeline's row) and its
+# role there — starts / ends (the module begins or finishes a piece of work),
+# output (it produced something), decision, flush, progress (an update while
+# it works), interrupt, fault, state. `role` may be a template.
+#
 # Context: from, to (the field before and after), path, type and data (the
 # event), snap (the whole state after it), turn, stage.
 # quiet = true: hidden unless "every frame" is on.
@@ -16,7 +22,7 @@
 text = "The call started"
 
 [phase]
-text = "{% if to == 'speaking' %}VESPER started speaking{% elif to == 'thinking' %}VESPER is thinking{% elif to == 'hearing_user' %}Hearing you{% else %}VESPER is listening{% endif %}"
+text = ""  # the event's headline says it
 
 ["counters.turns"]
 text = "Turn {{ to }} begins"
@@ -25,7 +31,7 @@ text = "Turn {{ to }} begins"
 text = "{% if to %}You started talking{% else %}You stopped talking{% endif %}"
 
 ["user.said"]
-text = "{% if to %}You said: “{{ to }}”{% endif %}"
+text = ""  # the event's headline says it
 
 ["user.hearing"]
 text = "{% if to %}Hearing “{{ to }}”{% endif %}"
@@ -40,13 +46,13 @@ text = "{% if to is not none %}Turn ends after {{ to }} ms more silence{% endif 
 quiet = true
 
 ["asr.busy"]
-text = "{% if to %}Transcribing your words{% else %}Transcription done{% endif %}"
+text = ""  # the event's headline says it
 
 [judge]
-text = "{% if to %}System 1: {% if to.outcome == 'complete' %}your turn is complete{% elif to.outcome == 'not_done' %}you are not done yet{% if to.filler %}, said “{{ to.filler }}”{% endif %}{% elif to.outcome == 'garbled' %}the words made no sense, asked you to repeat{% else %}the turn judge failed ({{ to.reason }}), the silence decides{% endif %}{% endif %}"
+text = ""  # the event's headline says it
 
 [end_of_turn]
-text = "{% if to %}End of turn, decided by {{ 'System 1' if to.path == 'fast' else 'the silence' }}{% endif %}"
+text = ""  # the event's headline says it
 
 ["counters.barge_ins"]
 text = "You interrupted VESPER (barge-in {{ to }})"
@@ -56,7 +62,7 @@ text = "VESPER played a filler while you went on ({{ to }} so far)"
 
 # ── the brain ──────────────────────────────────────────────────────────────
 ["llm.streaming"]
-text = "{% if to %}The LLM started answering{% else %}The LLM finished{% endif %}"
+text = ""  # the event's headline says it
 
 ["llm.tokens"]
 text = "{% if to %}{{ to }} tokens so far{% endif %}"
@@ -154,47 +160,224 @@ text = ""
 quiet = true
 
 ["*"]
-text = "{{ path }}: {{ from }} → {{ to }}"
+text = "{{ path|replace('.', ' › ')|replace('_', ' ') }}: {{ from if from is not none else '—' }} → {{ to if to is not none else '—' }}"
 
-# ── events that changed nothing ────────────────────────────────────────────
-["event.assistant_sentence"]
-text = "VESPER says: “{{ data|trim }}”"
+# ── each event's headline: what happened, where, and its role ─────────────
+["event.state"]
+text = "VESPER is now {{ {'listening': 'listening', 'hearing_user': 'hearing you', 'thinking': 'thinking', 'speaking': 'speaking'}[data] or data }}"
+module = "Session"
+role = "state"
 
-["event.aside"]
-text = "You said “{{ data.said }}” over VESPER, which went on"
-
-["event.assistant_token"]
-text = "Token “{{ data }}”"
-quiet = true
-
-["event.playback_queued"]
-text = "Audio sent to your speaker ({{ data.bytes }} bytes)"
-quiet = true
+["event.mic_started"]
+text = "Your microphone's audio started arriving"
+module = "Voice (VAD)"
+role = "starts"
 
 ["event.vad_frame"]
-text = "{{ 'Speech' if data.is_speech else 'Quiet' }}, level {{ data.rms|round(3) }}"
+text = "{% if data.is_speech %}Your voice{% elif data.other %}Another voice — not yours{% else %}Quiet{% endif %} (level {{ data.rms|round(3) }})"
+module = "Voice (VAD)"
+role = "progress"
 quiet = true
 
 ["event.voices_split"]
 text = "Voices split: {% for l in data.levels %}{{ l|round(3) }}{% if not loop.last %}, {% endif %}{% endfor %}{% if data.user is not none %} — yours is voice {{ data.user + 1 }}{% else %} — none is yours{% endif %}"
+module = "Voice (VAD)"
+role = "progress"
 quiet = true
 
-["event.mic_started"]
-text = "Your microphone's audio started arriving"
+["event.user_hearing"]
+text = "{% if data %}ASR has heard so far: “{{ data }}”{% else %}ASR's words so far cleared{% endif %}"
+module = "ASR"
+role = "progress"
+quiet = true
 
-["event.tts_text_started"]
-text = "Sentence {{ data.sentence_idx }}'s words start going to the voice as the LLM writes them"
+["event.asr_busy"]
+text = "{% if data %}ASR is finalising the transcript{% else %}ASR's transcript is final{% endif %}"
+module = "ASR"
+role = "{{ 'starts' if data else 'ends' }}"
+
+["event.user_transcript"]
+text = "ASR heard you say: “{{ data }}”"
+module = "ASR"
+role = "output"
+
+["event.silence_countdown"]
+text = "{{ data.remaining_ms }} ms of silence left on the timer"
+module = "Silence timer"
+role = "progress"
 quiet = true
 
 ["event.turn_judging"]
-text = "Asking system 1 whether your turn is over"
+text = "Turn detector asked: is your turn over?"
+module = "Turn detector"
+role = "starts"
+
+["event.turn_judged"]
+text = "Turn detector: {% if data.complete %}your turn is over{% elif data.garbled %}the words made no sense — asking you to repeat{% else %}you are not done yet{% if data.filler %} (VESPER will say “{{ data.filler }}”){% endif %}{% endif %}"
+module = "Turn detector"
+role = "decision"
+
+["event.turn_judge_failed"]
+text = "Turn detector failed ({{ data }}) — the silence timer decides"
+module = "Turn detector"
+role = "fault"
+
+["event.gate_fired"]
+text = "Your turn ended — decided by {{ 'the turn detector' if data.path == 'fast' else 'the silence timer' }}"
+module = "Turn detector"
+role = "decision"
+
+["event.phrase_said"]
+text = "VESPER says “{{ data.text }}” while you finish"
+module = "Fillers"
+role = "output"
+
+["event.cache_lookup"]
+text = "Answer cache: {% if data.route == 'as_is' %}a prepared answer is used as it is{% elif data.route == 'as_context' %}a prepared answer goes to the LLM as context{% else %}no prepared answer close enough{% endif %} (score {{ data.score|round(2) }})"
+module = "Answer cache"
+role = "decision"
 
 ["event.compaction_started"]
-text = "Summarising the oldest {{ data.turns }} turns in the background"
+text = "Context: summarising the oldest {{ data.turns }} turns in the background"
+module = "Context"
+role = "starts"
 
 ["event.compaction_done"]
-text = "{% if data.ok %}Folded {{ data.turns }} turns into the summary{% else %}Summarising failed — retried next turn{% endif %}"
+text = "{% if data.ok %}Context: folded {{ data.turns }} turns into the summary{% else %}Context: summarising failed — retried next turn{% endif %}"
+module = "Context"
+role = "ends"
+
+["event.llm_streaming"]
+text = "{% if data %}LLM's first token arrived — writing the reply{% else %}LLM finished writing the reply{% endif %}"
+module = "LLM"
+role = "{{ 'output' if data else 'ends' }}"
+
+["event.llm_token_count"]
+text = "LLM has written {{ data }} tokens"
+module = "LLM"
+role = "progress"
+quiet = true
+
+["event.assistant_token"]
+text = "LLM token “{{ data }}”"
+module = "LLM"
+role = "progress"
+quiet = true
+
+["event.assistant_sentence"]
+text = "LLM wrote: “{{ data|trim }}”"
+module = "LLM"
+role = "output"
+
+["event.tts_text_started"]
+text = "TTS: part {{ data.sentence_idx }}'s words start going to the voice as the LLM writes them"
+module = "TTS"
+role = "starts"
+quiet = true
+
+["event.tts_active"]
+text = "TTS: part {{ data.sentence_idx }} flushed ({{ data.chars }} characters) — the voice speaks it"
+module = "TTS"
+role = "flush"
+
+["event.tts_synthesized"]
+text = "TTS: the voice finished up to part {{ data.sentence_idx }}{% if data.cached %} (from the phrase cache){% endif %}"
+module = "TTS"
+role = "ends"
+
+["event.playback_queued"]
+text = "Audio sent to your speaker ({{ data.bytes }} bytes)"
+module = "Playback"
+role = "progress"
+quiet = true
+
+["event.barge_in"]
+text = "You cut VESPER off (barge-in)"
+module = "Playback"
+role = "interrupt"
+
+["event.playback_held"]
+text = "Playback paused: checking whether your sound was words"
+module = "Fillers"
+role = "starts"
+
+["event.playback_resumed"]
+text = "No words in your sound — playback resumed"
+module = "Fillers"
+role = "ends"
+
+["event.filler_heard"]
+text = "Your “{{ data.text }}” matched a known filler (score {{ data.score|round(2) }}) — VESPER kept talking"
+module = "Fillers"
+role = "decision"
+
+["event.aside"]
+text = "You said “{{ data.said }}” over VESPER, which went on"
+module = "Fillers"
+role = "decision"
+
+["event.insert_queued"]
+text = "The external agent queued {{ 'an event' if data.kind == 'event' else 'a ' ~ data.kind }}"
+module = "Back brain"
+role = "progress"
+
+["event.insert_started"]
+text = "The external agent's {{ data.kind }} is being delivered{% if data.text %}: “{{ data.text }}”{% endif %}"
+module = "Back brain"
+role = "starts"
+
+["event.insert_delivered"]
+text = "The external agent's {{ data.kind }} was delivered"
+module = "Back brain"
+role = "ends"
+
+["event.insert_dropped"]
+text = "The external agent's {{ data.kind }} was cut off"
+module = "Back brain"
+role = "interrupt"
+
+["event.agent_interrupt"]
+text = "The external agent interrupted VESPER"
+module = "Back brain"
+role = "interrupt"
+
+["event.cache_updated"]
+text = "The external agent updated the answer cache ({{ data.entries }} answers)"
+module = "Back brain"
+role = "output"
+
+["event.warn"]
+text = "Warning: {{ data }}"
+module = "Faults"
+role = "fault"
+
+["event.error"]
+text = "Error: {{ data }}"
+module = "Faults"
+role = "fault"
+
+["event.fatal"]
+text = "Fatal: {{ data }}"
+module = "Faults"
+role = "fault"
+
+["event.provider_failover"]
+text = "{{ data.slot }} failed over to its fallback: {{ data.reason }}"
+module = "Faults"
+role = "fault"
+
+["event.stage_restarted"]
+text = "The {{ data.stage }} stage restarted"
+module = "Faults"
+role = "fault"
+
+["event.events_shed"]
+text = "{{ data.count }} events were dropped (too many at once)"
+module = "Faults"
+role = "fault"
 
 ["event.*"]
 text = "{{ type|replace('_', ' ') }}"
+module = "Session"
+role = "progress"
 quiet = true

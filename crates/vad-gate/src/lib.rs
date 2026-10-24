@@ -90,6 +90,8 @@ struct Shared {
     pace: Mutex<(Option<Instant>, u64, f64)>,
     /// The last split's voices (their level over the hop) and the user's, until taken.
     last_split: Mutex<Option<(Vec<f32>, Option<usize>)>>,
+    /// A hop since the last `heard_other` held a voice that is not the user's.
+    other: AtomicBool,
 }
 
 impl VoiceGate {
@@ -128,6 +130,7 @@ impl VoiceGate {
                 splitter,
                 pace: Mutex::new((None, 0, 0.0)),
                 last_split: Mutex::new(None),
+                other: AtomicBool::new(false),
             }),
             buf: Mutex::new((vec![0.0; WINDOW], Vec::with_capacity(2 * HOP))),
         })
@@ -180,6 +183,9 @@ impl Shared {
             _ => (false, None),                         // silence, or someone else
         };
         let _ = may_split;
+        if score.is_some_and(|s| s < threshold) {
+            self.other.store(true, Ordering::Relaxed); // a voice, not the user's
+        }
         if let Some(score) = score {
             tracing::debug!(target: "vad_gate", score = format!("{score:.2}"), present, split = voice.is_some(), "gate");
         }
@@ -235,6 +241,10 @@ fn next(present: bool, hold: u64) -> (bool, u64) {
 impl VoiceActivation for VoiceGate {
     async fn is_speech(&self, chunk: &[f32]) -> anyhow::Result<bool> {
         Ok(self.filter(chunk).await?.iter().any(|(_, speaking)| *speaking))
+    }
+
+    fn heard_other(&self) -> bool {
+        self.shared.other.swap(false, Ordering::Relaxed)
     }
 
     /// The mic, a hop at a time (cut back into `chunk`-sized pieces), each
