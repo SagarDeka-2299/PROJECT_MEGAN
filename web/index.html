@@ -987,17 +987,16 @@ function drawTimeline() {
     if (cp) {
       g.strokeStyle = cssVar('--vesper'); g.lineWidth = 2;
       g.beginPath(); g.roundRect(cp.x0 - 3, cp.y0 - 3, cp.x1 - cp.x0 + 6, cp.y1 - cp.y0 + 6, 6); g.stroke();
-      // A vertical line from the cause's bottom edge to the effect's top edge (top to
-      // bottom when the cause sits lower), at the moments that link them: down from
-      // the cause, across just above the effect, down into it.
+      // From the cause's bottom edge to the effect's top edge (top to bottom when
+      // the cause sits lower), at the moments that link them.
       const self = hp.s || hp.m, at = self.t ?? self.a, ct = cause.t ?? (cause.b != null && cause.b <= at ? cause.b : cause.solidAt ?? cause.a);
       const fx = Math.min(cp.x1, Math.max(cp.x0, x(ct))), tx = Math.min(hp.x1, Math.max(hp.x0, x(at)));
       const down = cp.cy <= hp.cy, fy = down ? cp.y1 + 3 : cp.y0 - 3, ty = down ? hp.y0 - 3 : hp.y1 + 3;
-      g.setLineDash([4, 3]); g.beginPath();
-      if (cp.i === hp.i) { const by = Math.max(cp.y1, hp.y1) + 5; g.moveTo(fx, cp.y1 + 2); g.lineTo(fx, by); g.lineTo(tx, by); g.lineTo(tx, hp.y1 + 2); } // same row: joined underneath
-      else if (Math.abs(fx - tx) < 1.5) { g.moveTo(fx, fy); g.lineTo(tx, ty); }
-      else { const ky = down ? ty - 6 : ty + 6; g.moveTo(fx, fy); g.lineTo(fx, ky); g.lineTo(tx, ky); g.lineTo(tx, ty); }
-      g.stroke(); g.setLineDash([]);
+      // One smooth curve, leaving and entering vertically.
+      g.lineWidth = 1.6; g.beginPath();
+      if (cp.i === hp.i) { const y0 = cp.y1 + 2, y1 = hp.y1 + 2, dip = Math.max(y0, y1) + Math.min(14, 6 + Math.abs(tx - fx) / 8); g.moveTo(fx, y0); g.bezierCurveTo(fx, dip, tx, dip, tx, y1); } // same row: a loop underneath
+      else { const k = Math.abs(ty - fy) * 0.5 * (down ? 1 : -1); g.moveTo(fx, fy); g.bezierCurveTo(fx, fy + k, tx, ty - k, tx, ty); }
+      g.stroke();
       g.beginPath(); g.arc(tx, cp.i === hp.i ? hp.y1 + 2 : ty, 2.2, 0, 2 * Math.PI); g.fillStyle = cssVar('--vesper'); g.fill(); // where it lands
     }
     g.restore();
@@ -1046,10 +1045,12 @@ $('tlCanvas').addEventListener('mousemove', (e) => {
   const why = cause ? `<span class="why">← caused by ${esc(ROWS[ROW[cause.row]][1])}: ${esc(cause.label)} · ${d < 1 ? 'at once' : `${fmtMs(d)} later`}${cp ? '' : ' (off screen)'}</span>` : '';
   tip.innerHTML = pieceText(p) + why;
   tip.hidden = false;
-  // Above the pointer, centred on it, so it never covers what is hovered (below it only when there is no room above).
+  // Above the pointer, centred on it, so it never covers what is hovered — below it
+  // when the cause sits above (or there is no room above), so the cause stays in view.
   const box = tlEl.getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight, px = e.clientX - box.left, py = e.clientY - box.top;
+  const above = py - th - 14, below = py + 18, causeAbove = cp && cp.cy < p.cy;
   tip.style.left = `${Math.min(box.width - tw - 4, Math.max(4, px - tw / 2))}px`;
-  tip.style.top = `${py - th - 14 >= 4 ? py - th - 14 : py + 18}px`;
+  tip.style.top = `${(causeAbove && below + th <= box.height - 4) || above < 4 ? below : above}px`;
 });
 $('tlCanvas').addEventListener('mouseleave', () => { hoverAt = null; $('tlTip').hidden = true; });
 // History: drag to move, pinch or ctrl+scroll to zoom (around the pointer), scroll sideways to move, click to jump.
