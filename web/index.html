@@ -162,17 +162,6 @@ canvas.wave.split { height: 32px; }
 .tl-tip { position: absolute; z-index: 3; pointer-events: none; max-width: 380px; padding: 7px 10px; border-radius: 10px; background: var(--ink-2); color: var(--canvas); font: 500 12px/1.4 var(--sans); box-shadow: var(--shadow); }
 .tl-tip b { font-weight: 600; } .tl-tip span { display: block; opacity: 0.8; font: 500 11.5px/1.4 var(--mono); }
 .tl-tip .why { opacity: 1; margin-top: 4px; font: 500 12px/1.4 var(--sans); color: color-mix(in srgb, var(--vesper) 70%, var(--canvas)); white-space: normal; max-width: 420px; }
-.tlkey { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0 0 110px; font: 500 11px/1.3 var(--sans); color: var(--muted); }
-.tlkey > span { display: inline-flex; align-items: center; gap: 5px; }
-.tlkey svg { width: 12px; height: 12px; fill: var(--ink-2); stroke: var(--ink-2); stroke-width: 0; overflow: visible; }
-.tlkey .ln { stroke-width: 2; stroke-linecap: round; fill: none; }
-.tlkey .ring { fill: none; stroke-width: 2; }
-.tlkey .bad svg { fill: var(--error); }
-.tlkey text { fill: var(--card); font: 700 8px var(--sans); }
-.tlkey .bar { display: inline-flex; width: 22px; height: 8px; border-radius: 3px; overflow: hidden; background: color-mix(in srgb, var(--lavender) 35%, transparent); }
-.tlkey .bar b { margin-left: auto; width: 55%; background: var(--lavender); }
-.tlkey .note { color: var(--muted-soft); }
-@media (max-width: 640px) { .tlkey { margin-left: 0; } }
 @container (max-height: 29px) { .tl .lane .state { display: none; } }
 .tl .lane .name { font: 500 12px/1.15 var(--sans); color: var(--ink-2); }
 .tl .lane .state { font-size: 10.5px; line-height: 1.25; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -478,7 +467,7 @@ header .btn { height: 34px; }
 
     <section class="card" id="pipeCard">
       <p class="eyebrow">Pipeline <span class="aside"><span class="note" id="pipeAside">same time axis as the voices</span></span></p>
-      <div class="pview" id="tlView"><div class="tl" id="tl"><canvas id="tlCanvas" aria-label="pipeline timeline"></canvas></div><div class="tlkey" aria-label="timeline key"><span><i class="bar"><b></b></i>a module working (lighter: waiting on another)</span><span><svg viewBox="-7 -7 14 14" aria-hidden="true"><circle r='4.5'/></svg>output</span><span><svg viewBox="-7 -7 14 14" aria-hidden="true"><path d='M0 -5L5 0L0 5L-5 0Z'/></svg>decision</span><span><svg viewBox="-7 -7 14 14" aria-hidden="true"><path d='M0 -6V6' class='ln'/></svg>flush</span><span><svg viewBox="-7 -7 14 14" aria-hidden="true"><rect x='-4' y='-4' width='8' height='8'/></svg>end of output</span><span><svg viewBox="-7 -7 14 14" aria-hidden="true"><path d='M-4.5 -4.5L4.5 4.5M4.5 -4.5L-4.5 4.5' class='ln'/></svg>interruption</span><span class="bad"><svg viewBox="-7 -7 14 14" aria-hidden="true"><circle r='5'/><text y='3.5' text-anchor='middle'>!</text></svg>fault</span><span><svg viewBox="-7 -7 14 14" aria-hidden="true"><circle r='4' class='ring'/></svg>filler said</span><span class="note">green done · red failed · hover: what, when, and what caused it</span></div></div>
+      <div class="pview" id="tlView"><div class="tl" id="tl"><canvas id="tlCanvas" aria-label="pipeline timeline"></canvas></div></div>
     </section>
 
     <section class="card" id="convoCard">
