@@ -29,7 +29,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use tracing::info;
 
-use vesper::traits::VoiceActivation;
+use vesper::traits::{VoiceActivation, VoiceSplit};
 
 pub mod campplus;
 pub mod filler;
@@ -88,8 +88,8 @@ struct Shared {
     splitter: Option<Mutex<split::Splitter>>,
     /// Real time vs audio heard: (first chunk, samples, baseline lateness).
     pace: Mutex<(Option<Instant>, u64, f64)>,
-    /// The last split's voices (their level over the hop) and the user's, until taken.
-    last_split: Mutex<Option<(Vec<f32>, Option<usize>)>>,
+    /// The last hop's split into voices, until taken.
+    last_split: Mutex<Option<VoiceSplit>>,
     /// A hop since the last `heard_other` held a voice that is not the user's.
     other: AtomicBool,
 }
@@ -175,13 +175,17 @@ impl Shared {
         let mut model = self.model.lock().unwrap_or_else(|p| p.into_inner());
         let score = model.embed(window, self.floor_dbfs, MIN_FRAMES)?.map(|e| cosine(&e, &self.voiceprint));
         let threshold = if self.assistant_speaking.load(Ordering::Relaxed) { self.threshold_over_assistant } else { self.threshold };
-        let (present, voice) = match score {
-            // The user: split, and pass on the voice most like theirs.
-            #[cfg(feature = "split")]
-            Some(s) if s >= threshold && may_split && self.splitter.is_some() => (true, self.split(&mut model, window)?),
-            Some(s) if s >= threshold => (true, None), // the user, unsplit (no splitter, or behind)
-            _ => (false, None),                         // silence, or someone else
+        let present = score.is_some_and(|s| s >= threshold);
+        // Every hop with a voice — the user's or someone else's — is split (to
+        // be seen and recorded); only the user's voice, the one most like
+        // theirs, is passed on. Not while behind real time (`may_split`).
+        #[cfg(feature = "split")]
+        let voice = match score {
+            Some(_) if may_split && self.splitter.is_some() => self.split(&mut model, window, present)?.filter(|_| present),
+            _ => None,
         };
+        #[cfg(not(feature = "split"))]
+        let voice: Option<Vec<f32>> = None;
         let _ = may_split;
         if score.is_some_and(|s| s < threshold) {
             self.other.store(true, Ordering::Relaxed); // a voice, not the user's
@@ -194,10 +198,11 @@ impl Shared {
         Ok((speaking, voice))
     }
 
-    /// The user's window, split into voices: the hop of the voice closest to
-    /// the voiceprint (`None`: no voice had enough voiced audio to tell).
+    /// The window, split into voices: the hop of the voice closest to the
+    /// voiceprint (`None`: no voice had enough voiced audio to tell). The
+    /// hop's voices are kept for `take_split` (the user's marked if `present`).
     #[cfg(feature = "split")]
-    fn split(&self, model: &mut CamPlus, window: &[f32]) -> anyhow::Result<Option<Vec<f32>>> {
+    fn split(&self, model: &mut CamPlus, window: &[f32], present: bool) -> anyhow::Result<Option<Vec<f32>>> {
         let t = Instant::now();
         let voices = self.splitter.as_ref().expect("guarded").lock().unwrap_or_else(|p| p.into_inner()).voices(window)?;
         let mut best: Option<(f32, usize)> = None;
@@ -210,9 +215,10 @@ impl Shared {
             }
         }
         tracing::debug!(target: "vad_gate", best = ?best.map(|b| format!("{:.2}", b.0)), ms = t.elapsed().as_millis() as u64, "voices split");
-        let levels = voices.iter().map(|v| vesper::audio::wave::rms(&v[window.len() - HOP..])).collect();
-        let user = best.map(|(_, i)| i);
-        *self.last_split.lock().unwrap_or_else(|p| p.into_inner()) = Some((levels, user));
+        let hops: Vec<Vec<f32>> = voices.iter().map(|v| v[window.len() - HOP..].to_vec()).collect();
+        let levels = hops.iter().map(|h| vesper::audio::wave::rms(h)).collect();
+        let user = best.map(|(_, i)| i).filter(|_| present);
+        *self.last_split.lock().unwrap_or_else(|p| p.into_inner()) = Some(VoiceSplit { levels, user, hop: HOP, voices: hops });
         Ok(best.map(|(_, i)| voices[i][window.len() - HOP..].to_vec()))
     }
 }
@@ -278,8 +284,8 @@ impl VoiceActivation for VoiceGate {
         self.shared.assistant_speaking.store(on, Ordering::Relaxed);
     }
 
-    fn take_split(&self) -> Option<(Vec<f32>, Option<usize>, usize)> {
-        self.shared.last_split.lock().unwrap_or_else(|p| p.into_inner()).take().map(|(levels, user)| (levels, user, HOP))
+    fn take_split(&self) -> Option<VoiceSplit> {
+        self.shared.last_split.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 }
 

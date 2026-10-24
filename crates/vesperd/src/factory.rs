@@ -64,7 +64,7 @@ fn routes<'a>(provider: &'a str, model: &'a str, fallbacks: &'a [Route]) -> impl
 }
 
 /// The voice gate's settings, with an enrolled user.
-fn gate(cfg: &AppConfig) -> Option<vad_gate::GateConfig> {
+pub(crate) fn gate(cfg: &AppConfig) -> Option<vad_gate::GateConfig> {
     let v = &cfg.vad;
     (!v.voiceprint.trim().is_empty()).then(|| vad_gate::GateConfig {
         voiceprint: v.voiceprint.clone(),

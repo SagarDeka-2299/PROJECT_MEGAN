@@ -484,7 +484,7 @@ impl Vad {
         self.inner.filter(chunk).await
     }
 
-    pub fn take_split(&self) -> Option<(Vec<f32>, Option<usize>, usize)> {
+    pub fn take_split(&self) -> Option<crate::traits::VoiceSplit> {
         self.inner.take_split()
     }
 

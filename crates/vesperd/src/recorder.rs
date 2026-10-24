@@ -1,7 +1,8 @@
-//! The whole call as one stereo WAV, written as it happens: **left** the
-//! user's mic, **right** VESPER as heard — 16-bit at the input rate, on one
-//! timeline from the start of the call (`trace-audio/<call>/call.wav`, so the
-//! remote door serves it at `/audio/<call>/call.wav`).
+//! The whole call as one WAV, written as it happens: channel 1 the user's
+//! mic, 2 VESPER as heard and — with the voice splitter on — 3 to 5 the
+//! voices it split the mic into; 16-bit at the input rate, on one timeline
+//! from the start of the call (`trace-audio/<call>/call.wav`, so the remote
+//! door serves it at `/audio/<call>/call.wav`).
 //!
 //! The timeline starts at the call's start (the instant the call's events
 //! are timed from), so the recording and the event timeline line up. The mic
@@ -23,6 +24,10 @@ use vesper::audio::{i16_bytes_to_f32, Resampler};
 /// audio can no longer land (it is placed at most `lead + latency` ahead).
 const KEEP: Duration = Duration::from_secs(3);
 
+/// Channels at most: the mic, VESPER, and the splitter's three voices.
+const MAX_CHANNELS: usize = 5;
+type Frame = [i16; MAX_CHANNELS];
+
 pub struct Recorder(Mutex<Rec>);
 
 struct Rec {
@@ -31,30 +36,35 @@ struct Rec {
     t0: Instant,
     /// How long after leaving the session VESPER's audio is heard.
     heard_after: Duration,
-    /// Frames from `written` on, `(left, right)`.
-    pending: VecDeque<(i16, i16)>,
+    /// Channels in the file (2, or 5 with the voices).
+    channels: usize,
+    /// Frames from `written` on.
+    pending: VecDeque<Frame>,
     written: u64,
     /// The next mic frame, and the frame after VESPER's last.
     left: u64,
     right: u64,
     /// VESPER's rate to the file's.
     resampler: Option<Resampler>,
-    /// The mic's first audio arrived (it is placed from then on).
+    /// The mic's first audio arrived (it is placed from then on, from frame `mic_at`).
     mic_started: bool,
+    mic_at: u64,
     done: bool,
 }
 
 impl Recorder {
     /// A new recording at `path` whose time 0 is `t0`: the mic at `rate`,
-    /// VESPER at `reply_rate`, heard `heard_after` after it leaves the session.
-    pub fn create(path: &Path, rate: u32, reply_rate: u32, heard_after: Duration, t0: Instant) -> anyhow::Result<Arc<Self>> {
+    /// VESPER at `reply_rate`, heard `heard_after` after it leaves the session;
+    /// `voices`: room for the splitter's three voices too.
+    pub fn create(path: &Path, rate: u32, reply_rate: u32, heard_after: Duration, t0: Instant, voices: bool) -> anyhow::Result<Arc<Self>> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let mut out = BufWriter::new(File::create(path)?);
-        out.write_all(&header(rate, 0))?;
+        let channels = if voices { MAX_CHANNELS } else { 2 };
+        out.write_all(&header(rate, channels, 0))?;
         let resampler = (reply_rate != rate).then(|| Resampler::new(reply_rate, rate)).transpose()?;
-        let rec = Rec { out, rate, t0, heard_after, pending: VecDeque::new(), written: 0, left: 0, right: 0, resampler, mic_started: false, done: false };
+        let rec = Rec { out, rate, t0, heard_after, channels, pending: VecDeque::new(), written: 0, left: 0, right: 0, resampler, mic_started: false, mic_at: 0, done: false };
         Ok(Arc::new(Self(Mutex::new(rec))))
     }
 
@@ -70,10 +80,11 @@ impl Recorder {
         // starts late leaves silence before it, not a shift of the whole call).
         if !std::mem::replace(&mut r.mic_started, true) {
             r.left = r.now().saturating_sub(samples.len() as u64);
+            r.mic_at = r.left;
         }
         let at = r.left;
         r.left += samples.len() as u64;
-        r.place(at, &samples, false);
+        r.place(at, &samples, 0);
         let keep = r.frames(KEEP);
         let upto = r.left.saturating_sub(keep);
         r.flush(upto);
@@ -95,7 +106,21 @@ impl Recorder {
         let at = r.right.max(heard);
         let samples: Vec<i16> = pcm.iter().map(|s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16).collect();
         r.right = at + samples.len() as u64;
-        r.place(at, &samples, true);
+        r.place(at, &samples, 1);
+    }
+
+    /// One hop of the mic split into voices, from mic sample `at` (the voices
+    /// line up with the mic they came from). Without room for voices: ignored.
+    pub fn voices(&self, at: u64, voices: &[Vec<f32>]) {
+        let mut r = self.lock();
+        if r.channels < MAX_CHANNELS || !r.mic_started {
+            return;
+        }
+        let at = r.mic_at + at;
+        for (k, v) in voices.iter().take(MAX_CHANNELS - 2).enumerate() {
+            let samples: Vec<i16> = v.iter().map(|s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16).collect();
+            r.place(at, &samples, 2 + k);
+        }
     }
 
     /// A barge-in or a hold: what was sent but not heard yet never will be.
@@ -105,7 +130,7 @@ impl Recorder {
         if r.right > now {
             let from = now.saturating_sub(r.written) as usize;
             for f in r.pending.iter_mut().skip(from) {
-                f.1 = 0;
+                f[1] = 0;
             }
             r.right = now;
         }
@@ -119,8 +144,8 @@ impl Recorder {
         }
         let end = r.written + r.pending.len() as u64;
         r.flush(end);
-        let (rate, frames) = (r.rate, r.written);
-        let fixed = r.out.flush().and_then(|()| r.out.seek(SeekFrom::Start(0))).and_then(|_| r.out.write_all(&header(rate, frames))).and_then(|()| r.out.flush());
+        let (rate, channels, frames) = (r.rate, r.channels, r.written);
+        let fixed = r.out.flush().and_then(|()| r.out.seek(SeekFrom::Start(0))).and_then(|_| r.out.write_all(&header(rate, channels, frames))).and_then(|()| r.out.flush());
         if let Err(e) = fixed {
             tracing::warn!(target: "vesperd", "call recording not finished: {e}");
         }
@@ -143,30 +168,26 @@ impl Rec {
         self.frames(self.t0.elapsed())
     }
 
-    /// `samples` into the left or right channel from frame `at` (what falls
-    /// before the written part is too late to keep).
-    fn place(&mut self, at: u64, samples: &[i16], right: bool) {
+    /// `samples` into channel `ch` from frame `at` (what falls before the
+    /// written part is too late to keep).
+    fn place(&mut self, at: u64, samples: &[i16], ch: usize) {
         let end = at + samples.len() as u64;
         while self.written + (self.pending.len() as u64) < end {
-            self.pending.push_back((0, 0));
+            self.pending.push_back([0; MAX_CHANNELS]);
         }
         for (i, s) in samples.iter().enumerate() {
             let Some(k) = (at + i as u64).checked_sub(self.written) else { continue };
-            let f = &mut self.pending[k as usize];
-            if right {
-                f.1 = *s;
-            } else {
-                f.0 = *s;
-            }
+            self.pending[k as usize][ch] = *s;
         }
     }
 
     fn flush(&mut self, upto: u64) {
         let mut buf = Vec::new();
         while self.written < upto {
-            let Some((l, r)) = self.pending.pop_front() else { break };
-            buf.extend_from_slice(&l.to_le_bytes());
-            buf.extend_from_slice(&r.to_le_bytes());
+            let Some(f) = self.pending.pop_front() else { break };
+            for s in &f[..self.channels] {
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
             self.written += 1;
         }
         if let Err(e) = self.out.write_all(&buf) {
@@ -175,19 +196,20 @@ impl Rec {
     }
 }
 
-/// A 16-bit stereo PCM WAV header for `frames` frames.
-fn header(rate: u32, frames: u64) -> Vec<u8> {
-    let data = (frames * 4).min(u32::MAX as u64 - 36) as u32;
+/// A 16-bit PCM WAV header for `frames` frames of `channels` channels.
+fn header(rate: u32, channels: usize, frames: u64) -> Vec<u8> {
+    let block = 2 * channels as u32;
+    let data = (frames * block as u64).min(u32::MAX as u64 - 36) as u32;
     let mut h = Vec::with_capacity(44);
     h.extend_from_slice(b"RIFF");
     h.extend_from_slice(&(36 + data).to_le_bytes());
     h.extend_from_slice(b"WAVEfmt ");
     h.extend_from_slice(&16u32.to_le_bytes());
     h.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    h.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    h.extend_from_slice(&(channels as u16).to_le_bytes());
     h.extend_from_slice(&rate.to_le_bytes());
-    h.extend_from_slice(&(rate * 4).to_le_bytes());
-    h.extend_from_slice(&4u16.to_le_bytes());
+    h.extend_from_slice(&(rate * block).to_le_bytes());
+    h.extend_from_slice(&(block as u16).to_le_bytes());
     h.extend_from_slice(&16u16.to_le_bytes());
     h.extend_from_slice(b"data");
     h.extend_from_slice(&data.to_le_bytes());
@@ -235,7 +257,7 @@ mod tests {
     #[test]
     fn mic_left_reply_right_on_one_timeline() {
         let path = std::env::temp_dir().join(format!("vesper-rec-{}.wav", std::process::id()));
-        let rec = Recorder::create(&path, 1_000, 1_000, Duration::ZERO, Instant::now()).unwrap();
+        let rec = Recorder::create(&path, 1_000, 1_000, Duration::ZERO, Instant::now(), false).unwrap();
         rec.mic(&[100i16; 500].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
         rec.reply(&[200i16; 100].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
         rec.mic(&[100i16; 500].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
@@ -249,10 +271,27 @@ mod tests {
     }
 
     #[test]
+    fn the_split_voices_line_up_with_the_mic_they_came_from() {
+        let path = std::env::temp_dir().join(format!("vesper-voices-{}.wav", std::process::id()));
+        let rec = Recorder::create(&path, 1_000, 1_000, Duration::ZERO, Instant::now(), true).unwrap();
+        rec.mic(&[100i16; 500].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
+        rec.voices(200, &[vec![0.25; 100], vec![0.5; 100], vec![-0.25; 100]]); // mic samples 200..300
+        rec.finish();
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(u16::from_le_bytes([b[22], b[23]]), 5, "five channels");
+        let frames: Vec<Vec<i16>> = b[44..].chunks_exact(10).map(|f| f.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect()).collect();
+        assert_eq!(frames.len(), 500);
+        let start = frames.iter().position(|f| f[0] == 100).unwrap();
+        assert!(frames[start + 200..start + 300].iter().all(|f| f[2] == 8192 && f[3] == 16384 && f[4] == -8192), "each voice in its channel, where its mic audio is");
+        assert!(frames[start..start + 200].iter().all(|f| f[2..] == [0, 0, 0]), "nothing before");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn a_late_mic_starts_where_it_was_heard() {
         let path = std::env::temp_dir().join(format!("vesper-late-{}.wav", std::process::id()));
         let t0 = Instant::now() - Duration::from_millis(300); // the call started 300 ms ago
-        let rec = Recorder::create(&path, 1_000, 1_000, Duration::ZERO, t0).unwrap();
+        let rec = Recorder::create(&path, 1_000, 1_000, Duration::ZERO, t0, false).unwrap();
         rec.mic(&[100i16; 100].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
         rec.finish();
         let (_, frames) = read(&path);
@@ -265,7 +304,7 @@ mod tests {
     #[test]
     fn a_cut_drops_what_was_never_heard() {
         let path = std::env::temp_dir().join(format!("vesper-cut-{}.wav", std::process::id()));
-        let rec = Recorder::create(&path, 1_000, 1_000, Duration::from_millis(400), Instant::now()).unwrap();
+        let rec = Recorder::create(&path, 1_000, 1_000, Duration::from_millis(400), Instant::now(), false).unwrap();
         rec.reply(&[200i16; 300].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
         rec.cut(); // heard only from 400 ms on, which has not come yet
         rec.mic(&[1i16; 800].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());

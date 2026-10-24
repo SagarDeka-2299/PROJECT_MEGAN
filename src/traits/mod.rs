@@ -32,4 +32,4 @@ pub use speech_synth::{audio_tags, tag_guide, LiveSpeech, SineSynth, SpeechSynth
 pub use thinking_engine::{ChatMessage, ChatPrompt, EchoLlm, Role, ThinkingEngine, TokenStream};
 pub use turn_judge::{TurnJudge, TurnVerdict};
 pub use vector_store::{cosine, Hit, MemoryStore, VectorStore};
-pub use voice_activation::{EnergyVad, VoiceActivation};
+pub use voice_activation::{EnergyVad, VoiceActivation, VoiceSplit};

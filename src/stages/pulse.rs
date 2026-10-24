@@ -73,6 +73,9 @@ pub struct PulseIo {
     /// The user's fillers: a short sound over the assistant that matches one
     /// keeps it talking.
     pub fillers: Option<Arc<dyn FillerBank>>,
+    /// Each hop the mic was split into voices: where it starts (samples of
+    /// mic audio heard) and each voice's audio — for the call's recording.
+    pub splits: mpsc::UnboundedSender<(u64, Vec<Vec<f32>>)>,
 }
 
 pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>, stt: Arc<Stt>) {
@@ -157,9 +160,11 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         vec![(chunk, false)]
                     }
                 };
-                if let Some((levels, user, hop)) = vad.take_split() {
+                if let Some(split) = vad.take_split() {
                     let end = heard + pieces.iter().map(|(c, _)| c.len() as u64).sum::<u64>();
-                    ctx.events.emit(SessionEvent::VoicesSplit { levels, user, audio_ms: ms_of(end.saturating_sub(hop as u64)), hop_ms: ms_of(hop as u64) });
+                    let at = end.saturating_sub(split.hop as u64);
+                    ctx.events.emit(SessionEvent::VoicesSplit { levels: split.levels, user: split.user, audio_ms: ms_of(at), hop_ms: ms_of(split.hop as u64) });
+                    let _ = io.splits.send((at, split.voices)); // nobody records: dropped
                 }
                 let other = vad.heard_other();
                 for (chunk, is_speech) in pieces {
@@ -332,7 +337,7 @@ mod tests {
         let ctx = Ctx::new(spec.clone(), Arc::new(Halt::new()), events);
         let (vad_tx, vad_rx) = mpsc::unbounded_channel();
         let (seg_tx, seg_rx) = mpsc::unbounded_channel();
-        let io = PulseIo { vad_rx: shared(vad_rx), seg_tx, unsent: Arc::new(watch::channel(false).0), fillers: None };
+        let io = PulseIo { vad_rx: shared(vad_rx), seg_tx, unsent: Arc::new(watch::channel(false).0), fillers: None, splits: mpsc::unbounded_channel().0 };
         let vad = Arc::new(Vad::new(Arc::new(EnergyVad::default())));
         (ctx, vad_tx, seg_rx, io, vad)
     }

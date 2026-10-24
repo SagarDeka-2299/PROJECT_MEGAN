@@ -121,10 +121,19 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
     let t0 = std::time::Instant::now();
     let observer = Observer::spawn_at(io.events_rx, t0);
     let recorder = recording.and_then(|path| {
-        Recorder::create(&path, rates.0, rates.1, heard_after, t0).map_err(|e| tracing::warn!(target: "vesperd", "call not recorded: {e:#}")).ok()
+        let voices = factory::gate(cfg).is_some_and(|g| g.split); // room for the splitter's voices
+        Recorder::create(&path, rates.0, rates.1, heard_after, t0, voices).map_err(|e| tracing::warn!(target: "vesperd", "call not recorded: {e:#}")).ok()
     });
     let (input_tx, output_rx) = match &recorder {
-        Some(r) => recorder::tap(r.clone(), io.input_tx, io.output_rx, capacity),
+        Some(r) => {
+            let (rec, mut splits) = (r.clone(), io.splits_rx);
+            tokio::spawn(async move {
+                while let Some((at, voices)) = splits.recv().await {
+                    rec.voices(at, &voices);
+                }
+            });
+            recorder::tap(r.clone(), io.input_tx, io.output_rx, capacity)
+        }
         None => (io.input_tx, io.output_rx),
     };
     let audio = match source {

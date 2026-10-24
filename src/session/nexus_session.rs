@@ -80,6 +80,10 @@ pub struct SessionIo {
     pub events_rx: SessionEventRx,
     /// For external agents: interrupt, or insert events, speech and sound.
     pub director: Director,
+    /// Each hop the mic was split into voices: where it starts (samples of mic
+    /// audio, at the input rate) and each voice's audio. For a recording;
+    /// nothing waits on it.
+    pub splits_rx: mpsc::UnboundedReceiver<(u64, Vec<Vec<f32>>)>,
 }
 
 /// A running voice conversation. Dropping it shuts everything down.
@@ -106,7 +110,7 @@ impl NexusSession {
         let ctx = Ctx::new(spec, halt.clone(), events.clone());
         context.attach(events.clone());
 
-        let (bus, output_rx) = Bus::new(&ctx, backends, context);
+        let (bus, output_rx, splits_rx) = Bus::new(&ctx, backends, context);
         let prewarm = {
             // Voice the judge's fillers now, so the phrase cache plays them
             // instantly — and the trouble phrases, so they play even when the
@@ -129,7 +133,7 @@ impl NexusSession {
             }
         };
         let director = Director::new(bus.insert_tx.clone(), halt.clone(), events.clone(), bus.cache.clone());
-        let io = SessionIo { input_tx: bus.input_tx.clone(), output_rx, events_rx, director };
+        let io = SessionIo { input_tx: bus.input_tx.clone(), output_rx, events_rx, director, splits_rx };
 
         // The LLM's prompt cache, warmed before the first turn and again
         // whenever the history changes (a turn settled, a compaction done),
@@ -195,6 +199,7 @@ struct Bus {
     audio_tx: PipeTx<Segment>,
     audio_rx: Shared<PipeRx<Segment>>,
     output_tx: mpsc::Sender<Vec<u8>>,
+    splits_tx: mpsc::UnboundedSender<(u64, Vec<Vec<f32>>)>,
     insert_tx: mpsc::Sender<Insert>,
     insert_rx: Shared<mpsc::Receiver<Insert>>,
     phrase_tx: mpsc::Sender<String>,
@@ -211,13 +216,14 @@ struct Bus {
 
 impl Bus {
     /// The bus plus the consumer's speaker-PCM receiver.
-    fn new(ctx: &Ctx, backends: Backends, context: ContextEngine) -> (Self, mpsc::Receiver<Vec<u8>>) {
+    fn new(ctx: &Ctx, backends: Backends, context: ContextEngine) -> (Self, mpsc::Receiver<Vec<u8>>, mpsc::UnboundedReceiver<(u64, Vec<Vec<f32>>)>) {
         let (spec, events) = (&ctx.spec, &ctx.events);
         let tts = Arc::new(Tts::new(backends.tts, spec, events.clone()));
         // The input path (mic → frame → VAD → ASR) is unbounded end to end:
         // no stage ever waits on the next, as with asyncio queues.
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (output_tx, output_rx) = mpsc::channel(spec.output_queue_capacity);
+        let (splits_tx, splits_rx) = mpsc::unbounded_channel();
         let (vad_tx, vad_rx) = mpsc::unbounded_channel();
         let (seg_tx, seg_rx) = mpsc::unbounded_channel();
         // The text queue: the turn playing, an event's reply generated behind
@@ -251,6 +257,7 @@ impl Bus {
             audio_tx,
             audio_rx: shared(audio_rx),
             output_tx,
+            splits_tx,
             insert_tx,
             insert_rx: shared(insert_rx),
             phrase_tx,
@@ -263,11 +270,11 @@ impl Bus {
             brain: Arc::new(Notify::new()),
             ctx: ctx.clone(),
         };
-        (bus, output_rx)
+        (bus, output_rx, splits_rx)
     }
 
     fn pulse(&self) -> PulseIo {
-        PulseIo { vad_rx: self.vad_rx.clone(), seg_tx: self.seg_tx.clone(), unsent: self.unsent.clone(), fillers: self.fillers.clone() }
+        PulseIo { vad_rx: self.vad_rx.clone(), seg_tx: self.seg_tx.clone(), unsent: self.unsent.clone(), fillers: self.fillers.clone(), splits: self.splits_tx.clone() }
     }
 
     fn scribe(&self) -> ScribeIo {

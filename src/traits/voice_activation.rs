@@ -34,10 +34,8 @@ pub trait VoiceActivation: Send + Sync + 'static {
         Ok(vec![(chunk.to_vec(), self.is_speech(chunk).await?)])
     }
 
-    /// The voices the last [`Self::filter`] split the mic into, if it did:
-    /// each voice's level, which is the user's, and the hop's length in
-    /// samples (the newest audio `filter` returned); taken once.
-    fn take_split(&self) -> Option<(Vec<f32>, Option<usize>, usize)> {
+    /// The voices the last [`Self::filter`] split the mic into, if it did; taken once.
+    fn take_split(&self) -> Option<VoiceSplit> {
         None
     }
 
@@ -46,6 +44,19 @@ pub trait VoiceActivation: Send + Sync + 'static {
     fn heard_other(&self) -> bool {
         false
     }
+}
+
+/// One hop of the mic split into voices (see [`VoiceActivation::take_split`]).
+#[derive(Debug, Clone, Default)]
+pub struct VoiceSplit {
+    /// Each voice's level over the hop.
+    pub levels: Vec<f32>,
+    /// Which voice is the user's (`None`: none of them).
+    pub user: Option<usize>,
+    /// The hop's length in samples: the newest audio `filter` returned.
+    pub hop: usize,
+    /// Each voice's audio over the hop.
+    pub voices: Vec<Vec<f32>>,
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────
