@@ -1806,7 +1806,7 @@ async function loadCalls() {
   calls = d.calls || []; lat.total = d.latency;
   if (view !== 'live') drawLat();
   drawCalls();
-  if (tab === 'history' && (view === 'none' || !calls.some((c) => c.id === view))) show(calls[0] ? calls[0].id : 'none');
+  if (tab === 'history' && (view === 'none' || !calls.some((c) => c.id === view))) show(pickCall());
   renderMods();
 }
 // Without timed turns: the providers' averages (ASR, LLM first token, first
@@ -1822,7 +1822,7 @@ function drawLat() {
   else { drawLatency(averages(past.latency), []); $('latAside').textContent = 'turns not timed in this call · provider averages'; }
 }
 async function show(id) {
-  view = id;
+  view = id; remember();
   if (id === 'none') { // History, with no saved call yet
     past = null; pastTl = null; callPlayer.hide(); evReset(null); drawLat();
     convo.innerHTML = '<div class="empty"><div class="big">No saved calls yet</div>A call is kept here once it ends.</div>';
@@ -1899,8 +1899,9 @@ function setTab(t) {
   if (t === 'live') { if (['pipe', 'usage', 'lat'].includes(document.querySelector('[data-cview].on').dataset.cview)) setCview('chat'); $('page-live').append($('convoCard')); $('pipeCard').append($('tlView')); show('live'); }
   if (t === 'history') {
     $('page-history').append($('convoCard')); $('histPipe').append($('tlView')); $('histUsage').append($('usage')); $('histLat').append($('latBody'));
-    show(calls.some((c) => c.id === view) ? view : calls[0] ? calls[0].id : 'none'); loadCalls();
+    show(calls.some((c) => c.id === view) ? view : pickCall()); loadCalls();
   }
+  remember();
 }
 document.querySelectorAll('.tab').forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
 // Arrow keys move between the pages (the tablist pattern).
@@ -1921,7 +1922,31 @@ function setCview(v) {
   for (const [k, id] of Object.entries(CPANES)) $(id).hidden = k !== v;
   $('convoAside').hidden = v !== 'chat'; $('evTools').hidden = v !== 'events'; $('zoomTools').hidden = v !== 'pipe';
   if (v === 'events') ringEvent(callPlayer.audio.currentTime * 1000, true);
+  remember();
 }
+// Where you are (page, saved call, card tab) lives in the address — #history/<call>/pipe —
+// so a reload opens the same place. A call running on this browser asks before it goes.
+let wanted = null; // the saved call the address named, until the list has it
+function pickCall() {
+  const id = wanted && calls.some((c) => c.id === wanted) ? wanted : calls[0] ? calls[0].id : 'none';
+  if (calls.length) wanted = null;
+  return id;
+}
+function remember() {
+  const cv = document.querySelector('[data-cview].on')?.dataset.cview || 'chat';
+  const parts = [tab, ...(tab === 'history' && view !== 'live' && view !== 'none' ? [view] : []), ...((tab === 'live' || tab === 'history') && cv !== 'chat' ? [cv] : [])];
+  const hash = '#' + parts.join('/');
+  if (location.hash !== hash) history.replaceState(null, '', hash);
+}
+function restore() {
+  const [t, ...rest] = decodeURIComponent(location.hash.slice(1)).split('/');
+  if (!PAGES.includes(t)) return;
+  const cv = rest.find((x) => x in CPANES), id = rest.find((x) => !(x in CPANES));
+  if (t === 'history' && id) wanted = id;
+  setTab(t);
+  if (cv && (t === 'history' || !['pipe', 'usage', 'lat'].includes(cv))) setCview(cv);
+}
+window.addEventListener('beforeunload', (e) => { if (inCall && audio) { e.preventDefault(); e.returnValue = ''; } });
 document.querySelectorAll('[data-cview]').forEach((b) => (b.onclick = () => setCview(b.dataset.cview)));
 
 // Voices: the people VESPER hears, and VESPER's own voices.
@@ -2136,6 +2161,7 @@ function connect(delay = 0) {
 }
 setControl(false);
 drawLat(); renderMods();
+restore();
 connect();
 })();
 </script>
