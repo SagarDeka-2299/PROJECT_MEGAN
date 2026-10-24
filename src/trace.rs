@@ -24,6 +24,8 @@ pub enum Task {
     /// System 1: turn judge / answer checks.
     Judge,
     Embed,
+    /// A prompt-cache warm-up for the LLM (`max_tokens` 1; nobody reads it).
+    Warm,
 }
 
 impl Task {
@@ -34,6 +36,7 @@ impl Task {
             Task::Tts => "tts",
             Task::Judge => "judge",
             Task::Embed => "embed",
+            Task::Warm => "llm_warm",
         }
     }
 }

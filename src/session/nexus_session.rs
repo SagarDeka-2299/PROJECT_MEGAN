@@ -131,6 +131,12 @@ impl NexusSession {
         let director = Director::new(bus.insert_tx.clone(), halt.clone(), events.clone(), bus.cache.clone());
         let io = SessionIo { input_tx: bus.input_tx.clone(), output_rx, events_rx, director };
 
+        // The LLM's prompt cache, warmed before the first turn and again
+        // whenever the history changes (a turn settled, a compaction done),
+        // as soon as the LLM is free.
+        let llm = bus.llm.clone();
+        bus.context.on_change(Arc::new(move |prompt| llm.warm_when_free(prompt)));
+
         // Each closure builds a fresh stage from the bus, so restarts reuse its queues.
         let stages = vec![
             stage(&bus, "frame", |b, _| Box::pin(frame_loop(b.ctx.clone(), b.input_rx.clone(), b.vad_tx.clone()))),

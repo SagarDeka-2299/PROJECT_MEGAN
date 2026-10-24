@@ -78,6 +78,13 @@ pub trait ThinkingEngine: Send + Sync + 'static {
     /// status). Mark retry-safe failures with [`crate::error::transient`].
     /// Dropping the returned stream must cancel the generation.
     async fn generate(&self, prompt: &ChatPrompt) -> anyhow::Result<TokenStream>;
+
+    /// Get `prompt` (a prefix of the next request) into the provider's
+    /// prompt cache ahead of time, so the real request's first token comes
+    /// sooner. Best effort; a provider without a prompt cache does nothing.
+    async fn warm(&self, _prompt: &ChatPrompt) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────

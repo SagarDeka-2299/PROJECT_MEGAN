@@ -19,12 +19,12 @@
 //!   retried or failed-over sentence can never be heard twice.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::config::Spec;
 use crate::error::{is_transient, transient};
@@ -371,6 +371,23 @@ impl Tts {
 pub struct Llm {
     chain: Chain<dyn ThinkingEngine>,
     policy: CallPolicy,
+    /// Replies being generated now, and a wake-up when that drops to none.
+    busy: Arc<AtomicUsize>,
+    idle: Arc<Notify>,
+    /// The prompt to warm next (the latest wins) and whether a warm-up task runs.
+    pending: Arc<Mutex<Option<ChatPrompt>>>,
+    warming: Arc<AtomicBool>,
+}
+
+/// Counts a reply as generating until its stream is dropped.
+struct Generating(Arc<AtomicUsize>, Arc<Notify>);
+
+impl Drop for Generating {
+    fn drop(&mut self) {
+        if self.0.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.1.notify_one();
+        }
+    }
 }
 
 impl Llm {
@@ -378,10 +395,48 @@ impl Llm {
         Self {
             chain: Chain::new("llm", providers, Spec::ms(spec.provider_cooldown_ms), events),
             policy: policy(spec),
+            busy: Arc::default(),
+            idle: Arc::default(),
+            pending: Arc::default(),
+            warming: Arc::default(),
         }
     }
 
+    /// Warm the primary provider's prompt cache with `prompt` (the start of
+    /// the next request) as soon as no reply is generating; a newer prompt
+    /// replaces one still waiting.
+    pub fn warm_when_free(&self, prompt: ChatPrompt) {
+        *self.pending.lock().unwrap_or_else(|p| p.into_inner()) = Some(prompt);
+        if self.warming.swap(true, Ordering::SeqCst) {
+            return; // the running warm-up task takes it
+        }
+        let Some(provider) = self.chain.providers.first().cloned() else { return };
+        let (busy, idle, pending, warming) = (self.busy.clone(), self.idle.clone(), self.pending.clone(), self.warming.clone());
+        tokio::spawn(async move {
+            loop {
+                while busy.load(Ordering::SeqCst) > 0 {
+                    idle.notified().await;
+                }
+                let Some(prompt) = pending.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+                    warming.store(false, Ordering::SeqCst);
+                    // A prompt set as this was ending: carry on with it (once).
+                    if pending.lock().unwrap_or_else(|p| p.into_inner()).is_some() && !warming.swap(true, Ordering::SeqCst) {
+                        continue;
+                    }
+                    break;
+                };
+                let started = Instant::now();
+                match provider.warm(&prompt).await {
+                    Ok(()) => tracing::info!(target: "llm", turns = prompt.messages.len(), ms = started.elapsed().as_millis() as u64, "🔥 prompt cache warmed"),
+                    Err(e) => tracing::warn!(target: "llm", "prompt cache warm-up failed: {e:#}"),
+                }
+            }
+        });
+    }
+
     pub async fn generate(&self, prompt: &ChatPrompt) -> anyhow::Result<TokenStream> {
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        let generating = Generating(self.busy.clone(), self.idle.clone()); // until the stream is dropped
         let (first, rest) = self
             .chain
             .call(|_, p| async move {
@@ -399,7 +454,10 @@ impl Llm {
                 .await
             })
             .await?;
-        Ok(Box::pin(futures::stream::iter(first.map(Ok)).chain(rest)))
+        Ok(Box::pin(futures::stream::iter(first.map(Ok)).chain(rest).map(move |item| {
+            let _ = &generating;
+            item
+        })))
     }
 }
 
