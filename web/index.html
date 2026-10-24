@@ -292,13 +292,15 @@ header .btn { height: 34px; }
 .callplayer { margin-bottom: 8px; }
 .callplayer canvas { height: 56px; }
 .callplayer.five canvas { height: 118px; }
-.tracks { flex-wrap: wrap; gap: 8px; }
-.tracks button { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px 4px 8px; border: 1px solid var(--hairline); border-radius: 999px; background: transparent; color: var(--ink-2); font: 500 12px/1 var(--sans); cursor: pointer; }
-.tracks button:hover { background: var(--canvas-soft); }
-.tracks button svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.tracks button i { width: 8px; height: 8px; border-radius: 50%; margin: 0; }
-.tracks button.off { color: var(--muted-soft); }
-.tracks button.off i { opacity: 0.35; }
+.callplayer { position: relative; padding-bottom: 22px; }
+.callplayer .time { position: absolute; right: 14px; bottom: 6px; min-width: 0; font-size: 11px; }
+/* one ear per lane, beside it: the column spans the canvas, a button per lane */
+.callplayer .ears { flex: none; display: flex; flex-direction: column; gap: 6px; height: 56px; } /* the lanes' heights and gaps */
+.callplayer.five .ears { height: 118px; gap: 4px; }
+.callplayer .ears button { flex: 1; width: 24px; min-height: 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--hue); display: grid; place-items: center; cursor: pointer; }
+.callplayer .ears button:hover { background: var(--canvas-soft); }
+.callplayer .ears button svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.callplayer .ears button.off { color: var(--muted-soft); }
 .lanekey { display: flex; gap: 16px; margin: 0 0 14px 4px; font: 500 12px/1 var(--sans); color: var(--muted); }
 .lanekey i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
 .lanekey .you { background: var(--you); }
@@ -483,7 +485,6 @@ header .btn { height: 34px; }
       <p class="eyebrow"><span class="segs" role="tablist" aria-label="Conversation view"><button class="seg on" role="tab" data-cview="chat" aria-selected="true">Conversation</button><button class="seg" role="tab" data-cview="events" aria-selected="false">Events</button><button class="seg histonly" role="tab" data-cview="pipe" aria-selected="false">Pipeline</button><button class="seg histonly" role="tab" data-cview="usage" aria-selected="false">Usage</button><button class="seg histonly" role="tab" data-cview="lat" aria-selected="false">Latency</button></span>
         <span class="aside"><span class="note" id="convoAside"></span><span class="evtools" id="evTools" hidden><span class="note" id="evCount">0 events</span><button class="seg" id="evAll" title="also show mic levels, tokens and other per-frame changes">every frame</button></span><span class="evtools" id="zoomTools" hidden><span class="note">pinch or ctrl+scroll to zoom · drag to move · click to jump</span><button class="seg" id="zoomOut" aria-label="Zoom out">−</button><span class="note" id="zoomLvl">1×</span><button class="seg" id="zoomIn" aria-label="Zoom in">+</button><button class="seg" id="zoomFit">Fit</button></span></span></p>
       <div class="player callplayer" id="callPlayer" hidden></div>
-      <div class="lanekey tracks" id="callKey" hidden></div>
       <div class="convo" id="convo"><div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div></div>
       <div class="log" id="log" aria-label="events of the conversation" hidden></div>
       <div class="cpane" id="histPipe" hidden></div>
@@ -1491,19 +1492,21 @@ class Wave {
 const EAR = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 9a5.5 5.5 0 1 1 11 0c0 2.4-1.3 3.4-2.5 4.4-1 .8-1.4 1.5-1.4 2.8A2.8 2.8 0 0 1 8.4 18"/><path d="M9.8 9.3a2.2 2.2 0 0 1 4.4 0c0 1.1-.7 1.6-1.4 2.1"/></svg>';
 const EAR_OFF = EAR.replace('</svg>', '<path d="M4 4l16 16"/></svg>');
 // The recording's tracks, in the order they are shown: channel, name, colour.
+// The split voices start silenced: what came in and VESPER play.
+const QUIET_TRACKS = [2, 3, 4];
 const TRACKS = [[0, 'You (mic)', '--you'], [2, 'Voice 1', '--lavender'], [3, 'Voice 2', '--mint'], [4, 'Voice 3', '--rose'], [1, 'VESPER', '--vesper']];
 class CallPlayer {
   constructor(el, onTime) {
     this.el = el; this.onTime = onTime; this.peaks = null; this.url = null;
-    el.innerHTML = `<button class="play" aria-label="Play the call" disabled>${ICON_PLAY}</button><canvas></canvas><span class="time">0:00</span>`;
-    [this.btn, this.canvas, this.time] = el.children;
-    this.audio = new Audio(); this.muted = new Set(); this.tracks = [];
+    el.innerHTML = `<button class="play" aria-label="Play the call" disabled>${ICON_PLAY}</button><div class="ears" role="group" aria-label="Hear or silence each track"></div><canvas></canvas><span class="time">0:00</span>`;
+    [this.btn, this.ears, this.canvas, this.time] = el.children;
+    this.audio = new Audio(); this.muted = new Set(QUIET_TRACKS); this.tracks = [];
     this.audio.onended = () => { this.set(false); this.tick(); };
     this.btn.onclick = () => (this.audio.paused ? this.play() : (this.audio.pause(), this.set(false)));
     this.canvas.onclick = (e) => { const r = this.canvas.getBoundingClientRect(); this.seek(((e.clientX - r.left) / r.width) * (this.duration || 0)); };
     new ResizeObserver(() => this.draw()).observe(this.canvas);
   }
-  hide() { this.audio.pause(); this.set(false); this.el.hidden = $('callKey').hidden = true; this.peaks = null; this.url = null; this.heard = null; }
+  hide() { this.audio.pause(); this.set(false); this.el.hidden = true; this.peaks = null; this.url = null; this.heard = null; }
   // Each track through its own gain, so any can be heard or silenced (built on the first play: it needs a user's click).
   graph() {
     if (this.gains) return;
@@ -1513,10 +1516,10 @@ class CallPlayer {
     this.mute();
   }
   mute() { if (this.gains) this.gains.forEach((g, ch) => (g.gain.value = this.muted.has(ch) ? 0 : 1)); }
-  // The ear toggles: one per track the recording has.
+  // The ear toggles, one beside each track's lane (in the lane's colour; its name on hover).
   keys() {
-    const key = $('callKey');
-    key.innerHTML = this.tracks.map(([ch, name, hue]) => `<button type="button" data-ch="${ch}" aria-pressed="${!this.muted.has(ch)}" class="${this.muted.has(ch) ? 'off' : ''}" title="${this.muted.has(ch) ? 'Hear' : 'Silence'} ${name}">${this.muted.has(ch) ? EAR_OFF : EAR}<i style="background:var(${hue})"></i>${name}</button>`).join('');
+    const key = this.ears;
+    key.innerHTML = this.tracks.map(([ch, name, hue]) => `<button type="button" data-ch="${ch}" aria-pressed="${!this.muted.has(ch)}" aria-label="${name}" class="${this.muted.has(ch) ? 'off' : ''}" style="--hue:var(${hue})" title="${this.muted.has(ch) ? 'Hear' : 'Silence'} ${name}">${this.muted.has(ch) ? EAR_OFF : EAR}</button>`).join('');
     key.onclick = (e) => {
       const b = e.target.closest('[data-ch]'); if (!b) return;
       const ch = +b.dataset.ch; this.muted.has(ch) ? this.muted.delete(ch) : this.muted.add(ch);
@@ -1536,6 +1539,7 @@ class CallPlayer {
       const n = 480, lane = (x) => { const step = Math.max(1, Math.floor(x.length / n)); return Array.from({ length: n }, (_, i) => { let m = 0; for (let j = i * step, e = Math.min(x.length, j + step); j < e; j++) m = Math.max(m, Math.abs(x[j])); return m; }); };
       // The tracks this recording has (older calls: the mic and VESPER only).
       this.tracks = TRACKS.filter(([ch]) => ch < buf.numberOfChannels);
+      this.muted = new Set(QUIET_TRACKS); this.mute(); // by default: what came in, and VESPER
       const raw = this.tracks.map(([ch]) => lane(buf.getChannelData(ch)));
       this.heard = buf.numberOfChannels > 1 ? heardRuns(buf.getChannelData(1), buf.sampleRate) : null;
       const top = Math.max(...raw.flat(), 1e-4);
@@ -1544,7 +1548,7 @@ class CallPlayer {
       if (this.audio.src) URL.revokeObjectURL(this.audio.src);
       this.audio.src = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
       this.duration = buf.duration; this.btn.disabled = false;
-      this.el.hidden = $('callKey').hidden = false; this.tick();
+      this.el.hidden = false; this.tick();
     } catch { /* no recording for this call */ }
   }
   set(on) { this.btn.innerHTML = on ? ICON_PAUSE : ICON_PLAY; this.btn.setAttribute('aria-label', on ? 'Pause the call' : 'Play the call'); }
