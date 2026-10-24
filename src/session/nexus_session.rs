@@ -204,6 +204,8 @@ struct Bus {
     // Signals.
     unsent: Arc<watch::Sender<bool>>,
     slot: QuerySlot,
+    /// The query in the slot is unfinished: the LLM asks the user to go on.
+    unfinished: Arc<std::sync::atomic::AtomicBool>,
     brain: Arc<Notify>,
 }
 
@@ -257,6 +259,7 @@ impl Bus {
             aside_rx: shared(aside_rx),
             unsent: Arc::new(watch::Sender::new(false)),
             slot: QuerySlot::default(),
+            unfinished: Arc::default(),
             brain: Arc::new(Notify::new()),
             ctx: ctx.clone(),
         };
@@ -271,6 +274,7 @@ impl Bus {
         ScribeIo {
             seg_rx: self.seg_rx.clone(),
             slot: self.slot.clone(),
+            unfinished: self.unfinished.clone(),
             unsent: self.unsent.subscribe(),
             brain: self.brain.clone(),
             phrases: self.phrase_tx.clone(),
@@ -285,6 +289,7 @@ impl Bus {
         OracleIo {
             brain: self.brain.clone(),
             slot: self.slot.clone(),
+            unfinished: self.unfinished.clone(),
             turn_tx: self.turn_tx.clone(),
             inserts: self.insert_rx.clone(),
             phrases: self.phrase_rx.clone(),

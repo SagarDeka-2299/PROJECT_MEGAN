@@ -26,6 +26,9 @@ pub enum GatePath {
     Slow,
     /// The turn judge ruled the turn complete.
     Fast,
+    /// Not complete, but the user went quiet after the filler: the LLM asks
+    /// them to go on (it does not answer the half question).
+    Unfinished,
 }
 
 impl GatePath {
@@ -33,6 +36,7 @@ impl GatePath {
         match self {
             GatePath::Slow => "slow",
             GatePath::Fast => "fast",
+            GatePath::Unfinished => "unfinished",
         }
     }
 }
@@ -338,7 +342,7 @@ mod tests {
     async fn telemetry_is_shed_but_lifecycle_kept_under_backpressure() {
         let (ev, mut rx) = Events::channel(64);
         for _ in 0..200 {
-            ev.emit(SessionEvent::VadFrame { is_speech: false, rms: 0.0, audio_ms: 0 });
+            ev.emit(SessionEvent::VadFrame { is_speech: false, other: false, rms: 0.0, audio_ms: 0 });
         }
         ev.emit(SessionEvent::BargeIn);
         drop(ev);

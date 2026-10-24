@@ -267,9 +267,9 @@ fn judged(words: &'static str, s: Spec) -> Rig {
 }
 
 #[tokio::test]
-async fn a_complete_ruling_ends_the_turn_before_the_silence_timeout() {
-    // The silence timer alone would wait 3 s; the judge rules after the short pause.
-    let mut rig = judged("I am done", Spec { silence_timeout_ms: 3_000, pause_flush_ms: 150, ..spec() });
+async fn a_complete_ruling_once_the_silence_timer_runs_out_ends_the_turn() {
+    // The judge rules once the timer has run out (and the words are transcribed).
+    let mut rig = judged("I am done", Spec { silence_timeout_ms: 300, pause_flush_ms: 150, ..spec() });
     say(&rig.io, 300).await;
     let started = Instant::now();
     let mut fired = None;
@@ -284,17 +284,19 @@ async fn a_complete_ruling_ends_the_turn_before_the_silence_timeout() {
 }
 
 #[tokio::test]
-async fn an_incomplete_ruling_plays_the_filler_and_waits_for_more_words() {
-    let mut rig = judged("I want to", Spec { silence_timeout_ms: 1_000, pause_flush_ms: 150, ..spec() });
+async fn an_unfinished_turn_gets_its_filler_then_the_llm_asks_to_go_on() {
+    let mut rig = judged("I want to", Spec { silence_timeout_ms: 300, pause_flush_ms: 150, nudge_after_ms: 600, ..spec() });
     say(&rig.io, 300).await;
     let items = timeline(&mut rig, Duration::from_millis(3_000)).await;
-    assert!(items.iter().any(|i| matches!(i, Item::Audio(_))), "the filler never played");
-    assert!(pos(&items, |e| matches!(e, SessionEvent::GateFired { .. })).is_none(), "the silence alone must not end an unfinished turn");
+    let filler = pos(&items, |e| matches!(e, SessionEvent::PhraseSaid { .. })).expect("the filler was never said");
+    let ended = pos(&items, |e| matches!(e, SessionEvent::GateFired { .. })).expect("the dead air never ended the turn");
+    assert!(filler < ended, "the filler comes first");
+    assert!(matches!(items[ended], Item::Event(SessionEvent::GateFired { path: vesper::GatePath::Unfinished })), "ended as unfinished, never answered as complete");
     rig.session.decommission().await;
 }
 
 #[tokio::test]
-async fn the_user_cuts_a_filler_like_any_speech() {
+async fn a_filler_plays_to_its_end_over_the_user() {
     let mut rig = start_with(
         Backends {
             vad: Arc::new(EnergyVad::default()),
@@ -319,7 +321,7 @@ async fn the_user_cuts_a_filler_like_any_speech() {
     assert!(playing, "the filler never played");
     say(&rig.io, 300).await;
     let items = timeline(&mut rig, Duration::from_millis(1_500)).await;
-    assert!(pos(&items, |e| matches!(e, SessionEvent::PlaybackHeld | SessionEvent::BargeIn)).is_some(), "talking over the filler must pause or cut it");
+    assert!(pos(&items, |e| matches!(e, SessionEvent::PlaybackHeld | SessionEvent::BargeIn)).is_none(), "talking over the filler neither pauses nor cuts it");
     rig.session.decommission().await;
 }
 

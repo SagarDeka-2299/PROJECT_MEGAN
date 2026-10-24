@@ -223,7 +223,7 @@ module = "Turn detector"
 role = "fault"
 
 ["event.gate_fired"]
-text = "Your turn ended — decided by {{ 'the turn detector' if data.path == 'fast' else 'the silence timer' }}"
+text = "{% if data.path == 'unfinished' %}You went quiet mid-thought after the filler — the LLM asks you to go on{% else %}Your turn ended — decided by {{ 'the turn detector' if data.path == 'fast' else 'the silence timer' }}{% endif %}"
 module = "Turn detector"
 role = "decision"
 

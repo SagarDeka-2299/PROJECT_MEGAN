@@ -5,20 +5,19 @@
 //! single-slot user query (`Queue(maxsize=1)`): while the Oracle has not taken
 //! the query yet, new segments append to it; once taken, a new query starts.
 //!
-//! The turn ends — and the brain is woken — on **either** of two triggers
-//! (no AND gate):
+//! The turn ends — and the brain is woken — once the **silence timeout** has
+//! run out (Pulse marks the last segment `end_of_turn`; being FIFO, every
+//! earlier segment is transcribed by then, so the STT is free):
 //!
-//! - **silence timeout** (slow path) — Pulse marks the last segment
-//!   `end_of_turn`; being FIFO, every earlier segment is transcribed by then.
-//!   With a judge armed the timeout does not end the turn by itself: it waits
-//!   for the ruling, and a turn ruled *not complete* waits for more words (its
-//!   filler plays) — however long that takes;
-//! - **turn judge** (fast path) — after each transcript the judge (system 1)
-//!   rules on the whole query so far, reading the conversation from the
+//! - **turn judge armed** (fast path) — only then does the judge (system 1)
+//!   rule, once, on the whole query, reading the conversation from the
 //!   context engine. *Complete* → the brain starts now. *Not complete* → its
 //!   filler phrase (if any) goes to the Oracle, which says it as a turn of
 //!   its own — the user cuts it like any speech; the TTS phrase cache plays a
-//!   repeat without a synthesis call.
+//!   repeat without a synthesis call — and the turn waits for more words
+//!   (judged again at their timeout), however long that takes;
+//! - **no judge**, a query too short to judge, or the judge failing (slow
+//!   path) — the timeout ends the turn by itself.
 //!
 //! A ruling counts only if nothing newer was said meanwhile — a stale verdict
 //! must never end a turn the user is still adding to.
@@ -56,6 +55,8 @@ pub type OnAir = Arc<Mutex<Option<Arc<Ledger>>>>;
 pub struct ScribeIo {
     pub seg_rx: Shared<mpsc::UnboundedReceiver<Speech>>,
     pub slot: QuerySlot,
+    /// Set with the end of an unfinished turn: the LLM asks the user to go on.
+    pub unfinished: Arc<std::sync::atomic::AtomicBool>,
     /// Pulse: the user said more than ASR has been sent.
     pub unsent: watch::Receiver<bool>,
     /// Wakes the Oracle: the turn is over.
@@ -94,17 +95,19 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
     };
 
     // With the judge armed, the silence timeout only *asks* for its ruling:
-    // complete → answer; not complete → a filler, then wait for more words
-    // (quiet for `nudge_after_ms` → the nudge it picked); words that make no
-    // sense → the repair it picked ("Sorry?"), once in a row, and
-    // the words are dropped.
+    // complete → answer; not complete → the filler it picked, at once (it
+    // cannot be cut), then wait for more words — dead air for `nudge_after_ms`
+    // after the filler and the LLM asks the user to go on (it never answers
+    // half a question); words that make no sense → the repair it picked
+    // ("Sorry?"), once in a row, and the words are dropped.
     let mut ruled: Option<(String, TurnVerdict)> = None; // the last ruling, on this query
     let mut ended = false; // the silence timeout passed for the pending query
     let mut filled: Option<String> = None; // the query that already got its filler
+    // When the dead air is checked; `after_filler`: the filler may still be
+    // playing (the dead air counts from its end).
     let mut nudge_at: Option<tokio::time::Instant> = None;
-    // A backchannel waiting for more quiet: (when, phrase, the query it is for).
-    let mut filler_at: Option<(tokio::time::Instant, String, String)> = None;
-    let filler_after = std::time::Duration::from_millis(spec.filler_after_ms);
+    let mut after_filler = false;
+    let go_on_after = std::time::Duration::from_millis(spec.nudge_after_ms);
     // A repair was just asked: the next unclear words go to the LLM anyway
     // (the STT may simply keep mishearing them).
     let mut asked_again = false;
@@ -136,33 +139,35 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
                 Err(_) => hearing = None, // the provider is gone
             },
 
-            _ = tokio::time::sleep_until(filler_at.as_ref().map_or_else(tokio::time::Instant::now, |f| f.0)), if filler_at.is_some() => {
-                let Some((_, phrase, query)) = filler_at.take() else { continue };
-                if *io.unsent.borrow() || !seg_rx.is_empty() || !slot_is(&query) || filled.as_deref() == Some(&query) {
-                    continue; // they went on, or the turn is over
-                }
-                filler(&io.phrases, phrase);
-                filled = Some(query);
-            }
-
             _ = tokio::time::sleep_until(nudge_at.unwrap_or_else(tokio::time::Instant::now)), if nudge_at.is_some() => {
                 nudge_at = None;
                 if *io.unsent.borrow() || !seg_rx.is_empty() || pending().is_none() {
+                    after_filler = false;
                     continue; // they went on, or the turn is over
                 }
-                let nudge = ruled.as_ref().filter(|(q, _)| slot_is(q)).and_then(|(_, v)| v.nudge.clone());
-                if let Some(p) = nudge {
-                    info!(target: "scribe", phrase = %p, "👋 unfinished turn went quiet — nudging");
-                    filler(&io.phrases, p);
+                if after_filler {
+                    // The dead air counts from the filler's end.
+                    if ctx.halt.is_turn_active() {
+                        nudge_at = Some(tokio::time::Instant::now() + FILLER_POLL);
+                    } else {
+                        after_filler = false;
+                        nudge_at = Some(tokio::time::Instant::now() + go_on_after);
+                    }
+                    continue;
                 }
+                info!(target: "scribe", "🤐 unfinished turn went quiet — the LLM asks them to go on");
+                io.unfinished.store(true, std::sync::atomic::Ordering::SeqCst);
+                ended = false;
+                fire(GatePath::Unfinished);
             }
 
             Some(done) = judging.join_next() => match done {
                 Ok((query, Ok(verdict))) => {
                     if !slot_is(&query) {
-                        // Stale: the user said more (a newer ruling is on its way) or
-                        // the query changed under it (a false start's query came back).
-                        if judging.is_empty() {
+                        // Stale: the user said more, or the query changed under it (a
+                        // false start's query came back): judged again if the silence
+                        // timer has already run out for it (else at its end).
+                        if judging.is_empty() && ended {
                             if let Some(q) = pending().filter(|q| q.chars().count() >= spec.judge_min_chars) {
                                 judge_now(&mut judging, q);
                             }
@@ -188,10 +193,8 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
                     } else {
                         asked_again = false;
                         info!(target: "scribe", %query, "⏳ system 1: not finished — waiting for more");
-                        if let Some(f) = verdict.filler.filter(|f| quiet && !f.trim().is_empty() && filled.as_deref() != Some(&query)) {
-                            filler_at = Some((tokio::time::Instant::now() + filler_after, f, query));
-                        }
-                        nudge_at = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(spec.nudge_after_ms));
+                        let phrase = verdict.filler.filter(|f| quiet && !f.trim().is_empty() && filled.as_deref() != Some(&query));
+                        wait_for_more(&io, &mut filled, &mut nudge_at, &mut after_filler, &query, phrase, go_on_after);
                     }
                 }
                 Ok((query, Err(e))) => {
@@ -278,16 +281,14 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
                             confirm("words");
                             // New words: earlier rulings are moot.
                             judging.abort_all();
-                            (ended, nudge_at, filler_at) = (false, None, None);
+                            (ended, nudge_at, after_filler) = (false, None, false);
                             let text = text.trim().to_string();
                             info!(target: "scribe", %text, "🗣️→🔤");
                             ctx.events.emit(SessionEvent::UserTranscript(text.clone()));
-                            let (query, new_turn) = merge(&io.slot, text);
+                            // Judged once the silence timer has run out (below), not per segment.
+                            let (_, new_turn) = merge(&io.slot, text);
                             if new_turn {
                                 (ruled, filled) = (None, None);
-                            }
-                            if judge.armed() && query.chars().count() >= spec.judge_min_chars {
-                                judge_now(&mut judging, query);
                             }
                         }
                         Ok(_) => {
@@ -321,11 +322,9 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
                                     fire(GatePath::Slow);
                                 }
                                 Some((q, _)) if *q == query => {
-                                    if filled.as_deref() != Some(&query) && filler_at.is_none() {
-                                        if let Some(f) = judge.fillers().first() {
-                                            filler_at = Some((tokio::time::Instant::now() + filler_after, f.clone(), query));
-                                        }
-                                    }
+                                    // Still not finished: the filler (once), then wait for more.
+                                    let phrase = judge.fillers().first().cloned().filter(|_| filled.as_deref() != Some(&query));
+                                    wait_for_more(&io, &mut filled, &mut nudge_at, &mut after_filler, &query, phrase, go_on_after);
                                 }
                                 // The ruling is on its way (or was cut short by words that turned out empty).
                                 _ if judging.is_empty() => judge_now(&mut judging, query),
@@ -395,6 +394,23 @@ fn learn_filler(io: &ScribeIo, pcm: &[f32], said: &str, phrase: Option<u64>) {
             warn!(target: "scribe", %said, "could not learn the filler: {e:#}");
         }
     });
+}
+
+/// How often a filler still playing is checked (the dead air after it counts from its end).
+const FILLER_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// A turn ruled not finished: say `phrase` (a filler) now — it cannot be cut
+/// — and check for dead air after it (or, without a filler, after `go_on`).
+fn wait_for_more(io: &ScribeIo, filled: &mut Option<String>, nudge_at: &mut Option<tokio::time::Instant>, after_filler: &mut bool, query: &str, phrase: Option<String>, go_on: std::time::Duration) {
+    let now = tokio::time::Instant::now();
+    match phrase {
+        Some(p) => {
+            filler(&io.phrases, p);
+            *filled = Some(query.to_string());
+            (*nudge_at, *after_filler) = (Some(now + 2 * FILLER_POLL), true); // once it has begun playing
+        }
+        None => (*nudge_at, *after_filler) = (Some(now + go_on), false),
+    }
 }
 
 /// The words made no sense: drop them (they are not a query) and ask the
@@ -492,6 +508,8 @@ mod tests {
     struct Run {
         slot: QuerySlot,
         fired: bool,
+        /// The turn ended unfinished: the LLM is to ask the user to go on.
+        unfinished: bool,
         filler: Option<String>,
         /// Every phrase queued for speech (fillers, nudges, repairs).
         said: Vec<String>,
@@ -499,7 +517,7 @@ mod tests {
 
     /// Feed `segments` (`true` = end of turn) and report what happened.
     async fn run(asr: impl SpeechDecoder, segments: &[bool], judge: Option<Arc<dyn TurnJudge>>) -> Run {
-        run_with(Spec { filler_after_ms: 30, ..Spec::default() }, asr, segments, judge, Duration::from_millis(200)).await
+        run_with(Spec::default(), asr, segments, judge, Duration::from_millis(200)).await
     }
 
     /// [`run`] with `spec`, watching `watch` for the brain to wake.
@@ -513,6 +531,7 @@ mod tests {
         let io = ScribeIo {
             seg_rx: shared(seg_rx),
             slot: Arc::default(),
+            unfinished: Arc::default(),
             unsent: watch::channel(false).1,
             brain: brain.clone(),
             phrases: text_tx,
@@ -521,7 +540,7 @@ mod tests {
             on_air: Arc::default(),
             check: Arc::new(crate::resilience::Check::new(None)),
         };
-        let slot = io.slot.clone();
+        let (slot, unfinished) = (io.slot.clone(), io.unfinished.clone());
         let stt = Arc::new(Stt::new(vec![Arc::new(asr)], &spec, events));
         let context = ContextEngine::spawn(ContextConfig::default(), Arc::new(EchoLlm)).unwrap();
         let h = tokio::spawn(scribe_loop(ctx.clone(), Arc::default(), io, stt, Judge::new(judge), context));
@@ -535,7 +554,7 @@ mod tests {
         }
         ctx.halt.decommission();
         h.await.unwrap();
-        Run { slot, fired, filler: said.first().cloned(), said }
+        Run { slot, fired, unfinished: unfinished.load(std::sync::atomic::Ordering::SeqCst), filler: said.first().cloned(), said }
     }
 
     #[tokio::test]
@@ -559,17 +578,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_complete_ruling_ends_the_turn_without_the_timeout() {
+    async fn a_pause_is_not_judged_only_the_timeout_is() {
         let r = run(Fixed(Some("I am done")), &[false], Some(Arc::new(Done))).await;
+        assert!(!r.fired && r.said.is_empty(), "no ruling before the silence timer runs out");
+    }
+
+    #[tokio::test]
+    async fn a_complete_ruling_at_the_timeout_ends_the_turn() {
+        let r = run(Fixed(Some("I am done")), &[false, true], Some(Arc::new(Done))).await;
         assert!(r.fired, "fast path");
         assert_eq!(r.filler, None, "no filler once the turn is over");
     }
 
     #[tokio::test]
-    async fn an_incomplete_ruling_plays_its_filler_and_waits() {
-        let r = run(Fixed(Some("I want to")), &[false], Some(Arc::new(Done))).await;
+    async fn an_incomplete_ruling_says_its_filler_at_once_and_waits() {
+        let r = run_with(Spec::default(), Fixed(Some("I want to")), &[false, true], Some(Arc::new(Done)), Duration::from_millis(60)).await;
         assert!(!r.fired);
-        assert_eq!(r.filler.as_deref(), Some("Mm-hmm."));
+        assert_eq!(r.said, ["Mm-hmm."], "the filler without waiting for more quiet");
     }
 
     #[tokio::test]
@@ -597,15 +622,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unfinished_turn_that_goes_quiet_gets_a_nudge_and_stays_open() {
-        let spec = Spec { nudge_after_ms: 100, filler_after_ms: 30, ..Spec::default() };
-        let r = run_with(spec, Once(Some("I want to").into()), &[false, true], Some(Arc::new(Done)), Duration::from_millis(400)).await;
-        assert!(!r.fired, "a nudge does not answer the turn");
-        assert_eq!(r.said, ["Mm-hmm.", "Are you there?"]);
-        assert_eq!(r.slot.lock().unwrap().as_deref(), Some("I want to"), "the half sentence waits for the rest");
-    }
-
-    #[tokio::test]
     async fn mumbling_is_dropped_and_the_user_asked_to_repeat() {
         let r = run(Once(Some("blah gah").into()), &[true], Some(Arc::new(Done))).await;
         assert!(!r.fired, "mumbling is never answered");
@@ -622,12 +638,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_backchannel_waits_for_more_quiet() {
-        let spec = Spec { filler_after_ms: 600, ..Spec::default() };
-        let early = run_with(spec.clone(), Once(Some("I want to").into()), &[false, true], Some(Arc::new(Done)), Duration::from_millis(200)).await;
-        assert!(early.said.is_empty(), "no Mm-hmm 200 ms after the ruling: {:?}", early.said);
-        let late = run_with(spec, Once(Some("I want to").into()), &[false, true], Some(Arc::new(Done)), Duration::from_millis(900)).await;
-        assert_eq!(late.said.first().map(String::as_str), Some("Mm-hmm."), "after the quiet it plays");
+    async fn dead_air_after_the_filler_has_the_llm_ask_the_user_to_go_on() {
+        let spec = Spec { nudge_after_ms: 100, ..Spec::default() };
+        let quiet = run_with(spec.clone(), Once(Some("I want to").into()), &[false, true], Some(Arc::new(Done)), Duration::from_millis(600)).await;
+        assert!(quiet.fired && quiet.unfinished, "the turn ends, marked unfinished");
+        assert_eq!(quiet.said, ["Mm-hmm."], "no canned nudge: the LLM asks");
+        assert_eq!(quiet.slot.lock().unwrap().as_deref(), Some("I want to"), "the half sentence goes to the LLM as it is");
+        let soon = run_with(spec, Once(Some("I want to").into()), &[false, true], Some(Arc::new(Done)), Duration::from_millis(150)).await;
+        assert!(!soon.fired, "not before the dead air has passed");
     }
 
     /// A false start gives its query back while the judge rules on the words
@@ -643,6 +661,7 @@ mod tests {
         let io = ScribeIo {
             seg_rx: shared(seg_rx),
             slot: Arc::default(),
+            unfinished: Arc::default(),
             unsent: watch::channel(false).1,
             brain: brain.clone(),
             phrases: mpsc::channel(8).0,
@@ -676,6 +695,7 @@ mod tests {
         let io = ScribeIo {
             seg_rx: shared(seg_rx),
             slot: Arc::default(),
+            unfinished: Arc::default(),
             unsent: watch::channel(false).1,
             brain: Arc::new(Notify::new()),
             phrases: mpsc::channel(8).0,
@@ -726,6 +746,7 @@ mod tests {
         let io = ScribeIo {
             seg_rx: shared(seg_rx),
             slot: Arc::default(),
+            unfinished: Arc::default(),
             unsent: watch::channel(false).1,
             brain: Arc::new(Notify::new()),
             phrases: mpsc::channel(8).0,

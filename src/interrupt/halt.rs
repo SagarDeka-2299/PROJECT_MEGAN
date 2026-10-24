@@ -42,11 +42,13 @@ pub struct Halt {
     control: Control,
     /// When the last barge-in (or hold) cut playback: what was heard ends here.
     cut: Mutex<Option<Instant>>,
+    /// The active turn cannot be cut or held (a filler: short, said at once).
+    sealed: AtomicBool,
 }
 
 impl Halt {
     pub fn new() -> Self {
-        Self { kill: CancellationToken::new(), assistant_active: AtomicBool::new(false), audible: AtomicBool::new(false), control: Control::new(), cut: Mutex::new(None) }
+        Self { kill: CancellationToken::new(), assistant_active: AtomicBool::new(false), audible: AtomicBool::new(false), control: Control::new(), cut: Mutex::new(None), sealed: AtomicBool::new(false) }
     }
 
     /// The reply path's control plane (pipes are made from it).
@@ -81,7 +83,13 @@ impl Halt {
     /// Mark an assistant turn as active (called when the gate fires).
     pub fn begin_turn(&self) {
         self.audible.store(false, Ordering::SeqCst); // silent until its audio plays
+        self.sealed.store(false, Ordering::SeqCst);
         self.assistant_active.store(true, Ordering::SeqCst);
+    }
+
+    /// The active turn plays to its end: user speech neither cuts nor holds it.
+    pub fn seal(&self) {
+        self.sealed.store(true, Ordering::SeqCst);
     }
 
     /// The active turn's audio started playing (Echo).
@@ -109,6 +117,9 @@ impl Halt {
     /// User speech over an active turn: **restart** the reply path (drop the
     /// turn). Returns `true` only for the call that fired.
     pub fn barge_in(&self) -> bool {
+        if self.sealed.load(Ordering::SeqCst) {
+            return false; // a filler plays out
+        }
         if self.assistant_active.swap(false, Ordering::SeqCst) {
             let cut = self.control.stopped_at().unwrap_or_else(Instant::now);
             *self.cut.lock().unwrap_or_else(|p| p.into_inner()) = Some(cut);
@@ -123,7 +134,7 @@ impl Halt {
     /// Sound over an active turn: **stop** the reply path here, keep the turn.
     /// `true` only for the call that stopped it.
     pub fn hold(&self) -> bool {
-        self.is_turn_active() && self.control.stop()
+        !self.sealed.load(Ordering::SeqCst) && self.is_turn_active() && self.control.stop()
     }
 
     /// The held sound needs a new answer: a barge-in after all (cut where held).

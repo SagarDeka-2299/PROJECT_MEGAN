@@ -47,11 +47,11 @@ pub struct Spec {
     pub speech_pad_after_ms: u64,
     /// Don't ask the turn judge about utterances shorter than this (chars).
     pub judge_min_chars: usize,
-    /// After the judge rules a turn unfinished, this much quiet plays the
-    /// nudge it picked ("Are you there?"); the turn stays open.
+    /// A turn the judge rules unfinished gets its filler ("Mm-hmm.") at once;
+    /// this much dead air after it and the LLM asks the user to go on
+    /// (it never answers half a question).
     pub nudge_after_ms: u64,
-    /// The backchannel ("Mm-hmm") for an unfinished turn waits this much
-    /// further quiet after the ruling; speech in the meantime cancels it.
+    /// Unused: the filler is said at once. Kept so older configs still load.
     pub filler_after_ms: u64,
 
     // ── Sentence splitting + TTS coalescing ───────────────────────────────
@@ -120,7 +120,7 @@ impl Default for Spec {
             speech_pad_before_ms: 300,
             speech_pad_after_ms: 300,
             judge_min_chars: 4,
-            nudge_after_ms: 4_000,
+            nudge_after_ms: 1_500,
             filler_after_ms: 1_200,
 
             str_accumulator_min_len: 20,

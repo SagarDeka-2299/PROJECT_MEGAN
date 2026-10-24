@@ -74,6 +74,9 @@ impl Drop for Turn {
 pub struct OracleIo {
     pub brain: Arc<Notify>,
     pub slot: QuerySlot,
+    /// The query is unfinished (the user went quiet mid-thought): the LLM
+    /// asks them to go on instead of answering it.
+    pub unfinished: Arc<std::sync::atomic::AtomicBool>,
     pub turn_tx: PipeTx<Turn>,
     /// The external agent's inserts, in order.
     pub inserts: Shared<mpsc::Receiver<Insert>>,
@@ -92,6 +95,9 @@ pub struct OracleIo {
     /// Chorus as it arrives (sentences are still cut, for the ledger).
     pub tokens: bool,
 }
+
+/// Told to the LLM with an unfinished turn (the user went quiet after the filler).
+const UNFINISHED: &str = "\n\nThe user stopped in the middle of what they were saying and has gone quiet: their last message is not finished. Do not answer it yet. In one short, natural sentence, invite them to finish their thought — as a person would in conversation (you may pick up their last words).";
 
 /// What a live turn is delivering.
 enum What {
@@ -312,12 +318,14 @@ async fn start(
     };
     let (what, body, task) = match next {
         Next::User(query) => {
-            info!(target: "oracle", %query, "💭 turn start");
-            let task = llm_turn(query.clone(), None, io.cache.clone());
+            let unfinished = io.unfinished.swap(false, std::sync::atomic::Ordering::SeqCst);
+            info!(target: "oracle", %query, unfinished, "💭 turn start");
+            let task = if unfinished { llm_turn(query.clone(), Some(UNFINISHED.into()), None) } else { llm_turn(query.clone(), None, io.cache.clone()) };
             (What::User(query), Body::Sentences(sentences), Some(task))
         }
         Next::Phrase(text) => {
             info!(target: "oracle", phrase = %text, "💬 phrase");
+            ctx.halt.seal(); // said to its end: talking over it does not cut it
             ctx.events.emit(SessionEvent::PhraseSaid { text: text.clone() });
             (What::Phrase, Body::Phrase(text), None)
         }

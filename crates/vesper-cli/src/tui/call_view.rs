@@ -184,7 +184,7 @@ fn draw_pipeline(f: &mut Frame, area: Rect, app: &App, snap: &Snapshot, now: u64
     };
     let turn = match &snap.end_of_turn {
         _ if snap.phase == Phase::HearingUser => ("open".to_string(), busy),
-        Some(e) if fresh(e.t_ms) => (format!("ended · {}", match e.path { GatePath::Fast => "judge", GatePath::Slow => "silence" }), fg(SUCCESS)),
+        Some(e) if fresh(e.t_ms) => (format!("ended · {}", match e.path { GatePath::Fast => "judge", GatePath::Slow => "silence", GatePath::Unfinished => "unfinished" }), fg(SUCCESS)),
         _ => ("—".to_string(), idle),
     };
     let cached = snap.cache.last.as_ref().filter(|l| fresh(l.t_ms));
