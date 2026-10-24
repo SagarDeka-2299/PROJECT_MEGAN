@@ -86,6 +86,11 @@ struct Shared {
     hold: AtomicU64,
     #[cfg(feature = "split")]
     splitter: Option<Mutex<split::Splitter>>,
+    /// The voice tracks so far (the splitter lists voices in any order).
+    #[cfg(feature = "split")]
+    tracks: Mutex<Tracks>,
+    /// Hops judged so far (to tell consecutive splits apart).
+    hops: AtomicU64,
     /// Real time vs audio heard: (first chunk, samples, baseline lateness).
     pace: Mutex<(Option<Instant>, u64, f64)>,
     /// The last hop's split into voices, until taken.
@@ -131,6 +136,9 @@ impl VoiceGate {
                 pace: Mutex::new((None, 0, 0.0)),
                 last_split: Mutex::new(None),
                 other: AtomicBool::new(false),
+                #[cfg(feature = "split")]
+                tracks: Mutex::default(),
+                hops: AtomicU64::new(0),
             }),
             buf: Mutex::new((vec![0.0; WINDOW], Vec::with_capacity(2 * HOP))),
         })
@@ -172,6 +180,7 @@ impl Shared {
     /// the user's voice was split out of a mix — that voice for the hop
     /// (else the mic passes on). `may_split`: the split is allowed now.
     fn verdict(&self, window: &[f32], may_split: bool) -> anyhow::Result<(bool, Option<Vec<f32>>)> {
+        let hop = self.hops.fetch_add(1, Ordering::Relaxed) + 1;
         let mut model = self.model.lock().unwrap_or_else(|p| p.into_inner());
         let score = model.embed(window, self.floor_dbfs, MIN_FRAMES)?.map(|e| cosine(&e, &self.voiceprint));
         let threshold = if self.assistant_speaking.load(Ordering::Relaxed) { self.threshold_over_assistant } else { self.threshold };
@@ -181,12 +190,12 @@ impl Shared {
         // theirs, is passed on. Not while behind real time (`may_split`).
         #[cfg(feature = "split")]
         let voice = match score {
-            Some(_) if may_split && self.splitter.is_some() => self.split(&mut model, window, present)?.filter(|_| present),
+            Some(_) if may_split && self.splitter.is_some() => self.split(&mut model, window, present, hop)?.filter(|_| present),
             _ => None,
         };
         #[cfg(not(feature = "split"))]
         let voice: Option<Vec<f32>> = None;
-        let _ = may_split;
+        let _ = (may_split, hop);
         if score.is_some_and(|s| s < threshold) {
             self.other.store(true, Ordering::Relaxed); // a voice, not the user's
         }
@@ -202,13 +211,17 @@ impl Shared {
     /// voiceprint (`None`: no voice had enough voiced audio to tell). The
     /// hop's voices are kept for `take_split` (the user's marked if `present`).
     #[cfg(feature = "split")]
-    fn split(&self, model: &mut CamPlus, window: &[f32], present: bool) -> anyhow::Result<Option<Vec<f32>>> {
+    fn split(&self, model: &mut CamPlus, window: &[f32], present: bool, hop: u64) -> anyhow::Result<Option<Vec<f32>>> {
         let t = Instant::now();
         let voices = self.splitter.as_ref().expect("guarded").lock().unwrap_or_else(|p| p.into_inner()).voices(window)?;
+        let embs = voices.iter().map(|v| model.embed(v, self.floor_dbfs, MIN_FRAMES)).collect::<anyhow::Result<Vec<_>>>()?;
+        // The same voice stays on the same track from hop to hop.
+        let order = self.tracks.lock().unwrap_or_else(|p| p.into_inner()).follow(&voices, &embs, hop);
+        let (voices, embs): (Vec<Vec<f32>>, Vec<Option<Vec<f32>>>) = order.iter().map(|&j| (voices[j].clone(), embs[j].clone())).unzip();
         let mut best: Option<(f32, usize)> = None;
-        for (i, v) in voices.iter().enumerate() {
-            if let Some(e) = model.embed(v, self.floor_dbfs, MIN_FRAMES)? {
-                let s = cosine(&e, &self.voiceprint);
+        for (i, e) in embs.iter().enumerate() {
+            if let Some(e) = e {
+                let s = cosine(e, &self.voiceprint);
                 if best.is_none_or(|(b, _)| s > b) {
                     best = Some((s, i));
                 }
@@ -221,6 +234,78 @@ impl Shared {
         *self.last_split.lock().unwrap_or_else(|p| p.into_inner()) = Some(VoiceSplit { levels, user, hop: HOP, voices: hops });
         Ok(best.map(|(_, i)| voices[i][window.len() - HOP..].to_vec()))
     }
+}
+
+/// The voice tracks: each one's latest window part, who it sounds like (its
+/// speaker embedding, kept from the last window it had enough voice in), and
+/// the hop it was last extended in. The splitter lists the voices of each
+/// window in any order. A window overlaps the ones before it (all but its
+/// newest hop), so the order whose overlap sounds most like the tracks'
+/// latest audio keeps each voice on its own track (as the voice lab did);
+/// after a gap with no overlap left, the order whose voices sound most like
+/// the tracks' speakers does.
+/// The newest part of the overlap a track is followed by.
+const RECENT: usize = 2 * HOP;
+
+#[cfg_attr(not(feature = "split"), allow(dead_code))]
+#[derive(Default)]
+struct Tracks {
+    tails: Vec<Vec<f32>>,
+    who: Vec<Option<Vec<f32>>>,
+    at: u64,
+}
+
+#[cfg_attr(not(feature = "split"), allow(dead_code))]
+impl Tracks {
+    /// For each track, which of `voices` (a window, split) continues it; the
+    /// tracks then hold this window. `hop`: the window's hop number.
+    fn follow(&mut self, voices: &[Vec<f32>], embs: &[Option<Vec<f32>>], hop: u64) -> Vec<usize> {
+        let ctx = voices.first().map_or(0, |v| v.len().saturating_sub(HOP)); // the window before its newest hop
+        let lag = (hop.saturating_sub(self.at).max(1) - 1) as usize * HOP; // hops skipped since the tracks' last
+        let best = |sim: Vec<Vec<f32>>| orders(voices.len()).into_iter().max_by(|p, q| score(&sim, p).total_cmp(&score(&sim, q))).unwrap_or_default();
+        let known = self.who.iter().filter(|w| w.is_some()).count();
+        let order = if self.tails.len() == voices.len() && lag < ctx {
+            // The tracks' last `ctx - lag` samples are the window's first ones; the
+            // newest of them, next to the new hop, matter most (the splitter may
+            // move a voice between its outputs within one window).
+            let n = ctx - lag;
+            let m = n.min(RECENT);
+            best(self.tails.iter().map(|t| voices.iter().map(|v| cosine_pcm(&t[t.len() - m..], &v[n - m..n])).collect()).collect())
+        } else if self.who.len() == voices.len() && known >= 2 {
+            // No overlap left: by who each voice sounds like.
+            best(self.who.iter().map(|w| embs.iter().map(|e| match (w, e) { (Some(w), Some(e)) => campplus::cosine(w, e), _ => 0.0 }).collect()).collect())
+        } else {
+            (0..voices.len()).collect() // nothing to follow: as listed
+        };
+        self.tails = order.iter().map(|&j| voices[j][HOP.min(voices[j].len())..].to_vec()).collect();
+        // A track's speaker stays known through windows too quiet to tell.
+        let old = std::mem::take(&mut self.who);
+        self.who = order.iter().enumerate().map(|(k, &j)| embs.get(j).cloned().flatten().or_else(|| old.get(k).cloned().flatten())).collect();
+        self.at = hop;
+        order
+    }
+}
+
+/// How well `order` keeps the voices on their tracks.
+#[cfg_attr(not(feature = "split"), allow(dead_code))]
+fn score(sim: &[Vec<f32>], order: &[usize]) -> f32 {
+    order.iter().enumerate().map(|(k, &j)| sim[k][j]).sum()
+}
+
+/// Every order of `n` voices.
+#[cfg_attr(not(feature = "split"), allow(dead_code))]
+fn orders(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![Vec::new()];
+    }
+    orders(n - 1).into_iter().flat_map(|o| (0..n).map(move |i| { let mut o = o.clone(); o.insert(i, n - 1); o })).collect()
+}
+
+#[cfg_attr(not(feature = "split"), allow(dead_code))]
+fn cosine_pcm(a: &[f32], b: &[f32]) -> f32 {
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let n = (a.iter().map(|x| x * x).sum::<f32>() * b.iter().map(|y| y * y).sum::<f32>()).sqrt();
+    if n > 1e-9 { dot / n } else { 0.0 }
 }
 
 /// `n` more samples arrived `elapsed` s after the first (`heard`: samples so
@@ -292,6 +377,24 @@ impl VoiceActivation for VoiceGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Three made-up voices over time; each window lists them shuffled.
+    #[test]
+    fn each_voice_stays_on_its_own_track() {
+        let voice = |k: usize, at: usize| ((at as f32) * (0.01 + 0.013 * k as f32)).sin() * (1.0 + k as f32);
+        let window = |end: usize, order: [usize; 3]| order.map(|k| (end - WINDOW..end).map(|i| voice(k, i)).collect::<Vec<f32>>()).to_vec();
+        // Who each voice is: a made-up speaker embedding per voice.
+        let who = |order: [usize; 3]| order.map(|k| Some((0..4).map(|d| if d == k { 1.0 } else { 0.1 }).collect::<Vec<f32>>())).to_vec();
+        let mut tracks = Tracks::default();
+        assert_eq!(tracks.follow(&window(WINDOW, [0, 1, 2]), &who([0, 1, 2]), 1), [0, 1, 2], "the first window as listed");
+        // Next hop, listed as voices 2, 0, 1: track 0 must take entry 1 (voice 0), and so on.
+        assert_eq!(tracks.follow(&window(WINDOW + HOP, [2, 0, 1]), &who([2, 0, 1]), 2), [1, 2, 0]);
+        // Two hops skipped, listed 1, 2, 0: the smaller overlap still lines them up.
+        assert_eq!(tracks.follow(&window(WINDOW + 4 * HOP, [1, 2, 0]), &who([1, 2, 0]), 5), [2, 0, 1]);
+        // A long gap, no overlap left: who they sound like decides.
+        assert_eq!(tracks.follow(&window(WINDOW + 40 * HOP, [2, 1, 0]), &who([2, 1, 0]), 41), [2, 1, 0]);
+        assert_eq!(orders(3).len(), 6);
+    }
 
     #[test]
     fn behind_means_a_backlog_not_a_drifting_clock() {
