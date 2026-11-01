@@ -282,7 +282,7 @@ fn first_words(text: &str, n: usize) -> (String, String) {
     if n == 0 {
         return (String::new(), text.trim().to_string());
     }
-    let (mut count, mut in_tag) = (0, false);
+    let (mut count, mut in_tag, mut in_phonemes) = (0, false, false);
     let mut at = 0;
     for (i, token) in text.split_whitespace().map(|t| (t.as_ptr() as usize - text.as_ptr() as usize, t)) {
         if count == n {
@@ -290,7 +290,9 @@ fn first_words(text: &str, n: usize) -> (String, String) {
         }
         let tag = in_tag || token.starts_with('[');
         in_tag = tag && !token.contains(']');
-        if !tag && token.chars().any(char::is_alphanumeric) {
+        let was_in_phonemes = in_phonemes;
+        in_phonemes = (in_phonemes || token.contains("<|phoneme_start|>")) && !token.contains("<|phoneme_end|>");
+        if !tag && !was_in_phonemes && token.chars().any(char::is_alphanumeric) {
             count += 1;
         }
         at = i + token.len();

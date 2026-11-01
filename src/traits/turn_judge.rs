@@ -10,6 +10,57 @@ use async_trait::async_trait;
 
 use crate::traits::ChatPrompt;
 
+/// What system 1 is asked, and what each answer means (the `decisions` and
+/// `systemone` endpoints; the fixed answers' meanings steer its choice).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JudgePrompts {
+    pub complete: String,
+    pub complete_yes: String,
+    pub complete_no: String,
+    pub filler: String,
+    pub filler_none: String,
+    pub repair: String,
+    pub repair_pass: String,
+    pub nudge: String,
+    pub answer_check: String,
+    pub answer_check_yes: String,
+    pub answer_check_no: String,
+    pub resume: String,
+    pub resume_new: String,
+    pub resume_continue: String,
+    pub resume_answer: String,
+}
+
+impl Default for JudgePrompts {
+    fn default() -> Self {
+        Self {
+            complete: "Has the user finished their turn, so the assistant should answer now? The words were transcribed in \
+                       pieces, so stray punctuation means nothing; judge how they END. When unsure, choose yes."
+                .into(),
+            complete_yes: "they end in a complete question, request, command or reply, however short".into(),
+            complete_no: "they are clearly cut off (mid-clause, or on words like and, but, to, the, um, so) or announce more to come".into(),
+            filler: "If the user is not finished, which short backchannel fits best while they continue?".into(),
+            filler_none: "the user has finished, or no backchannel fits".into(),
+            repair: "The words come from speech recognition. Ask the user to say it again ONLY when the transcript is complete \
+                     nonsense: letter salad that cannot even be pronounced as words. Everything else passes: backchannels and \
+                     hesitations (mm-hmm, hmm, uh, um), short or unfinished words, odd word combinations, and anything that fits \
+                     the conversation (a game, spelling, codes, names, lists or random words the user was asked for). If it is \
+                     complete nonsense, which phrase asks again best?"
+                .into(),
+            repair_pass: "anything else: real words, sounds like mm-hmm or hmm, odd but sayable words, or words the conversation calls for".into(),
+            nudge: "If the user stops here and stays quiet, which phrase best invites them to go on, given what they were saying?".into(),
+            answer_check: "An answer was prepared earlier for a similar question. May it be spoken as it is?".into(),
+            answer_check_yes: "it answers exactly what the user asked now and is still right in this conversation".into(),
+            answer_check_no: "it answers a different question, detail, time, place or person, or is out of date".into(),
+            resume: "A sound paused the assistant mid-answer. What did the user say?".into(),
+            resume_new: "it is a filler not in this list: the user only acknowledged (like those), with no question or request of its own".into(),
+            resume_continue: "no filler, but nothing needs a new reply: noise, a cough, laughter, talk not meant for the assistant, or a question the not-yet-spoken part already answers".into(),
+            resume_answer: "no filler: the user asked something the not-yet-spoken part does not answer, corrected or stopped the assistant (wait, stop, no), or changed the subject".into(),
+        }
+    }
+}
+
 /// The judge's answer for one utterance.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnVerdict {

@@ -82,3 +82,6 @@ webrtc-audio-processing = { version = "2.1", features = ["bundled"], optional = 
 # feature). Already in the tree via cpal, so no extra build cost.
 [target.'cfg(target_os = "macos")'.dependencies]
 coreaudio-rs = "0.11"
+
+[dev-dependencies]
+futures = { workspace = true }

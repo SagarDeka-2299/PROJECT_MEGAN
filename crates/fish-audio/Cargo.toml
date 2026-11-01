@@ -7,6 +7,7 @@ description = "VESPER TTS backend over the Fish Audio API (S2.1 Pro, streamed, [
 license     = "MIT"
 
 [dependencies]
+tracing     = { workspace = true }
 vesper = { path = "../.." }
 vesper-http = { path = "../vesper-http" }
 

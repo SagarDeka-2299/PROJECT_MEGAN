@@ -54,8 +54,9 @@ pub async fn open(backbone: &Backbone, cfg: &RemoteConfig, traces: Option<Arc<St
     // The web app learns the enrolled voice (not its file path) and its fillers,
     // and VESPER's own voice and the fillers it says (from the config).
     let hello = backbone.hello().await?;
-    let agent = serde_json::json!({ "provider": hello.config.tts.provider, "model": hello.config.tts.model, "voice": hello.config.tts.voice, "fillers": hello.config.judge.fillers });
-    let voice_json = move |v: &vesper_link::local::Voice| serde_json::json!({ "enrolled": v.enrolled, "seconds": v.seconds, "agent": agent });
+    server.settings(settings(&hello.config));
+    let first_agent = agent(&hello.config);
+    let voice_json = move |v: &vesper_link::local::Voice| serde_json::json!({ "enrolled": v.enrolled, "seconds": v.seconds, "agent": first_agent });
     let mut voice = voice_json(&hello.voice);
     let mut fillers = backbone.fillers.clone();
     let publish = |server: &Server, voice: &serde_json::Value, fillers: &serde_json::Value| {
@@ -94,7 +95,14 @@ pub async fn open(backbone: &Backbone, cfg: &RemoteConfig, traces: Option<Arc<St
                 u = updates.recv() => match u {
                     Ok(Update::Failed(message)) | Ok(Update::Ended { reason: Some(message), .. }) => server.notice(message),
                     Ok(Update::Voice(v)) => {
+                        let agent = voice["agent"].clone();
                         voice = voice_json(&v);
+                        voice["agent"] = agent;
+                        publish(&server, &voice, &fillers.borrow());
+                    }
+                    Ok(Update::Settings(config)) => {
+                        server.settings(settings(&config));
+                        voice["agent"] = agent(&config);
                         publish(&server, &voice, &fillers.borrow());
                     }
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -108,11 +116,26 @@ pub async fn open(backbone: &Backbone, cfg: &RemoteConfig, traces: Option<Arc<St
                     Request::ForgetVoice => enroll(&backbone, Cmd::ForgetVoice),
                     Request::AddFiller { text } => backbone.send(Cmd::AddFiller(text)),
                     Request::RemoveFiller { id } => backbone.send(Cmd::RemoveFiller(id)),
+                    Request::SaveSettings { settings } => backbone.send(Cmd::SaveSettings(settings)),
                 },
             }
         }
     });
     Ok(Some((addr, task)))
+}
+
+/// VESPER's own voice and the fillers it says, for the web app.
+fn agent(config: &vesper_link::AppConfig) -> serde_json::Value {
+    serde_json::json!({ "provider": config.tts.provider, "model": config.tts.model, "voice": config.tts.voice, "fillers": config.judge.fillers })
+}
+
+/// The settings for the web app: what the config lets it see, the guide the
+/// current voice gives, and what the system prompt can name.
+fn settings(config: &vesper_link::AppConfig) -> serde_json::Value {
+    let mut s = config.settings().unwrap_or_default();
+    s["tts_guide_auto"] = crate::factory::tts_guide(config).unwrap_or_default().into();
+    s["variables"] = vesper::context::source::VARIABLES.iter().map(|(name, about)| serde_json::json!({ "name": name, "about": about })).collect();
+    s
 }
 
 /// Send an enrollment command; a failure reaches the web app as a notice

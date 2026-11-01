@@ -6,7 +6,8 @@ use crate::error::{Fault, VesperResult};
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContextConfig {
-    /// The operator's system prompt, layered after the built-in charter.
+    /// The operator's system prompt template, layered after the built-in
+    /// charter. May name [`VARIABLES`](crate::context::source::VARIABLES) as `@name`.
     pub system_instruction: String,
     /// Per-session overlay on top of `system_instruction` (may be empty).
     pub session_instruction: String,
@@ -22,6 +23,12 @@ pub struct ContextConfig {
     pub summary_target_chars: usize,
     /// Actor mailbox depth.
     pub channel_capacity: usize,
+    /// How to write for the voice in use (`@tts_guide`), set for each call.
+    #[serde(skip)]
+    pub tts_guide: String,
+    /// The tools the LLM can call (`@tools`), set for each call.
+    #[serde(skip)]
+    pub tools_guide: String,
 }
 
 impl Default for ContextConfig {
@@ -35,6 +42,8 @@ impl Default for ContextConfig {
             recall_top_k: 3,
             summary_target_chars: 600,
             channel_capacity: 128,
+            tts_guide: String::new(),
+            tools_guide: String::new(),
         }
     }
 }

@@ -20,6 +20,8 @@ use crate::session_runtime::{self, AudioSource, SessionHandle};
 pub enum Cmd {
     Hello(oneshot::Sender<Hello>),
     SaveConfig(Box<AppConfig>, oneshot::Sender<Result<(), String>>),
+    /// The web app's settings (see [`AppConfig::settings`]), for the next call.
+    SaveSettings(serde_json::Value),
     DeleteHistory(Uuid),
     StartCall(Origin, AudioSource),
     /// End the live call, or cancel one that is still starting.
@@ -59,6 +61,8 @@ pub enum Update {
     Ended { reason: Option<String>, record: Option<CallRecord> },
     /// The enrolled voice changed.
     Voice(Voice),
+    /// The web app's settings were saved.
+    Settings(Box<AppConfig>),
 }
 
 /// The live call, as the doors see it.
@@ -256,6 +260,13 @@ impl Actor {
                     None => config.save(&self.path).map(|()| self.config = *config).map_err(|e| format!("could not save config: {e:#}")),
                 };
                 let _ = tx.send(result);
+            }
+            Cmd::SaveSettings(settings) => {
+                let saved = self.config.with_settings(&settings).map_err(|e| format!("{e:#}")).and_then(|c| self.save(c));
+                self.update(match saved {
+                    Ok(_) => Update::Settings(Box::new(self.config.clone())),
+                    Err(e) => Update::Failed(format!("Settings not saved: {e}")),
+                });
             }
             Cmd::DeleteHistory(id) => {
                 self.history.retain(|r| r.id != id);

@@ -19,7 +19,11 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use vesper::context::ContextConfig;
+use vesper::traits::{JudgePrompts, ToolSpec};
 use vesper::Spec;
+
+/// Voice settings that are file paths on the server: not for the web app.
+const PROTECTED_VAD: &[&str] = &["voiceprint", "gate_model"];
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -34,6 +38,8 @@ pub struct AppConfig {
     pub tts: TtsTask,
     pub cache: CacheTask,
     pub fillers: FillersConfig,
+    /// What the LLM can call.
+    pub tools: Vec<ToolSpec>,
     #[serde(alias = "observe")]
     pub remote: RemoteConfig,
     pub limits: LimitsConfig,
@@ -127,6 +133,7 @@ impl Default for AppConfig {
             tts: TtsTask::default(),
             cache: CacheTask::default(),
             fillers: FillersConfig::default(),
+            tools: Vec::new(),
             remote: RemoteConfig::default(),
             limits: LimitsConfig::default(),
         }
@@ -203,6 +210,10 @@ pub struct VadConfig {
     /// someone else) into voices and pass on only theirs. Needs vesperd built
     /// with `voice-split` (the default) and its model.
     pub split_voices: bool,
+    /// Voice gate: suppress background voices in the user's split voice (Hush).
+    pub hush: bool,
+    /// The web app asks the browser to suppress noise on the call's mic.
+    pub browser_noise_suppression: bool,
 }
 
 impl Default for VadConfig {
@@ -218,6 +229,8 @@ impl Default for VadConfig {
             gate_threshold: 0.36,
             gate_threshold_over_assistant: 0.2,
             split_voices: true,
+            hush: false,
+            browser_noise_suppression: true,
         }
     }
 }
@@ -259,6 +272,8 @@ pub struct JudgeTask {
     /// The judge picks one when the words made no sense (asked once in a
     /// row; a second time the words go to the LLM). Empty = never asks.
     pub repairs: Vec<String>,
+    /// What it is asked, and what each answer means (decisions endpoints).
+    pub prompts: JudgePrompts,
 }
 
 fn phrases(list: &[&str]) -> Vec<String> {
@@ -295,6 +310,7 @@ impl Default for JudgeTask {
                 "Come again?",
                 "Hmm, I didn't get that. Can you repeat?",
             ]),
+            prompts: JudgePrompts::default(),
         }
     }
 }
@@ -330,11 +346,47 @@ pub struct TtsTask {
     /// sentence.
     pub live: bool,
     pub fallbacks: Vec<Route>,
+    /// How the LLM must write for this voice (`@tts_guide`). Empty: the guide
+    /// the voice itself gives (its tags and rules).
+    pub guide: String,
+    /// Fish Audio: `low` | `balanced` | `normal` (best quality, slowest).
+    pub latency: String,
+    /// Fish Audio: expressiveness, higher is more varied (0 to 1).
+    pub temperature: f32,
+    /// Fish Audio: diversity (0 to 1).
+    pub top_p: f32,
+    /// Fish Audio: output volume in dB.
+    pub volume_db: f32,
+    /// Fish Audio: even out the perceived loudness.
+    pub normalize_loudness: bool,
+    /// Fish Audio: its quality guard.
+    pub quality_guard: bool,
+    /// Fish Audio: more voices the LLM can give lines to.
+    pub cast: Vec<CastVoice>,
+    /// Fish Audio: how to say certain words.
+    pub pronunciations: Vec<Pronunciation>,
+}
+
+/// Another voice the LLM can give lines to.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CastVoice {
+    pub name: String,
+    pub voice: String,
+}
+
+/// How to say a word.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Pronunciation {
+    pub word: String,
+    /// In the language's phonemes (English: Arpabet; Chinese: pinyin; Japanese: romaji).
+    pub phonemes: String,
 }
 
 impl Default for TtsTask {
     fn default() -> Self {
-        Self { provider: "openai".into(), model: "gpt-4o-mini-tts".into(), voice: "alloy".into(), speed: 1.0, sample_rate: 24_000, live: true, fallbacks: vec![] }
+        Self { provider: "openai".into(), model: "gpt-4o-mini-tts".into(), voice: "alloy".into(), speed: 1.0, sample_rate: 24_000, live: true, fallbacks: vec![], guide: String::new(), latency: "balanced".into(), temperature: 0.7, top_p: 0.7, volume_db: 0.0, normalize_loudness: true, quality_guard: false, cast: Vec::new(), pronunciations: Vec::new() }
     }
 }
 
@@ -418,6 +470,10 @@ impl AppConfig {
 
     /// Everything a call needs, checked before anything is contacted.
     pub fn validate(&self) -> anyhow::Result<()> {
+        for (i, t) in self.tools.iter().enumerate() {
+            t.check().map_err(|e| anyhow::anyhow!(e))?;
+            anyhow::ensure!(!self.tools[..i].iter().any(|o| o.name == t.name), "two tools are named `{}`", t.name);
+        }
         self.blueprint.validate()?;
         self.context.validate()?;
         anyhow::ensure!(matches!(self.vad.backend.as_str(), "silero" | "energy"), "vad.backend must be `silero` or `energy`");
@@ -458,6 +514,10 @@ impl AppConfig {
         route("tts", &self.tts.provider, &self.tts.model)?;
         anyhow::ensure!(!self.tts.voice.trim().is_empty(), "tts: voice is empty");
         anyhow::ensure!(self.tts.sample_rate >= 8_000, "tts: sample_rate must be >= 8000");
+        anyhow::ensure!(matches!(self.tts.latency.as_str(), "low" | "balanced" | "normal"), "tts.latency must be low, balanced or normal");
+        anyhow::ensure!((0.0..=1.0).contains(&self.tts.temperature) && (0.0..=1.0).contains(&self.tts.top_p), "tts: temperature and top_p must be between 0 and 1");
+        anyhow::ensure!(self.tts.cast.iter().all(|c| !c.name.trim().is_empty() && !c.voice.trim().is_empty()), "tts.cast: each voice needs a name and a voice id");
+        anyhow::ensure!(self.tts.pronunciations.iter().all(|p| !p.word.trim().is_empty() && !p.phonemes.trim().is_empty()), "tts.pronunciations: each needs a word and its phonemes");
         if self.judge.enabled {
             route("judge", &self.judge.provider, &self.judge.model)?;
             anyhow::ensure!(matches!(self.judge.endpoint.as_str(), "chat" | "decisions" | "systemone"), "judge.endpoint must be `chat`, `decisions` or `systemone`");
@@ -486,6 +546,57 @@ impl AppConfig {
             return Err(format!("provider `{option}` has no api_key — set it under Providers"));
         }
         Ok(())
+    }
+
+    // ── The web app's settings ─────────────────
+
+    /// What the web app may see and change: no keys, provider URLs, tool
+    /// tokens, file paths, limits or door settings. `providers`: each one's
+    /// name and the tasks it serves.
+    pub fn settings(&self) -> anyhow::Result<serde_json::Value> {
+        let mut v = serde_json::to_value(self)?;
+        let map = v.as_object_mut().expect("a struct");
+        for hidden in ["remote", "limits"] {
+            map.remove(hidden);
+        }
+        for path in PROTECTED_VAD {
+            map["vad"].as_object_mut().expect("a struct").remove(*path);
+        }
+        for tool in map["tools"].as_array_mut().expect("a list") {
+            let token = tool.as_object_mut().expect("a struct").remove("bearer_token");
+            tool["has_token"] = token.is_some_and(|t| t != "").into();
+        }
+        let tasks = ["stt", "tts", "llm", "judge", "cache"];
+        map.insert(
+            "providers".into(),
+            self.providers.iter().map(|(name, p)| serde_json::json!({ "name": name, "serves": tasks.iter().filter(|t| p.serves(t)).collect::<Vec<_>>() })).collect(),
+        );
+        Ok(v)
+    }
+
+    /// This config with `settings` (as [`Self::settings`] gives them) applied;
+    /// what they may not change stays. A tool sent without a token keeps its own.
+    pub fn with_settings(&self, settings: &serde_json::Value) -> anyhow::Result<Self> {
+        let mut out = serde_json::to_value(self)?;
+        for section in ["blueprint", "context", "vad", "stt", "judge", "llm", "tts", "cache", "fillers", "tools"] {
+            if let Some(new) = settings.get(section) {
+                out[section] = new.clone();
+            }
+        }
+        for path in PROTECTED_VAD {
+            out["vad"][*path] = serde_json::to_value(self)?["vad"][*path].clone();
+        }
+        for tool in out["tools"].as_array_mut().into_iter().flatten() {
+            let map = tool.as_object_mut().context("a tool must be an object")?;
+            map.remove("has_token");
+            let token = map.get("bearer_token").and_then(|t| t.as_str()).unwrap_or_default().trim().to_string();
+            let name = map.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+            let kept = self.tools.iter().find(|t| t.name == name).map(|t| t.bearer_token.clone()).unwrap_or_default();
+            map.insert("bearer_token".into(), if token.is_empty() { kept } else { token }.into());
+        }
+        let config: Self = serde_json::from_value(out).context("settings")?;
+        config.validate()?;
+        Ok(config)
     }
 
     // ── Persistence ─────────────────────────────────────────────────────────
@@ -536,6 +647,32 @@ mod tests {
 
     fn tmp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("vesper-cfg-test-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn settings_never_show_or_change_secrets() {
+        let mut cfg = AppConfig::default();
+        cfg.providers.values_mut().for_each(|p| p.api_key = "SECRET-KEY".into());
+        cfg.vad.voiceprint = String::new();
+        cfg.tools.push(ToolSpec { name: "weather".into(), description: "Today's weather".into(), url: "https://example.com/w".into(), bearer_token: "SECRET-TOKEN".into(), ..Default::default() });
+        let shown = cfg.settings().unwrap();
+        let text = shown.to_string();
+        assert!(!text.contains("SECRET") && !text.contains("base_url") && !text.contains("voiceprint"), "{text}");
+        assert_eq!(shown["tools"][0]["has_token"], true);
+
+        // Sent back with a change, and with attempts at what is off limits.
+        let mut sent = shown;
+        sent["llm"]["temperature"] = 0.25.into();
+        sent["vad"]["voiceprint"] = "/etc/passwd".into();
+        sent["remote"] = serde_json::json!({ "listen": "0.0.0.0:1" });
+        sent["providers"] = serde_json::json!({ "openai": { "base_url": "https://evil.example", "api_key": "x" } });
+        let got = cfg.with_settings(&sent).unwrap();
+        assert_eq!(got.llm.temperature, 0.25);
+        assert_eq!(got.tools[0].bearer_token, "SECRET-TOKEN", "a tool keeps its token");
+        assert_eq!((got.vad.voiceprint, got.remote, got.providers), (cfg.vad.voiceprint.clone(), cfg.remote.clone(), cfg.providers.clone()));
+
+        sent["tools"][0]["parameters"] = "not json".into();
+        assert!(cfg.with_settings(&sent).is_err(), "a bad tool is refused");
     }
 
     #[test]

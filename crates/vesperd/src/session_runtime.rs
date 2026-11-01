@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc};
 use vesper::context::ContextEngine;
-use vesper::traits::{tag_guide, SplitAudio};
+use vesper::traits::{tools_guide, SplitAudio};
 use vesper::{Director, NexusSession, Observer, SessionEvent, Stamped};
 use vesper_link::AppConfig;
 
@@ -103,7 +103,8 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
     // Tell the LLM which audio tags the (primary) voice performs.
     let mut context_cfg = cfg.context.clone();
     let tts = &built.backends.tts[0];
-    context_cfg.system_instruction.push_str(&tag_guide(tts.voice_tags(), tts.free_form_tags()));
+    context_cfg.tts_guide = if cfg.tts.guide.trim().is_empty() { tts.guide() } else { cfg.tts.guide.clone() };
+    context_cfg.tools_guide = tools_guide(&cfg.tools);
     let context = ContextEngine::spawn(context_cfg, built.summarizer)?;
     let mut spec = cfg.blueprint.clone();
     // The configured value is extra device delay; add our own playback

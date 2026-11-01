@@ -3,10 +3,13 @@
 //! Stateless: history and the system prompt arrive in every [`ChatPrompt`]
 //! from the context engine, so a fallback provider continues seamlessly.
 
+use std::collections::{BTreeMap, VecDeque};
+
 use async_trait::async_trait;
 use futures::stream::StreamExt;
 use serde::{Deserialize, Serialize};
-use vesper::traits::{ChatPrompt, ThinkingEngine, TokenStream};
+use serde_json::{json, Value};
+use vesper::traits::{ChatPrompt, ThinkingEngine, TokenStream, ToolSpec};
 
 use crate::endpoint::{Endpoint, OPENAI_BASE_URL};
 use vesper::trace::Task;
@@ -21,7 +24,12 @@ pub struct LlmConfig {
     pub temperature: f32,
     /// Provider-specific fields merged into every request body.
     pub extra: Extra,
+    /// What it can call.
+    pub tools: Vec<ToolSpec>,
 }
+
+/// Rounds of tool calls in one reply; then it must answer.
+const MAX_TOOL_ROUNDS: usize = 3;
 
 /// Extra JSON fields for a request body, e.g. OpenRouter's
 /// `{"reasoning": {"enabled": false}}` so a thinking model answers at once.
@@ -29,7 +37,7 @@ pub type Extra = serde_json::Map<String, serde_json::Value>;
 
 impl Default for LlmConfig {
     fn default() -> Self {
-        Self { base_url: OPENAI_BASE_URL.into(), api_key: String::new(), model: "gpt-4o-mini".into(), temperature: 0.7, extra: Extra::new() }
+        Self { base_url: OPENAI_BASE_URL.into(), api_key: String::new(), model: "gpt-4o-mini".into(), temperature: 0.7, extra: Extra::new(), tools: Vec::new() }
     }
 }
 
@@ -47,10 +55,12 @@ struct StreamOptions {
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
-    messages: Vec<Msg<'a>>,
+    messages: &'a [Value],
     stream: bool,
     stream_options: StreamOptions,
     temperature: f32,
+    #[serde(skip_serializing_if = "<[Value]>::is_empty")]
+    tools: &'a [Value],
     /// OpenRouter's sticky-routing key: every request of a call reaches the
     /// same provider, so its prompt cache (warmed ahead) is reused.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,6 +77,8 @@ struct WarmRequest<'a> {
     stream: bool,
     max_tokens: u32,
     temperature: f32,
+    #[serde(skip_serializing_if = "<[Value]>::is_empty")]
+    tools: &'a [Value],
     /// OpenRouter's sticky-routing key: every request of a call reaches the
     /// same provider, so its prompt cache (warmed ahead) is reused.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,6 +103,35 @@ struct StreamChoice {
 struct Delta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ToolDelta>,
+}
+
+/// A piece of a tool call (they stream in parts, by `index`).
+#[derive(Deserialize)]
+struct ToolDelta {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Deserialize)]
+struct FunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+/// A tool call as received so far.
+#[derive(Default)]
+struct ToolCall {
+    id: String,
+    name: String,
+    arguments: String,
 }
 
 pub struct OpenAiLlm {
@@ -99,6 +140,10 @@ pub struct OpenAiLlm {
     extra: Extra,
     /// One per call, sent to OpenRouter only (other APIs may reject the field).
     session_id: Option<String>,
+    tools: Vec<ToolSpec>,
+    declarations: Vec<Value>,
+    /// Tests call a local server; a tool's URL otherwise must be public.
+    allow_local_tools: bool,
 }
 
 impl OpenAiLlm {
@@ -107,6 +152,9 @@ impl OpenAiLlm {
             endpoint: Endpoint::new("LLM", &cfg.base_url, &cfg.api_key, &cfg.model, http)?,
             temperature: cfg.temperature,
             extra: cfg.extra.clone(),
+            tools: cfg.tools.clone(),
+            declarations: crate::tools::declarations(&cfg.tools),
+            allow_local_tools: false,
             session_id: cfg.base_url.contains("openrouter.ai").then(|| {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
                 format!("vesper-{:x}-{:x}", now.as_millis(), now.subsec_nanos() ^ std::process::id())
@@ -115,28 +163,76 @@ impl OpenAiLlm {
     }
 }
 
+impl OpenAiLlm {
+    /// One streaming request, `offer_tools` or not.
+    async fn request(&self, messages: &[Value], offer_tools: bool) -> anyhow::Result<vesper_http::Chunks> {
+        let tools = if offer_tools { self.declarations.as_slice() } else { &[] };
+        let body = ChatRequest { model: &self.endpoint.model, messages, stream: true, stream_options: StreamOptions { include_usage: true }, temperature: self.temperature, tools, session_id: self.session_id.as_deref(), extra: &self.extra };
+        // Ask for the usage in the final chunk (the transport records it).
+        self.endpoint.call(Task::Llm, "LLM", "chat/completions").json(&body)?.stream().await
+    }
+
+    /// What a reply needs after `generate` returns (it outlives the borrow).
+    fn shallow(&self) -> Self {
+        Self { endpoint: self.endpoint.clone(), temperature: self.temperature, extra: self.extra.clone(), session_id: self.session_id.clone(), tools: self.tools.clone(), declarations: self.declarations.clone(), allow_local_tools: self.allow_local_tools }
+    }
+}
+
+/// One reply in progress.
+struct Run {
+    llm: OpenAiLlm,
+    messages: Vec<Value>,
+    chunks: vesper_http::Chunks,
+    lines: SseLines,
+    ready: VecDeque<String>,
+    rounds: usize,
+}
+
+impl Run {
+    /// The model called tools: run them, tell it the results, read on. After
+    /// [`MAX_TOOL_ROUNDS`] it is no longer offered any, so it answers.
+    // ponytail: tool results live for this reply only, not in the context engine's history
+    async fn next_round(&mut self) -> anyhow::Result<()> {
+        let calls = std::mem::take(&mut self.lines.calls);
+        let declared: Vec<Value> = calls.values().map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.arguments } })).collect();
+        self.messages.push(json!({ "role": "assistant", "content": std::mem::take(&mut self.lines.said), "tool_calls": declared }));
+        for c in calls.values() {
+            let result = crate::tools::call(&self.llm.tools, &c.name, &c.arguments, self.llm.allow_local_tools).await;
+            self.messages.push(json!({ "role": "tool", "tool_call_id": c.id, "content": result }));
+        }
+        self.rounds += 1;
+        self.chunks = self.llm.request(&self.messages, self.rounds < MAX_TOOL_ROUNDS).await?;
+        self.lines = SseLines::default();
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl ThinkingEngine for OpenAiLlm {
     async fn generate(&self, prompt: &ChatPrompt) -> anyhow::Result<TokenStream> {
-        let messages = messages(prompt);
-        let body = ChatRequest { model: &self.endpoint.model, messages, stream: true, stream_options: StreamOptions { include_usage: true }, temperature: self.temperature, session_id: self.session_id.as_deref(), extra: &self.extra };
-        // Ask for the usage in the final chunk (the transport records it).
-        let chunks = self.endpoint.call(Task::Llm, "LLM", "chat/completions").json(&body)?.stream().await?;
-        let mut lines = SseLines::default();
-        let tokens = chunks
-            .map(move |chunk| chunk.map(|bytes| lines.push(&bytes)))
-            .flat_map(|r| match r {
-                Ok(toks) => futures::stream::iter(toks.into_iter().map(Ok).collect::<Vec<_>>()),
-                Err(e) => futures::stream::iter(vec![Err(e)]),
-            });
-        Ok(Box::pin(tokens))
+        let messages: Vec<Value> = messages(prompt).iter().map(serde_json::to_value).collect::<Result<_, _>>()?;
+        let chunks = self.request(&messages, true).await?;
+        // Tokens as they come; when the model calls tools instead, they run and it goes on.
+        let run = Run { llm: self.shallow(), messages, chunks, lines: SseLines::default(), ready: VecDeque::new(), rounds: 0 };
+        Ok(Box::pin(futures::stream::try_unfold(run, |mut run| async move {
+            loop {
+                if let Some(token) = run.ready.pop_front() {
+                    return Ok(Some((token, run)));
+                }
+                match run.chunks.next().await {
+                    Some(bytes) => run.ready.extend(run.lines.push(&bytes?)),
+                    None if run.lines.calls.is_empty() => return Ok(None),
+                    None => run.next_round().await?,
+                }
+            }
+        })))
     }
 
     /// Providers with automatic prefix caching (OpenAI, DeepSeek, … — via
     /// OpenRouter, which routes the next request to the same provider) keep
     /// this prompt's prefix for the real request.
     async fn warm(&self, prompt: &ChatPrompt) -> anyhow::Result<()> {
-        let body = WarmRequest { model: &self.endpoint.model, messages: messages(prompt), stream: false, max_tokens: 1, temperature: self.temperature, session_id: self.session_id.as_deref(), extra: &self.extra };
+        let body = WarmRequest { model: &self.endpoint.model, messages: messages(prompt), stream: false, max_tokens: 1, temperature: self.temperature, tools: &self.declarations, session_id: self.session_id.as_deref(), extra: &self.extra };
         self.endpoint.call(Task::Warm, "LLM warm-up", "chat/completions").json(&body)?.send().await?;
         Ok(())
     }
@@ -158,6 +254,10 @@ fn messages(prompt: &ChatPrompt) -> Vec<Msg<'_>> {
 #[derive(Default)]
 struct SseLines {
     buf: Vec<u8>,
+    /// Tool calls so far, by index.
+    calls: BTreeMap<usize, ToolCall>,
+    /// The text so far (it goes back with the tool calls).
+    said: String,
 }
 
 impl SseLines {
@@ -175,7 +275,22 @@ impl SseLines {
                 continue;
             }
             match serde_json::from_str::<StreamChunk>(data) {
-                Ok(chunk) => out.extend(chunk.choices.into_iter().filter_map(|c| c.delta.content).filter(|c| !c.is_empty())),
+                Ok(chunk) => {
+                    for delta in chunk.choices.into_iter().map(|c| c.delta) {
+                        for t in delta.tool_calls {
+                            let call = self.calls.entry(t.index).or_default();
+                            call.id.push_str(t.id.as_deref().unwrap_or_default());
+                            if let Some(f) = t.function {
+                                call.name.push_str(f.name.as_deref().unwrap_or_default());
+                                call.arguments.push_str(f.arguments.as_deref().unwrap_or_default());
+                            }
+                        }
+                        if let Some(text) = delta.content.filter(|c| !c.is_empty()) {
+                            self.said.push_str(&text);
+                            out.push(text);
+                        }
+                    }
+                }
                 Err(e) => tracing::debug!(target: "llm_openai", "skipping unparsable SSE line: {e}"),
             }
         }
@@ -199,5 +314,64 @@ mod tests {
             got.extend(p.push(std::slice::from_ref(b)));
         }
         assert_eq!(got, vec!["नमस्ते 👋".to_string()]);
+    }
+
+    /// A tool call in pieces: the tool runs, its result goes back, the answer is spoken.
+    #[tokio::test]
+    async fn a_tool_call_runs_and_the_reply_goes_on() {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // One port serves both: the tool, then the LLM's two rounds.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut llm_rounds = 0;
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (mut buf, mut n) = (vec![0u8; 65_536], 0);
+                loop {
+                    n += sock.read(&mut buf[n..]).await.unwrap();
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let Some(head) = text.find("\r\n\r\n") else { continue };
+                    let len = text.to_lowercase().split("content-length:").nth(1).and_then(|l| l.split("\r\n").next()?.trim().parse::<usize>().ok()).unwrap_or(0);
+                    if n >= head + 4 + len {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                log.lock().unwrap().push(text.clone());
+                let body = if text.starts_with("POST /weather") {
+                    r#"{"sky":"sunny"}"#.to_string()
+                } else {
+                    llm_rounds += 1;
+                    if llm_rounds == 1 {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Let me look. \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"ci\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ty\\\":\\\"Pune\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n".to_string()
+                    } else {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"It is sunny.\"}}]}\n\ndata: [DONE]\n\n".to_string()
+                    }
+                };
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                sock.write_all(reply.as_bytes()).await.unwrap();
+                sock.shutdown().await.ok();
+            }
+        });
+        let tool = ToolSpec { name: "weather".into(), description: "The weather".into(), url: format!("http://{addr}/weather"), bearer_token: "tok".into(), ..Default::default() };
+        let cfg = LlmConfig { base_url: format!("http://{addr}/v1"), model: "m".into(), tools: vec![tool], ..Default::default() };
+        let mut llm = OpenAiLlm::new(&cfg, Http::untraced().unwrap()).unwrap();
+        llm.allow_local_tools = true;
+        let prompt = ChatPrompt { system: String::new(), messages: vec![vesper::traits::ChatMessage::user("Weather?")] };
+        let tokens: Vec<String> = llm.generate(&prompt).await.unwrap().map(|t| t.unwrap()).collect().await;
+        assert_eq!(tokens.concat(), "Let me look. It is sunny.");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "LLM, tool, LLM");
+        assert!(seen[0].contains("\"tools\":[") && seen[0].contains("\"name\":\"weather\""), "the tool is offered");
+        assert!(seen[1].contains("\"city\":\"Pune\"") && seen[1].to_lowercase().contains("authorization: bearer tok"), "the arguments and token reach the tool: {}", seen[1]);
+        assert!(seen[2].contains("\"tool_call_id\":\"c1\"") && seen[2].contains("sunny") && seen[2].contains("\"tools\":["), "its result goes back");
+
+        // A private address is refused unless allowed (a tool in the user's settings).
+        let reply = crate::tools::call(&llm.tools, "weather", "{}", false).await;
+        assert!(reply.contains("not on the public internet"), "{reply}");
     }
 }

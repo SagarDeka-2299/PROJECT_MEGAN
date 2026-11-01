@@ -624,6 +624,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
  "vesper",
  "vesper-http",
 ]
@@ -3237,6 +3238,7 @@ dependencies = [
  "elevenlabs",
  "fish-audio",
  "flate2",
+ "futures",
  "minijinja",
  "openai-compat",
  "rtrb",

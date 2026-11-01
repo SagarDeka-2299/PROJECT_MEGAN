@@ -74,7 +74,7 @@ pub(crate) fn gate(cfg: &AppConfig) -> Option<vad_gate::GateConfig> {
         threshold_over_assistant: v.gate_threshold_over_assistant,
         num_threads: v.num_threads.max(2),
         split: v.split_voices,
-        hush: false,
+        hush: v.hush,
     })
 }
 
@@ -108,7 +108,7 @@ pub(crate) fn build_stt(http: &Http, cfg: &AppConfig, provider: &str, model: &st
 
 fn build_llm(http: &Http, cfg: &AppConfig, provider: &str, model: &str) -> anyhow::Result<Arc<dyn ThinkingEngine>> {
     let p = cfg.provider(provider)?;
-    let c = LlmConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: model.into(), temperature: cfg.llm.temperature, extra: p.extra.clone() };
+    let c = LlmConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: model.into(), temperature: cfg.llm.temperature, extra: p.extra.clone(), tools: cfg.tools.iter().filter(|t| t.enabled).cloned().collect() };
     Ok(Arc::new(OpenAiLlm::new(&c, http.clone())?))
 }
 
@@ -118,7 +118,19 @@ fn build_tts(http: &Http, cfg: &AppConfig, provider: &str, model: &str, voice: &
     let voice = if voice.is_empty() { t.voice.clone() } else { voice.into() };
     match p.api() {
         "elevenlabs" => return Ok(Arc::new(elevenlabs::ElevenTts::new(&p.base_url, &p.api_key, model, &voice, t.sample_rate, t.speed, http.clone())?)),
-        "fish" => return Ok(Arc::new(fish_audio::FishTts::new(&p.base_url, &p.api_key, model, &voice, t.sample_rate, t.speed, http.clone())?.with_live(t.live))),
+        "fish" => {
+            let options = fish_audio::FishOptions {
+                latency: t.latency.clone(),
+                temperature: t.temperature,
+                top_p: t.top_p,
+                volume: t.volume_db,
+                normalize_loudness: t.normalize_loudness,
+                quality_guard: t.quality_guard,
+                cast: t.cast.iter().map(|c| (c.name.clone(), c.voice.clone())).collect(),
+                pronunciations: t.pronunciations.iter().map(|p| (p.word.clone(), p.phonemes.clone())).collect(),
+            };
+            return Ok(Arc::new(fish_audio::FishTts::new(&p.base_url, &p.api_key, model, &voice, t.sample_rate, t.speed, http.clone())?.with_live(t.live).with_options(options)));
+        }
         _ => {}
     }
     let c = TtsConfig {
@@ -132,11 +144,18 @@ fn build_tts(http: &Http, cfg: &AppConfig, provider: &str, model: &str, voice: &
     Ok(Arc::new(OpenAiTts::new(&c, http.clone())?))
 }
 
+/// The guide the configured voice gives for writing for it (what `@tts_guide`
+/// is unless `tts.guide` replaces it).
+pub(crate) fn tts_guide(cfg: &AppConfig) -> anyhow::Result<String> {
+    let tts = build_tts(&Http::untraced()?, cfg, &cfg.tts.provider, &cfg.tts.model, "")?;
+    Ok(tts.guide().trim().to_string())
+}
+
 /// System 1: one backend serving as both turn judge and answer check.
 fn build_judge(http: &Http, cfg: &AppConfig) -> anyhow::Result<(Arc<dyn TurnJudge>, Arc<dyn AnswerCheck>)> {
     let j = &cfg.judge;
     let p = cfg.provider(&j.provider)?;
-    let c = JudgeConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: j.model.clone(), fillers: j.fillers.clone(), nudges: j.nudges.clone(), repairs: j.repairs.clone(), extra: p.extra.clone() };
+    let c = JudgeConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: j.model.clone(), fillers: j.fillers.clone(), nudges: j.nudges.clone(), repairs: j.repairs.clone(), prompts: j.prompts.clone(), extra: p.extra.clone() };
     Ok(if j.endpoint == "decisions" || j.endpoint == "systemone" {
         let judge = Arc::new(if j.endpoint == "decisions" { DecisionJudge::new(&c, http.clone())? } else { DecisionJudge::systemone(&c, http.clone())? });
         (judge.clone(), judge)
@@ -155,6 +174,28 @@ fn build_embedder(http: &Http, cfg: &AppConfig) -> anyhow::Result<Arc<dyn Embedd
 #[cfg(test)]
 mod tests {
     use vesper::traits::{ChatPrompt, Resume};
+
+    /// The live LLM (config.toml) calls a real tool and answers from it.
+    /// `cargo test -p vesperd -- --ignored the_live_llm_calls_a_tool --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn the_live_llm_calls_a_tool() {
+        use futures::StreamExt;
+        let mut cfg = vesper_link::AppConfig::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.toml"))).unwrap();
+        cfg.tools = vec![vesper::traits::ToolSpec {
+            name: "pune_weather".into(),
+            description: "The current temperature in Pune in Celsius. Always call it when asked about the weather in Pune.".into(),
+            url: "https://api.open-meteo.com/v1/forecast?latitude=18.52&longitude=73.86&current=temperature_2m".into(),
+            method: "GET".into(),
+            ..Default::default()
+        }];
+        let llm = super::build_llm(&vesper_http::Http::untraced().unwrap(), &cfg, &cfg.llm.provider, &cfg.llm.model).unwrap();
+        let prompt = ChatPrompt { system: "Answer in one short sentence.".into(), messages: vec![vesper::traits::ChatMessage::user("What's the temperature in Pune right now?")] };
+        let tokens: Vec<_> = llm.generate(&prompt).await.unwrap().map(|t| t.unwrap()).collect().await;
+        let said = tokens.concat();
+        println!("said: {said}");
+        assert!(said.chars().any(|c| c.is_ascii_digit()), "it answers with the number: {said}");
+    }
 
     /// The live system 1 (config.toml) tells a backchannel from other reasons to go on.
     /// `cargo test -p vesperd -- --ignored system_one_tells`

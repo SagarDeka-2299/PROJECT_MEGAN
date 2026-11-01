@@ -14,6 +14,66 @@
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 
+/// A tool the LLM can call: an HTTP endpoint. Its arguments go as the JSON body
+/// (POST) or as the query (GET); the reply goes back to the LLM.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolSpec {
+    pub enabled: bool,
+    pub name: String,
+    /// When to use it and what it returns: the LLM chooses by this.
+    pub description: String,
+    /// Its arguments, as a JSON Schema.
+    pub parameters: String,
+    pub url: String,
+    /// `POST` or `GET`.
+    pub method: String,
+    /// Sent as `Authorization: Bearer …` (may be empty).
+    pub bearer_token: String,
+}
+
+impl Default for ToolSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            name: String::new(),
+            description: String::new(),
+            parameters: r#"{"type":"object","properties":{}}"#.into(),
+            url: String::new(),
+            method: "POST".into(),
+            bearer_token: String::new(),
+        }
+    }
+}
+
+impl ToolSpec {
+    /// What is wrong with it, if anything.
+    pub fn check(&self) -> Result<(), String> {
+        let n = &self.name;
+        if n.is_empty() || n.len() > 64 || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Err(format!("tool `{n}`: a name is 1 to 64 letters, digits, _ or -"));
+        }
+        if !self.description.chars().any(|c| !c.is_whitespace()) {
+            return Err(format!("tool `{n}`: it needs a description (the LLM chooses by it)"));
+        }
+        if !matches!(self.method.as_str(), "POST" | "GET") {
+            return Err(format!("tool `{n}`: method must be POST or GET"));
+        }
+        if !(self.url.starts_with("https://") || self.url.starts_with("http://")) {
+            return Err(format!("tool `{n}`: the URL must start with http:// or https://"));
+        }
+        match serde_json::from_str::<serde_json::Value>(&self.parameters) {
+            Ok(v) if v.is_object() => Ok(()),
+            _ => Err(format!("tool `{n}`: parameters must be a JSON Schema object")),
+        }
+    }
+}
+
+/// The enabled tools in words (`@tools`).
+pub fn tools_guide(tools: &[ToolSpec]) -> String {
+    tools.iter().filter(|t| t.enabled).map(|t| format!("- {}: {}", t.name, t.description.trim())).collect::<Vec<_>>().join("\n")
+}
+
 /// Speaker of one [`ChatMessage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {

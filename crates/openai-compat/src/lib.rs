@@ -24,6 +24,7 @@ mod endpoint;
 mod judge;
 mod llm;
 mod stt;
+mod tools;
 mod tts;
 
 pub use decide::DecisionJudge;

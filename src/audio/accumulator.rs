@@ -111,7 +111,9 @@ const SENTENCE_ENDS: &[char] = &['.', '!', '?', ';', ','];
 ///
 /// - Past `max_len`: cut at the last space before it (snapped to a char
 ///   boundary, always at least one character).
-/// - From `min_len` on: cut after the first of `. ! ? ; ,`.
+/// - From `min_len` on: cut after the first of `. ! ? ; ,` that is not inside
+///   voice markup (`[a direction, with commas]`, `<whisper>…</whisper>`): a
+///   voice speaks each cut part on its own.
 pub fn cut_point(buffer: &str, min_len: usize, max_len: usize) -> Option<(usize, usize)> {
     if buffer.len() >= max_len {
         let mut cap = max_len;
@@ -128,7 +130,33 @@ pub fn cut_point(buffer: &str, min_len: usize, max_len: usize) -> Option<(usize,
     if buffer.len() < min_len {
         return None;
     }
-    buffer.find(SENTENCE_ENDS).map(|pos| (pos + 1, 0))
+    buffer.match_indices(SENTENCE_ENDS).map(|(pos, _)| pos).find(|&pos| !in_markup(&buffer[..pos])).map(|pos| (pos + 1, 0))
+}
+
+/// Whether `text` ends inside voice markup it opened.
+fn in_markup(text: &str) -> bool {
+    if text.rfind('[') > text.rfind(']') {
+        return true;
+    }
+    let (mut open, mut rest) = (0usize, text);
+    while let Some(at) = rest.find('<') {
+        let tail = &rest[at + 1..];
+        let Some(end) = tail.find('>') else { break };
+        let name = &tail[..end];
+        if name == "|phoneme_start|" {
+            open += 1;
+        } else if name == "|phoneme_end|" {
+            open = open.saturating_sub(1);
+        } else if let Some(closing) = name.strip_prefix('/') {
+            if closing.chars().all(char::is_alphabetic) {
+                open = open.saturating_sub(1);
+            }
+        } else if !name.is_empty() && name.chars().all(char::is_alphabetic) {
+            open += 1;
+        }
+        rest = &tail[end + 1..];
+    }
+    open > 0
 }
 
 impl Clause {
@@ -243,6 +271,18 @@ impl Chunker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_cut_inside_voice_markup() {
+        fn cut(t: &str) -> Option<&str> {
+            cut_point(t, 1, 500).map(|(end, _)| &t[..end])
+        }
+        assert_eq!(cut("[warm, amused] Hello, there."), Some("[warm, amused] Hello,"));
+        assert_eq!(cut("<whisper>Go on, go on.</whisper> Fine."), Some("<whisper>Go on, go on.</whisper> Fine."));
+        assert_eq!(cut("<whisper>Go on, go"), None, "the tag is still open");
+        assert_eq!(cut("<|phoneme_start|>A, B<|phoneme_end|>."), Some("<|phoneme_start|>A, B<|phoneme_end|>."));
+        assert_eq!(cut("if a < b, then"), Some("if a < b,"), "not markup");
+    }
 
     // ── AudioAccumulator ─────────────────────────────────────────────────────
 

@@ -17,6 +17,7 @@ tracing     = { workspace = true }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
 reqwest     = { workspace = true, features = ["multipart"] }
+tokio       = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util"] }

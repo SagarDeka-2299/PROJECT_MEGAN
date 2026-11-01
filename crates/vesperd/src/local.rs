@@ -96,6 +96,7 @@ async fn client(stream: UnixStream, backbone: Backbone, remote: Option<String>) 
                 Ok(Update::Starting(origin)) => send(&mut wr, &FromDaemon::CallStarting { origin }).await?,
                 Ok(Update::Failed(message)) => send(&mut wr, &FromDaemon::Error { message }).await?,
                 Ok(Update::Ended { reason, record }) => send(&mut wr, &FromDaemon::CallEnded { reason, record: record.map(Box::new) }).await?,
+                Ok(Update::Settings(_)) => {} // the web app's
                 Ok(Update::Voice(voice)) => send(&mut wr, &FromDaemon::Voice { voice }).await?,
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),

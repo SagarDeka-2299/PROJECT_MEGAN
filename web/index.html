@@ -291,12 +291,12 @@ header .btn { height: 34px; }
    heard is ringed in its speaker's colour; click a turn to hear it. */
 .callplayer { margin-bottom: 8px; }
 .callplayer canvas { height: 56px; }
-.callplayer.five canvas { height: 118px; }
+.callplayer.many canvas { height: 140px; }
 .callplayer { position: relative; padding-bottom: 22px; }
 .callplayer .time { position: absolute; right: 14px; bottom: 6px; min-width: 0; font-size: 11px; }
 /* one ear per lane, beside it: the column spans the canvas, a button per lane */
 .callplayer .ears { flex: none; display: flex; flex-direction: column; gap: 6px; height: 56px; } /* the lanes' heights and gaps */
-.callplayer.five .ears { height: 118px; gap: 4px; }
+.callplayer.many .ears { height: 140px; gap: 4px; }
 .callplayer .ears button { flex: 1; width: 24px; min-height: 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--hue); display: grid; place-items: center; cursor: pointer; }
 .callplayer .ears button:hover { background: var(--canvas-soft); }
 .callplayer .ears button svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
@@ -393,6 +393,68 @@ header .btn { height: 34px; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
 /* Big screens: each page is exactly one screen; its cards scroll inside. */
+/* Settings: a list of sections, then one section's fields */
+.page.settings { grid-template-columns: 200px minmax(0, 1fr); }
+.setnav { gap: 2px; padding: 12px; align-self: start; }
+.setnav button { all: unset; box-sizing: border-box; display: block; width: 100%; padding: 8px 12px; border-radius: 10px; font: 500 13.5px/1.3 var(--sans); color: var(--body); cursor: pointer; }
+.setnav button:hover { background: var(--canvas-soft); }
+.setnav button.on { background: var(--strong); color: var(--ink); }
+.setnav button:focus-visible { outline: 2px solid var(--ink-2); outline-offset: 1px; }
+.setmain { padding: 0; overflow: hidden; }
+.setbody { flex: 1; min-height: 0; overflow-y: auto; padding: 22px 24px; }
+.setbody h2 { margin: 0; font: 500 24px/1.2 var(--sans); color: var(--ink); }
+.setbody > .note { margin: 4px 0 0; font-size: 13.5px; }
+.setgroup { margin-top: 24px; padding-top: 18px; border-top: 1px solid var(--hairline); }
+.setgroup h3 { margin: 0 0 12px; font: 600 14px/1.3 var(--sans); color: var(--ink); }
+.setgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px 16px; align-items: start; }
+.setgrid .wide, .settool .wide { grid-column: 1 / -1; }
+.setgrid label, .setprompt > label { display: grid; gap: 6px; font: 500 12.5px/1.3 var(--sans); color: var(--ink-2); min-width: 0; }
+.setgrid small, .setprompt > small { display: block; font: 400 12px/1.4 var(--sans); color: var(--muted); }
+.setbody select, .setbody textarea, .setbody input[type=text], .setbody input[type=url], .setbody input[type=password], .setbody input[type=number] { box-sizing: border-box; width: 100%; min-width: 0; font: 400 14px/1.4 var(--sans); padding: 9px 12px; border-radius: 10px; border: 1px solid var(--hairline); background: var(--canvas-soft); color: var(--ink); resize: vertical; }
+.setbody .mono { font: 400 12.5px/1.5 var(--mono); }
+.setbody :is(select, textarea, input):focus-visible { outline: 2px solid var(--ink-2); outline-offset: 1px; }
+.setgrid label.settoggle, .settoggle { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 10px; font: 500 13.5px/1.4 var(--sans); color: var(--ink); cursor: pointer; }
+.settoggle input { position: absolute; opacity: 0; width: 34px; height: 20px; margin: 0; cursor: pointer; }
+.settoggle .sw { position: relative; width: 34px; height: 20px; border-radius: 999px; background: var(--hairline-strong); transition: background 0.15s; }
+.settoggle .sw::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--card); transition: transform 0.15s; }
+.settoggle input:checked + .sw { background: var(--ink-2); }
+.settoggle input:checked + .sw::after { transform: translateX(14px); }
+.settoggle input:focus-visible + .sw { outline: 2px solid var(--ink-2); outline-offset: 2px; }
+.setauto { grid-column: 1 / -1; font-size: 12.5px; color: var(--muted); }
+.setauto summary { cursor: pointer; }
+.setauto pre { margin: 8px 0 0; padding: 10px 12px; max-height: 240px; overflow: auto; white-space: pre-wrap; border-radius: 10px; background: var(--canvas-soft); font: 400 12.5px/1.5 var(--mono); color: var(--body); }
+.setprompt { display: grid; gap: 6px; }
+.promptbox { position: relative; }
+.promptback, .promptbox textarea { box-sizing: border-box; width: 100%; margin: 0; padding: 12px 14px; border-radius: 10px; font: 400 13px/1.6 var(--mono); letter-spacing: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.promptback { position: absolute; inset: 0; overflow: hidden; border: 1px solid var(--hairline); background: var(--canvas-soft); color: transparent; pointer-events: none; }
+.promptback mark { color: transparent; background: color-mix(in srgb, var(--lavender) 45%, transparent); border-radius: 4px; }
+.promptback mark.bad { background: color-mix(in srgb, var(--error) 22%, transparent); }
+.setbody .promptbox textarea { position: relative; display: block; font: 400 13px/1.6 var(--mono); letter-spacing: 0; padding: 12px 14px; background: transparent; }
+.atmenu { position: absolute; z-index: 5; width: min(420px, 100%); max-height: 240px; overflow-y: auto; padding: 4px; border-radius: 12px; border: 1px solid var(--hairline-strong); background: var(--card); box-shadow: var(--shadow); }
+.atitem { display: grid; gap: 1px; padding: 7px 10px; border-radius: 8px; cursor: pointer; font-size: 12.5px; line-height: 1.35; color: var(--muted); }
+.atitem b { font: 500 13px/1.3 var(--mono); color: var(--ink); }
+.atitem.on, .atitem:hover { background: var(--strong); }
+.atchips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.settools { display: grid; gap: 12px; margin: 20px 0 14px; }
+.settool { margin: 0; padding: 14px 16px; border: 1px solid var(--hairline); border-radius: 12px; min-width: 0; }
+.settoolhead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.settoolhead .link { border: 0; background: none; padding: 4px 2px; font: 500 12.5px/1.3 var(--sans); color: var(--muted); text-decoration: underline; cursor: pointer; }
+.settoolhead .link:hover { color: var(--error); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.setbar { flex: none; display: flex; align-items: center; gap: 10px; padding: 12px 24px; border-top: 1px solid var(--hairline); }
+.setbar .note { margin-right: auto; }
+.setbar .btn { height: 36px; }
+@media (max-width: 1080px) {
+  .page.settings { grid-template-columns: minmax(0, 1fr); }
+  .setnav { flex-direction: row; flex-wrap: wrap; }
+  .setnav button { width: auto; }
+  .setbody { overflow: visible; }
+}
+@media (max-width: 640px) {
+  .setbody { padding: 18px 16px; }
+  .setbar { padding: 12px 16px; flex-wrap: wrap; }
+  .setgrid { grid-template-columns: minmax(0, 1fr); }
+}
 @media (min-width: 1081px) and (min-height: 620px) {
   .wrap { height: 100vh; display: flex; flex-direction: column; }
   .page { flex: 1; min-height: 0; }
@@ -450,6 +512,7 @@ header .btn { height: 34px; }
       <button class="tab" role="tab" id="tabAnalytics" data-tab="analytics" aria-selected="false" aria-controls="page-analytics">Analytics</button>
       <button class="tab" role="tab" id="tabVoices" data-tab="voices" aria-selected="false" aria-controls="page-voices">Voices</button>
       <button class="tab" role="tab" id="tabConfig" data-tab="config" aria-selected="false" aria-controls="page-config">Config</button>
+      <button class="tab" role="tab" id="tabSettings" data-tab="settings" aria-selected="false" aria-controls="page-settings">Settings</button>
     </nav>
     <div class="spacer"></div>
     <input class="addr" id="backbone" aria-label="vesperd address" title="vesperd's remote door (Enter to connect)" spellcheck="false" autocomplete="off">
@@ -471,6 +534,7 @@ header .btn { height: 34px; }
         <div class="who">You<small id="youState">quiet</small></div><canvas class="wave" id="waveYou"></canvas>
         <div class="who dim">Voice 1<small id="vState0">not split</small></div><canvas class="wave split" id="waveV0" aria-label="the first voice the splitter found"></canvas>
         <div class="who dim">Voice 2<small id="vState1">not split</small></div><canvas class="wave split" id="waveV1" aria-label="the second voice the splitter found"></canvas>
+        <div class="who dim">Voice 3<small id="vState2">not split</small></div><canvas class="wave split" id="waveV2" aria-label="the third voice the splitter found"></canvas>
         <div class="who">VESPER<small id="vesState">quiet</small></div><canvas class="wave" id="waveVes"></canvas>
       </div>
     </section>
@@ -642,10 +706,8 @@ header .btn { height: 34px; }
         <button class="seg" role="tab" data-lib="skills" aria-selected="false">Skills</button>
       </div>
       <div class="libpane" data-pane="tools">
-        <p class="note">No tools yet. Ask the config agent for one, or add one by hand.</p>
-        <details class="manual"><summary>Add a tool by hand</summary>
-          <div class="form"><label>Name<input type="text" placeholder="e.g. weather" disabled></label><label>What it does<textarea rows="3" placeholder="When VESPER should use it, and what it returns" disabled></textarea></label><label>Endpoint URL<input type="url" placeholder="https://…" disabled></label><div class="row"><span class="spacer"></span><button class="btn primary" disabled>Save tool</button></div></div>
-        </details>
+        <p class="note">Tools are set up in Settings.</p>
+        <button type="button" class="btn" id="openToolSettings">Open tool settings</button>
       </div>
       <div class="libpane" data-pane="mcp" hidden>
         <p class="note">No MCP servers connected.</p>
@@ -659,6 +721,13 @@ header .btn { height: 34px; }
           <div class="form"><label>Name<input type="text" placeholder="e.g. booking a table" disabled></label><label>Instructions<textarea rows="5" placeholder="How VESPER should go about it" disabled></textarea></label><div class="row"><span class="spacer"></span><button class="btn primary" disabled>Save skill</button></div></div>
         </details>
       </div>
+    </section>
+  </main>
+  <main class="page settings" id="page-settings" role="tabpanel" aria-labelledby="tabSettings" hidden>
+    <nav class="card setnav" id="setNav" aria-label="Settings sections"><button type="button" data-set="models">Models</button><button type="button" data-set="prompt">Prompt</button><button type="button" data-set="hearing">Hearing</button><button type="button" data-set="timing">Delays</button><button type="button" data-set="chunks">Chunks</button><button type="button" data-set="system1">System 1</button><button type="button" data-set="tools">Tools</button></nav>
+    <section class="card setmain">
+      <div class="setbody" id="setBody"></div><datalist id="fishModels"><option value="drama-3"><option value="s2.1-pro"><option value="s2.1-pro-free"><option value="s2-pro"></datalist>
+      <div class="setbar"><span class="note" id="setState" role="status"></span><button type="button" class="btn" id="setUndo" disabled>Undo changes</button><button type="button" class="btn primary" id="setSave" disabled>Save</button></div>
     </section>
   </main>
 </div>
@@ -1098,19 +1167,19 @@ $('zoomFit').onclick = () => setZoom(1);
 
 // ── waveforms: 1 sample / 40 ms, drawn every frame: you, the other voices the
 // splitter found (one lane: the louder above the line, the other below), VESPER ──
-const hist = { you: new Array(240).fill(0), ves: new Array(240).fill(0), v0: new Array(240).fill(0), v1: new Array(240).fill(0) };
+const hist = { you: new Array(240).fill(0), ves: new Array(240).fill(0), v0: new Array(240).fill(0), v1: new Array(240).fill(0), v2: new Array(240).fill(0) };
 // The splitter's voices: each one's level, and which is yours (none: -1).
-let lvlYou = 0, lvlVes = 0, vesAt = 0, lvlV = [0, 0], userV = -1, splitAt = -1e9;
-const VOICE_HUE = ['--lavender', '--mint'];
+let lvlYou = 0, lvlVes = 0, vesAt = 0, lvlV = [0, 0, 0], userV = -1, splitAt = -1e9;
+const VOICE_HUE = ['--lavender', '--mint', '--rose'];
 setInterval(() => {
   if (!inCall) return; // between calls the lanes stand still
   if (now() - vesAt > 120) lvlVes *= 0.5; // no playback events → falls to silence
-  if (now() - splitAt > 300) lvlV = lvlV.map((v) => v * 0.5); // a split covers a hop (250 ms)
-  for (const [k, v] of [['you', lvlYou], ['ves', lvlVes], ['v0', lvlV[0]], ['v1', lvlV[1]]]) { hist[k].push(v); hist[k].shift(); }
+  if (now() - splitAt > 600) lvlV = lvlV.map((v) => v * 0.5); // a split covers 500 ms
+  for (const [k, v] of [['you', lvlYou], ['ves', lvlVes], ['v0', lvlV[0]], ['v1', lvlV[1]], ['v2', lvlV[2]]]) { hist[k].push(v); hist[k].shift(); }
 }, SLOT);
-// One hop split into voices: each one's level, and which is yours.
+// A split into voices: each one's level, and which is yours.
 function onSplit(levels, user) {
-  lvlV = [0, 1].map((i) => levels[i] || 0); userV = user ?? -1; splitAt = now();
+  lvlV = [0, 1, 2].map((i) => levels[i] || 0); userV = user ?? -1; splitAt = now();
 }
 function drawWave(canvas, data, color) {
   const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
@@ -1130,7 +1199,7 @@ const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValu
 function frame() {
   drawWave($('waveYou'), hist.you, cssVar('--you'));
   drawWave($('waveVes'), hist.ves, cssVar('--vesper'));
-  for (let i = 0; i < 2; i++) drawWave($('waveV' + i), hist['v' + i], cssVar(VOICE_HUE[i]));
+  for (let i = 0; i < 3; i++) drawWave($('waveV' + i), hist['v' + i], cssVar(VOICE_HUE[i]));
   drawTimeline();
   const orb = $('orb'), level = snap && snap.phase === 'speaking' ? lvlVes : lvlYou;
   orb.style.setProperty('--s', (1 + Math.min(0.14, Math.sqrt(level / 0.2) * 0.14)).toFixed(3));
@@ -1272,7 +1341,7 @@ function laneStates() {
   const t = now(), playing = t - vesAt < 250 && lvlVes > 0.002, split = t - splitAt < 400;
   $('vesState').textContent = playing ? 'speaking' : 'quiet';
   $('youState').textContent = snap.user.speaking ? 'speaking' : 'quiet';
-  for (let i = 0; i < 2; i++) $('vState' + i).textContent = split ? (i === userV ? 'yours' : lvlV[i] > 0.004 ? 'heard' : 'quiet') : splitAt > 0 ? 'quiet' : 'not split';
+  for (let i = 0; i < 3; i++) $('vState' + i).textContent = split ? (i === userV ? 'yours' : lvlV[i] > 0.004 ? 'heard' : 'quiet') : splitAt > 0 ? 'quiet' : 'not split';
 }
 
 // ── controls ─────────────────────────────────────────────────────────────
@@ -1302,7 +1371,7 @@ const FADE_OUT_S = 0.08;
 function newBus(ctx) { const g = ctx.createGain(); g.connect(ctx.destination); return g; }
 async function openMic() {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error('the browser allows it only on a secure page: open this file locally, from localhost, or over HTTPS');
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false, channelCount: 1 } });
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: setBase?.vad.browser_noise_suppression ?? true, autoGainControl: false, channelCount: 1 } });
   const ctx = new AudioContext();
   await ctx.resume();
   // ponytail: ScriptProcessorNode is deprecated but needs no module file, so
@@ -1492,8 +1561,8 @@ const EAR = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 9a5.5 5.5
 const EAR_OFF = EAR.replace('</svg>', '<path d="M4 4l16 16"/></svg>');
 // The recording's tracks, in the order they are shown: channel, name, colour.
 // The split voices start silenced: what came in and VESPER play.
-const QUIET_TRACKS = [2, 3, 4];
-const TRACKS = [[0, 'You (mic)', '--you'], [2, 'Voice 1', '--lavender'], [3, 'Voice 2', '--mint'], [4, 'Sent to STT', '--rose'], [1, 'VESPER', '--vesper']];
+const QUIET_TRACKS = [2, 3, 4, 5];
+const TRACKS = [[0, 'You (mic)', '--you'], [2, 'Voice 1', '--lavender'], [3, 'Voice 2', '--mint'], [4, 'Voice 3', '--rose'], [5, 'Sent to STT', '--ink-2'], [1, 'VESPER', '--vesper']];
 class CallPlayer {
   constructor(el, onTime) {
     this.el = el; this.onTime = onTime; this.peaks = null; this.url = null;
@@ -1509,9 +1578,9 @@ class CallPlayer {
   // Each track through its own gain, so any can be heard or silenced (built on the first play: it needs a user's click).
   graph() {
     if (this.gains) return;
-    const ctx = this.ctx = new AudioContext(), src = ctx.createMediaElementSource(this.audio), split = ctx.createChannelSplitter(5);
+    const ctx = this.ctx = new AudioContext(), src = ctx.createMediaElementSource(this.audio), split = ctx.createChannelSplitter(6);
     src.connect(split);
-    this.gains = [0, 1, 2, 3, 4].map((ch) => { const g = ctx.createGain(); split.connect(g, ch); g.connect(ctx.destination); return g; });
+    this.gains = [0, 1, 2, 3, 4, 5].map((ch) => { const g = ctx.createGain(); split.connect(g, ch); g.connect(ctx.destination); return g; });
     this.mute();
   }
   mute() { if (this.gains) this.gains.forEach((g, ch) => (g.gain.value = this.muted.has(ch) ? 0 : 1)); }
@@ -1543,7 +1612,7 @@ class CallPlayer {
       this.heard = buf.numberOfChannels > 1 ? heardRuns(buf.getChannelData(1), buf.sampleRate) : null;
       const top = Math.max(...raw.flat(), 1e-4);
       this.peaks = raw.map((p) => p.map((v) => Math.sqrt(v / top)));
-      this.el.classList.toggle('five', this.tracks.length > 2); this.keys();
+      this.el.classList.toggle('many', this.tracks.length > 2); this.keys();
       if (this.audio.src) URL.revokeObjectURL(this.audio.src);
       this.audio.src = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
       this.duration = buf.duration; this.btn.disabled = false;
@@ -1897,7 +1966,7 @@ $('callList').onclick = (e) => { const b = e.target.closest('[data-call]'); if (
 // ── pages: Live (only the call in progress; cleared when it ends), History
 // (a saved call: its conversation, pipeline, usage and latency), Voices,
 // Config. The conversation and pipeline cards move between Live and History. ──
-const PAGES = ['live', 'history', 'analytics', 'voices', 'config'];
+const PAGES = ['live', 'history', 'analytics', 'voices', 'config', 'settings'];
 let tab = 'live';
 function setTab(t) {
   tab = t;
@@ -1947,7 +2016,7 @@ function pickCall() {
 }
 function remember() {
   const cv = document.querySelector('[data-cview].on')?.dataset.cview || 'chat';
-  const parts = [tab, ...(tab === 'history' && view !== 'live' && view !== 'none' ? [view] : []), ...((tab === 'live' || tab === 'history') && cv !== 'chat' ? [cv] : [])];
+  const parts = [tab, ...(tab === 'history' && view !== 'live' && view !== 'none' ? [view] : []), ...((tab === 'live' || tab === 'history') && cv !== 'chat' ? [cv] : []), ...(tab === 'settings' ? [setSection] : [])];
   const hash = '#' + parts.join('/');
   if (location.hash !== hash) history.replaceState(null, '', hash);
 }
@@ -1956,6 +2025,7 @@ function restore() {
   if (!PAGES.includes(t)) return;
   const cv = rest.find((x) => x in CPANES), id = rest.find((x) => !(x in CPANES));
   if (t === 'history' && id) wanted = id;
+  if (t === 'settings' && SETTINGS.some((x) => x.id === rest[0])) setSection = rest[0];
   setTab(t);
   if (cv && (t === 'history' || !['pipe', 'usage', 'lat'].includes(cv))) setCview(cv);
 }
@@ -1975,6 +2045,330 @@ function drawAgent(a) {
   $('agentVoices').innerHTML = `<div class="vitem active"><div class="vavatar" title="gender not set" aria-hidden="true">⚲</div><div class="vinfo"><div class="vname">Current voice</div><div class="vmeta">${esc(a.provider)} · ${esc(a.model)} · ${esc(id)}</div><div class="vmeta">⚲ gender not set</div></div><span class="badge">Active</span></div>`;
   $('agentFillers').innerHTML = (a.fillers || []).length ? a.fillers.map((f) => `<span class="cap plain">${esc(f)}</span>`).join('') : '<span class="note">No fillers set.</span>';
 }
+
+// ── Settings: everything the config lets the web app change (for the next call) ──
+const n = (path, label, help, step) => ({ path, label, help, kind: 'number', step });
+const SETTINGS = [
+  { id: 'models', title: 'Models', intro: 'Who hears, thinks and speaks. Keys and provider addresses stay on the server.', groups: [
+    { title: 'Speech to text', fields: [
+      { path: 'stt.provider', label: 'Provider', kind: 'provider', task: 'stt' },
+      { path: 'stt.model', label: 'Model', kind: 'text' },
+      { path: 'stt.language', label: 'Language', kind: 'text', help: 'A language code such as en. Empty: detect it.' },
+      { path: 'stt.fallbacks', label: 'Fallbacks', kind: 'routes', help: 'One per line: provider model. Used in order if the provider fails.' },
+    ] },
+    { title: 'LLM', fields: [
+      { path: 'llm.provider', label: 'Provider', kind: 'provider', task: 'llm' },
+      { path: 'llm.model', label: 'Model', kind: 'text' },
+      n('llm.temperature', 'Temperature', 'Higher is more varied.', 0.05),
+      { path: 'llm.fallbacks', label: 'Fallbacks', kind: 'routes', help: 'One per line: provider model.' },
+      { path: 'llm.summarizer.provider', label: 'Summarizer provider', kind: 'provider', task: 'llm', none: 'Same as the LLM' },
+      { path: 'llm.summarizer.model', label: 'Summarizer model', kind: 'text', help: 'Folds older turns into a summary.' },
+    ] },
+    { title: 'Text to speech', fields: [
+      { path: 'tts.provider', label: 'Provider', kind: 'provider', task: 'tts' },
+      { path: 'tts.model', label: 'Model', kind: 'text', list: 'fishModels', help: 'Fish: a misspelled model is served as s2.1-pro with no error. drama-3 is paid per byte of text.' },
+      { path: 'tts.voice', label: 'Voice', kind: 'text' },
+      n('tts.speed', 'Speed', '1 is normal.', 0.05),
+      n('tts.sample_rate', 'Sample rate (Hz)', 'The rate of the audio the provider returns.'),
+      { path: 'tts.live', label: 'Keep one live session per reply', kind: 'toggle', help: 'No wait between sentences, where the provider offers it.' },
+      { path: 'tts.fallbacks', label: 'Fallbacks', kind: 'routes', voice: true, help: 'One per line: provider model voice.' },
+    ] },
+    { title: 'Fish Audio performance', fields: [
+      { path: 'tts.latency', label: 'Latency', kind: 'select', options: ['balanced', 'low', 'normal'], help: 'normal is the best quality and the slowest.' },
+      n('tts.temperature', 'Expressiveness', 'Higher is more varied, lower is more consistent (0 to 1).', 0.05),
+      n('tts.top_p', 'Diversity', 'From 0 to 1.', 0.05),
+      n('tts.volume_db', 'Volume (dB)', '0 leaves it unchanged.', 1),
+      { path: 'tts.normalize_loudness', label: 'Even out loudness', kind: 'toggle' },
+      { path: 'tts.quality_guard', label: 'Quality guard', kind: 'toggle' },
+      { path: 'tts.cast', label: 'More voices', kind: 'pairs', a: 'name', b: 'voice', sep: ' ', placeholder: 'Captain bf322df2096a46f18c579d0baa36f41d', help: 'One per line: a one-word name, then its voice ID. The LLM can give them lines in stories and role play (@tts_guide tells it how).' },
+      { path: 'tts.pronunciations', label: 'Pronunciations', kind: 'pairs', a: 'word', b: 'phonemes', sep: '=', placeholder: 'Vesper = V EH1 S P ER0', help: 'One per line: word = phonemes (English: Arpabet; Chinese: pinyin; Japanese: romaji).' },
+    ] },
+  ] },
+  { id: 'prompt', title: 'Prompt', intro: 'What the LLM is told on every turn.', groups: [
+    { title: 'System prompt', fields: [
+      { path: 'context.system_instruction', label: 'Template', kind: 'prompt', help: 'Type @ to add a variable. Parts you don\'t name are still added around the prompt.' },
+      { path: 'context.session_instruction', label: 'Session instruction', kind: 'area', rows: 3, help: 'An extra instruction (@session).' },
+    ] },
+    { title: 'TTS guide', fields: [
+      { path: 'tts.guide', label: 'Your guide', kind: 'area', rows: 6, mono: true, help: 'How to write for this voice (@tts_guide). Empty: the guide below, which the voice gives itself.' },
+      { kind: 'autoguide' },
+    ] },
+    { title: 'Memory', fields: [
+      n('context.working_set_max_turns', 'Turns kept word for word'),
+      n('context.head_compact_turns', 'Turns summarized at a time', 'Must not exceed the turns kept.'),
+      n('context.compose_budget_tokens', 'Prompt budget (tokens)'),
+      n('context.recall_top_k', 'Earlier turns recalled'),
+      n('context.summary_target_chars', 'Summary length (characters)'),
+    ] },
+  ] },
+  { id: 'hearing', title: 'Hearing', intro: 'What reaches speech to text.', groups: [
+    { title: 'Noise and other voices', fields: [
+      { path: 'vad.hush', label: 'Background voice suppression (Hush)', kind: 'toggle', help: 'Cleans your split voice before STT. Makes it quieter and costs CPU.' },
+      { path: 'vad.browser_noise_suppression', label: 'Browser noise suppression', kind: 'toggle', help: 'On the call\'s mic in this web app.' },
+      { path: 'vad.split_voices', label: 'Split voices', kind: 'toggle', help: 'With a voice enrolled, only your split voice reaches STT. Off: the mic does.' },
+    ] },
+    { title: 'Voice gate', fields: [
+      n('vad.gate_threshold', 'Your voice: match needed', 'Similarity to your voiceprint that counts as you.', 0.01),
+      n('vad.gate_threshold_over_assistant', 'Match needed while VESPER speaks', 'Lower: your voice is mixed with VESPER\'s.', 0.01),
+      n('vad.gate_floor_dbfs', 'Quietest voice (dBFS)', 'Anything quieter is not voice.', 1),
+      n('vad.num_threads', 'Threads'),
+    ] },
+    { title: 'Without an enrolled voice', fields: [
+      { path: 'vad.backend', label: 'Detector', kind: 'select', options: ['silero', 'energy'] },
+      n('vad.threshold', 'Silero threshold', '', 0.01),
+      n('vad.energy_threshold', 'Energy threshold', '', 0.001),
+    ] },
+  ] },
+  { id: 'timing', title: 'Delays', intro: 'Every wait, in milliseconds unless it says otherwise.', groups: [
+    { title: 'Turns', fields: [
+      n('blueprint.silence_timeout_ms', 'Silence that ends a turn'),
+      n('blueprint.pause_flush_ms', 'Pause before words go to STT', 'Must be below the silence that ends a turn.'),
+      n('blueprint.nudge_after_ms', 'Dead air before asking you to go on', 'Counted after a filler ends.'),
+      n('blueprint.judge_min_chars', 'Characters before System 1 judges'),
+    ] },
+    { title: 'Audio', fields: [
+      n('blueprint.speech_pad_before_ms', 'Audio kept before speech'),
+      n('blueprint.speech_pad_after_ms', 'Audio kept after speech'),
+      n('blueprint.output_lead_ms', 'Audio sent ahead of playback'),
+      n('blueprint.output_latency_ms', 'Extra device delay'),
+      n('blueprint.resume_rewind_ms', 'Rewind when resuming a held reply'),
+    ] },
+    { title: 'Providers', fields: [
+      n('blueprint.embed_timeout_ms', 'Answer cache lookup timeout'),
+      n('blueprint.retry_attempts', 'Retries'),
+      n('blueprint.retry_backoff_ms', 'Wait between retries'),
+      n('blueprint.provider_cooldown_ms', 'Time a failed provider is skipped'),
+    ] },
+  ] },
+  { id: 'chunks', title: 'Chunks', intro: 'How audio and text are cut up and queued.', groups: [
+    { title: 'Audio', fields: [
+      n('blueprint.vad_chunk_duration_ms', 'Mic chunk (ms)'),
+      n('blueprint.asr_chunk_duration_ms', 'Longest STT segment (ms)'),
+      n('blueprint.output_chunk_duration_ms', 'Playback chunk (ms)'),
+    ] },
+    { title: 'Text to the voice', fields: [
+      n('blueprint.str_accumulator_min_len', 'Shortest piece (characters)'),
+      n('blueprint.str_accumulator_max_len', 'Longest piece (characters)'),
+      n('blueprint.tts_max_segment_chars', 'Longest TTS request (characters)'),
+    ] },
+    { title: 'Queues and recovery', fields: [
+      n('blueprint.text_queue_capacity', 'Text queue'),
+      n('blueprint.audio_out_queue_capacity', 'Audio queue'),
+      n('blueprint.output_queue_capacity', 'Output queue'),
+      n('blueprint.event_queue_capacity', 'Event queue'),
+      n('context.channel_capacity', 'Context queue'),
+      n('blueprint.max_stage_restarts', 'Stage restarts allowed'),
+      n('blueprint.stage_restart_window_ms', 'Restart window (ms)'),
+      n('blueprint.max_consecutive_failures', 'Failures in a row before giving up'),
+    ] },
+  ] },
+  { id: 'system1', title: 'System 1', intro: 'The quick judgements made around the LLM, and what each one is asked.', groups: [
+    { title: 'Turn judge', fields: [
+      { path: 'judge.enabled', label: 'Enabled', kind: 'toggle', help: 'Off: only the silence timer ends a turn.' },
+      { path: 'judge.provider', label: 'Provider', kind: 'provider', task: 'judge' },
+      { path: 'judge.model', label: 'Model', kind: 'text' },
+      { path: 'judge.endpoint', label: 'Endpoint', kind: 'select', options: ['decisions', 'systemone', 'chat'], help: 'The questions below apply to decisions and systemone.' },
+    ] },
+    { title: 'Is the turn finished?', wide: true, fields: [
+      { path: 'judge.prompts.complete', label: 'Question', kind: 'area', rows: 3 },
+      { path: 'judge.prompts.complete_yes', label: '"Yes" means', kind: 'area', rows: 2 },
+      { path: 'judge.prompts.complete_no', label: '"No" means', kind: 'area', rows: 2 },
+    ] },
+    { title: 'Fillers', wide: true, fields: [
+      { path: 'judge.fillers', label: 'Phrases', kind: 'lines', help: 'One per line. Empty: this module is off.' },
+      { path: 'judge.prompts.filler', label: 'Question', kind: 'area', rows: 2 },
+      { path: 'judge.prompts.filler_none', label: '"None" means', kind: 'area', rows: 2 },
+    ] },
+    { title: 'Repairs', wide: true, fields: [
+      { path: 'judge.repairs', label: 'Phrases', kind: 'lines', help: 'One per line. Empty: this module is off.' },
+      { path: 'judge.prompts.repair', label: 'Question', kind: 'area', rows: 5 },
+      { path: 'judge.prompts.repair_pass', label: '"Pass" means', kind: 'area', rows: 2 },
+    ] },
+    { title: 'Nudges', wide: true, fields: [
+      { path: 'judge.nudges', label: 'Phrases', kind: 'lines', help: 'One per line. Empty: this module is off.' },
+      { path: 'judge.prompts.nudge', label: 'Question', kind: 'area', rows: 2 },
+    ] },
+    { title: 'Answer cache', fields: [
+      { path: 'cache.enabled', label: 'Enabled', kind: 'toggle', help: 'Reuses answers to similar questions.' },
+      { path: 'cache.provider', label: 'Embedding provider', kind: 'provider', task: 'cache' },
+      { path: 'cache.model', label: 'Embedding model', kind: 'text' },
+      n('blueprint.semantic_cache_threshold', 'Similarity needed', '', 0.01),
+    ] },
+    { title: 'May a cached answer be used?', wide: true, fields: [
+      { path: 'judge.prompts.answer_check', label: 'Question', kind: 'area', rows: 2 },
+      { path: 'judge.prompts.answer_check_yes', label: '"Yes" means', kind: 'area', rows: 2 },
+      { path: 'judge.prompts.answer_check_no', label: '"No" means', kind: 'area', rows: 2 },
+    ] },
+    { title: 'A sound over VESPER', wide: true, fields: [
+      { path: 'blueprint.resume_after_noise', label: 'Hold the reply and judge the sound', kind: 'toggle', help: 'Off: any speech interrupts at once.' },
+      { path: 'fillers.enabled', label: 'Recognize your fillers by sound', kind: 'toggle' },
+      { path: 'fillers.presets', label: 'Your starting fillers', kind: 'lines', help: 'One per line.' },
+      { path: 'judge.prompts.resume', label: 'Question', kind: 'area', rows: 2 },
+      { path: 'judge.prompts.resume_new', label: '"A new filler" means', kind: 'area', rows: 2 },
+      { path: 'judge.prompts.resume_continue', label: '"Go on" means', kind: 'area', rows: 3 },
+      { path: 'judge.prompts.resume_answer', label: '"Answer" means', kind: 'area', rows: 3 },
+    ] },
+  ] },
+  { id: 'tools', title: 'Tools', intro: 'HTTP endpoints the LLM can call during a reply. Public internet addresses only.', groups: [] },
+];
+let setBase = null, setCfg = null, setSection = 'models', setSaving = false;
+const clone = (o) => JSON.parse(JSON.stringify(o));
+const getPath = (o, p) => p.split('.').reduce((x, k) => x?.[k], o);
+const setPath = (o, p, v) => { const ks = p.split('.'), last = ks.pop(); ks.reduce((x, k) => x[k], o)[last] = v; };
+const SET_SECTIONS = ['blueprint', 'context', 'vad', 'stt', 'judge', 'llm', 'tts', 'cache', 'fillers', 'tools'];
+const setDirty = () => setCfg && setBase && SET_SECTIONS.some((k) => JSON.stringify(setCfg[k]) !== JSON.stringify(setBase[k]));
+const shortNum = (v) => (typeof v === 'number' && !Number.isInteger(v) ? +v.toPrecision(6) : v);
+const routesText = (list) => (list || []).map((r) => [r.provider, r.model, r.voice].filter(Boolean).join(' ')).join('\n');
+const pairsOf = (text, a, b, sep) => text.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => { const at = l.indexOf(sep); return { [a]: (at < 0 ? l : l.slice(0, at)).trim(), [b]: (at < 0 ? '' : l.slice(at + 1)).trim() }; });
+const routesOf = (text) => text.split('\n').map((l) => l.trim().split(/\s+/)).filter((w) => w[0]).map(([provider, model = '', voice = '']) => ({ provider, model, voice }));
+
+function setField(f, id) {
+  if (f.kind === 'autoguide') return `<details class="setauto"><summary>The guide this voice gives</summary><pre>${esc(setBase.tts_guide_auto || 'None available for this voice.')}</pre></details>`;
+  const v = getPath(setCfg, f.path), help = f.help ? `<small>${esc(f.help)}</small>` : '';
+  const attr = `id="${id}" data-path="${f.path}" data-kind="${f.kind}"`;
+  if (f.kind === 'toggle') return `<label class="settoggle wide"><input type="checkbox" role="switch" ${attr} ${v ? 'checked' : ''}><span class="sw" aria-hidden="true"></span><span>${esc(f.label)}${help}</span></label>`;
+  let input;
+  if (f.kind === 'provider' || f.kind === 'select') {
+    const names = f.kind === 'select' ? f.options : setBase.providers.filter((p) => p.serves.includes(f.task)).map((p) => p.name);
+    const opts = [...(f.none ? [['', f.none]] : []), ...names.map((x) => [x, x]), ...(v && !names.includes(v) ? [[v, v]] : [])];
+    input = `<select ${attr}>${opts.map(([val, text]) => `<option value="${esc(val)}" ${val === v ? 'selected' : ''}>${esc(text)}</option>`).join('')}</select>`;
+  } else if (f.kind === 'number') input = `<input type="number" step="${f.step || 1}" ${attr} value="${esc(shortNum(v))}">`;
+  else if (f.kind === 'prompt') return setPrompt(f, id, v, help);
+  else if (f.kind === 'area') input = `<textarea rows="${f.rows || 3}" class="${f.mono ? 'mono' : ''}" ${attr}>${esc(v)}</textarea>`;
+  else if (f.kind === 'lines') input = `<textarea rows="${Math.max(3, Math.min(8, (v || []).length))}" ${attr}>${esc((v || []).join('\n'))}</textarea>`;
+  else if (f.kind === 'pairs') input = `<textarea rows="2" class="mono" spellcheck="false" placeholder="${esc(f.placeholder)}" data-a="${f.a}" data-b="${f.b}" data-sep="${esc(f.sep)}" ${attr}>${esc((v || []).map((x) => (f.sep === '=' ? `${x[f.a]} = ${x[f.b]}` : `${x[f.a]} ${x[f.b]}`)).join('\n'))}</textarea>`;
+  else if (f.kind === 'routes') input = `<textarea rows="2" class="mono" spellcheck="false" placeholder="provider model${f.voice ? ' voice' : ''}" ${attr}>${esc(routesText(v))}</textarea>`;
+  else input = `<input type="text" spellcheck="false" ${f.list ? `list="${f.list}"` : ''} ${attr} value="${esc(v)}">`;
+  const wide = ['area', 'lines', 'routes', 'pairs'].includes(f.kind);
+  return `<label class="${wide ? 'wide' : ''}">${esc(f.label)}${input}${help}</label>`;
+}
+
+// The prompt: @variables highlighted behind the text, a picker when you type @.
+function setPrompt(f, id, v, help) {
+  return `<div class="wide setprompt"><label for="${id}">${esc(f.label)}</label>
+    <div class="promptbox"><div class="promptback" aria-hidden="true"></div><textarea id="${id}" rows="14" spellcheck="false" data-path="${f.path}" data-kind="prompt" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="atMenu">${esc(v)}</textarea>
+    <div class="atmenu" id="atMenu" role="listbox" aria-label="Variables" hidden></div></div>
+    ${help}<div class="promptwarn note bad" hidden></div>
+    <div class="atchips" aria-label="Add a variable">${setBase.variables.map((x) => `<button type="button" class="seg" data-at="${esc(x.name)}" title="${esc(x.about)}">@${esc(x.name)}</button>`).join('')}</div></div>`;
+}
+function drawBack(ta, caret) {
+  const known = new Set(setBase.variables.map((x) => x.name));
+  const marked = (text) => esc(text).replace(/(^|[^\p{L}\p{N}@])@([A-Za-z0-9_]+)/gu, (m, pre, name) => `${pre}<mark class="${known.has(name) ? '' : 'bad'}">@${name}</mark>`);
+  const back = ta.parentElement.querySelector('.promptback'), at = caret ?? ta.value.length;
+  back.innerHTML = `${marked(ta.value.slice(0, at))}<span class="caretmark"></span>${marked(ta.value.slice(at))}\n`;
+  back.scrollTop = ta.scrollTop;
+  const unknown = [...ta.value.matchAll(/(?:^|[^\p{L}\p{N}@])@([A-Za-z0-9_]+)/gu)].map((m) => m[1]).filter((x) => !known.has(x));
+  const warn = ta.closest('.setprompt').querySelector('.promptwarn');
+  warn.hidden = !unknown.length; warn.textContent = unknown.length ? `Not a variable, sent as written: ${[...new Set(unknown)].map((x) => '@' + x).join(', ')}` : '';
+}
+let at = null; // the open picker: { start, items, i }
+function atClose(ta) { at = null; const m = $('atMenu'); if (m) m.hidden = true; if (ta) { ta.setAttribute('aria-expanded', 'false'); ta.removeAttribute('aria-activedescendant'); } }
+function atDraw(ta) {
+  const m = $('atMenu');
+  m.innerHTML = at.items.map((x, i) => `<div class="atitem ${i === at.i ? 'on' : ''}" id="at${i}" role="option" aria-selected="${i === at.i}" data-at="${esc(x.name)}"><b>@${esc(x.name)}</b><span>${esc(x.about)}</span></div>`).join('');
+  m.hidden = false; ta.setAttribute('aria-expanded', 'true'); ta.setAttribute('aria-activedescendant', `at${at.i}`);
+  const box = ta.parentElement.getBoundingClientRect(), mark = ta.parentElement.querySelector('.caretmark').getBoundingClientRect();
+  m.style.left = `${Math.max(0, Math.min(mark.left - box.left, box.width - m.offsetWidth))}px`;
+  m.style.top = `${mark.bottom - box.top + 4}px`;
+}
+function atSync(ta) {
+  const caret = ta.selectionStart, found = ta.value.slice(0, caret).match(/(?:^|[^\p{L}\p{N}@])@([A-Za-z0-9_]*)$/u);
+  drawBack(ta, caret);
+  if (!found) return atClose(ta);
+  const items = setBase.variables.filter((x) => x.name.startsWith(found[1].toLowerCase()));
+  if (!items.length) return atClose(ta);
+  at = { start: caret - found[1].length - 1, items, i: Math.min(at?.i || 0, items.length - 1) };
+  ta.closest('.setprompt').querySelector('.promptwarn').hidden = true;
+  atDraw(ta);
+}
+function atInsert(ta, name, start = ta.selectionStart, end = ta.selectionStart) {
+  ta.setRangeText(`@${name}`, start, end, 'end');
+  ta.focus(); setPath(setCfg, ta.dataset.path, ta.value);
+  atClose(ta); drawBack(ta, ta.selectionStart); setBar();
+}
+
+function toolRow(t, i) {
+  const f = (name, label, input, cls = '') => `<label class="${cls}">${label}${input}</label>`;
+  return `<fieldset class="settool" data-tool="${i}">
+    <legend class="sr">Tool ${i + 1}</legend>
+    <div class="settoolhead"><label class="settoggle"><input type="checkbox" role="switch" data-f="enabled" ${t.enabled ? 'checked' : ''}><span class="sw" aria-hidden="true"></span><span>Enabled</span></label><button type="button" class="link" data-del-tool="${i}">Remove</button></div>
+    <div class="setgrid">
+      ${f('name', 'Name', `<input type="text" spellcheck="false" data-f="name" value="${esc(t.name)}" placeholder="weather">`)}
+      ${f('method', 'Method', `<select data-f="method">${['POST', 'GET'].map((m) => `<option ${m === t.method ? 'selected' : ''}>${m}</option>`).join('')}</select>`)}
+      ${f('url', 'URL', `<input type="url" spellcheck="false" data-f="url" value="${esc(t.url)}" placeholder="https://example.com/weather">`, 'wide')}
+      ${f('description', 'When to use it, and what it returns', `<textarea rows="2" data-f="description">${esc(t.description)}</textarea>`, 'wide')}
+      ${f('parameters', 'Arguments (JSON Schema)', `<textarea rows="5" class="mono" spellcheck="false" data-f="parameters">${esc(t.parameters)}</textarea>`, 'wide')}
+      ${f('token', 'Bearer token', `<input type="password" autocomplete="off" data-f="bearer_token" value="${esc(t.bearer_token || '')}" placeholder="${t.has_token ? 'Saved. Type to replace it' : 'Optional'}">`, 'wide')}
+    </div></fieldset>`;
+}
+function setDraw() {
+  const root = $('setBody');
+  document.querySelectorAll('[data-set]').forEach((b) => { const on = b.dataset.set === setSection; b.classList.toggle('on', on); on ? b.setAttribute('aria-current', 'true') : b.removeAttribute('aria-current'); });
+  if (!setCfg) { root.innerHTML = '<p class="note">Waiting for vesperd. If this stays, it can\'t be reached or its remote control is off.</p>'; return setBar(); }
+  const sec = SETTINGS.find((s) => s.id === setSection);
+  const groups = sec.groups.map((g, gi) => `<section class="setgroup"><h3>${esc(g.title)}</h3><div class="setgrid">${g.fields.map((f, i) => setField(f, `set-${sec.id}-${gi}-${i}`)).join('')}</div></section>`).join('');
+  const tools = sec.id === 'tools' ? `<div class="settools">${setCfg.tools.map(toolRow).join('') || '<p class="note">No tools yet.</p>'}</div><button type="button" class="btn" id="addTool">Add a tool</button>` : '';
+  root.innerHTML = `<h2>${esc(sec.title)}</h2><p class="note">${esc(sec.intro)}</p>${groups}${tools}`;
+  root.scrollTop = 0;
+  root.querySelectorAll('[data-kind=prompt]').forEach((ta) => drawBack(ta));
+  setBar();
+}
+function setBar() {
+  const dirty = setDirty();
+  $('setSave').disabled = !dirty || setSaving; $('setUndo').disabled = !dirty || setSaving;
+  $('setState').textContent = setSaving ? 'Saving…' : dirty ? 'Unsaved changes' : inCall ? 'A change applies from the next call' : 'Applies from the next call';
+}
+function onSettings(s) {
+  const edited = setDirty(), saved = setSaving;
+  setBase = s; setSaving = false;
+  if (!edited || saved) { setCfg = clone(s); setDraw(); } else setBar();
+  if (saved) toast('Saved. It applies from the next call');
+}
+$('setNav').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-set]'); if (!b) return;
+  setSection = b.dataset.set; setDraw(); remember();
+});
+$('setBody').addEventListener('input', (e) => {
+  const el = e.target;
+  const tool = el.closest('[data-tool]');
+  if (tool && el.dataset.f) { setCfg.tools[+tool.dataset.tool][el.dataset.f] = el.type === 'checkbox' ? el.checked : el.value; return setBar(); }
+  const p = el.dataset.path; if (!p) return;
+  const k = el.dataset.kind;
+  if (k === 'number') { if (el.value === '' || Number.isNaN(+el.value)) return; setPath(setCfg, p, +el.value); }
+  else if (k === 'toggle') setPath(setCfg, p, el.checked);
+  else if (k === 'lines') setPath(setCfg, p, el.value.split('\n').map((x) => x.trim()).filter(Boolean));
+  else if (k === 'routes') setPath(setCfg, p, routesOf(el.value));
+  else if (k === 'pairs') setPath(setCfg, p, pairsOf(el.value, el.dataset.a, el.dataset.b, el.dataset.sep));
+  else setPath(setCfg, p, el.value);
+  if (k === 'prompt') atSync(el);
+  setBar();
+});
+$('setBody').addEventListener('click', (e) => {
+  const ta = $('setBody').querySelector('[data-kind=prompt]');
+  const chip = e.target.closest('.atchips [data-at]'), item = e.target.closest('.atitem');
+  if (chip) return atInsert(ta, chip.dataset.at, ta.selectionStart, ta.selectionEnd);
+  if (item) return atInsert(ta, item.dataset.at, at.start, ta.selectionStart);
+  const del = e.target.closest('[data-del-tool]');
+  if (del) { setCfg.tools.splice(+del.dataset.delTool, 1); return setDraw(); }
+  if (e.target.id === 'addTool') { setCfg.tools.push({ enabled: true, name: '', description: '', parameters: '{"type":"object","properties":{}}', url: '', method: 'POST', bearer_token: '' }); return setDraw(); }
+  if (e.target.dataset.kind === 'prompt') atSync(e.target); else atClose(ta);
+});
+$('setBody').addEventListener('keydown', (e) => {
+  const ta = e.target; if (ta.dataset.kind !== 'prompt' || !at) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); at.i = (at.i + (e.key === 'ArrowDown' ? 1 : at.items.length - 1)) % at.items.length; atDraw(ta); }
+  else if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); atInsert(ta, at.items[at.i].name, at.start, ta.selectionStart); }
+  else if (e.key === 'Escape') { e.preventDefault(); atClose(ta); }
+});
+$('setBody').addEventListener('keyup', (e) => { if (e.target.dataset.kind === 'prompt' && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) atSync(e.target); });
+$('setBody').addEventListener('scroll', (e) => { if (e.target.dataset?.kind === 'prompt') e.target.parentElement.querySelector('.promptback').scrollTop = e.target.scrollTop; }, true);
+$('setUndo').onclick = () => { setCfg = clone(setBase); setDraw(); };
+$('setSave').onclick = () => {
+  if (!ws || ws.readyState !== 1) return toast('Not connected');
+  setSaving = true; setBar();
+  ws.send(JSON.stringify({ op: 'save_settings', settings: Object.fromEntries(SET_SECTIONS.map((k) => [k, setCfg[k]])) }));
+};
+$('openToolSettings').onclick = () => { setSection = 'tools'; setTab('settings'); setDraw(); remember(); };
+setDraw();
 
 // ── Config: the config agent's chat (not connected yet) and the library ──
 function cfgSay(kind, text) {
@@ -2004,7 +2398,7 @@ function resetLive() {
   for (const k in hist) hist[k].fill(0);
   lvlYou = lvlVes = 0;
   msgs = []; liveTokens = ''; liveYou = ''; pendingTag = null; latHist.length = 0; tlReset();
-  lvlV = [0, 0]; userV = -1; splitAt = -1e9;
+  lvlV = [0, 0, 0]; userV = -1; splitAt = -1e9;
   if (view === 'live') { convo.innerHTML = '<div class="empty"><div class="big">Nothing said yet</div>The transcript streams here as you talk.</div>'; $('convoAside').textContent = ''; evReset(null); }
 }
 // ── events: each one in plain words (vesperd renders them from its
@@ -2165,9 +2559,10 @@ function connect(delay = 0) {
         case 'snapshot': onSnapshot(f.snapshot); break;
         case 'usage': usage = f.usage; renderUsage(); break;
         case 'voice': voiceAnswer(f.voice); break;
+        case 'settings': onSettings(f.settings); break;
         case 'event': onEvent(f.t_ms, f.event); break;
-        case 'ack': toast({ start_call: 'Starting the call…', end_call: 'Ending the call', interrupt: 'Interrupted', insert_event: 'Event queued', insert_speech: 'Speech queued', insert_sound: 'Chime queued', cache_answer: 'Answer cached', clear_cache: 'Cache cleared', add_filler: 'Adding the filler…', remove_filler: 'Filler removed' }[f.op] || 'Done'); break;
-        case 'error': if (starting && !inCall) { starting = false; closeAudio(); } if (v.saving) voiceAnswer(null, f.message); if (fl.adding && /^Filler/.test(f.message)) { fl.adding = null; fillerNote(f.message, 'bad'); fillerUi(); } callBtn(); toast(f.message); break;
+        case 'ack': toast({ start_call: 'Starting the call…', end_call: 'Ending the call', interrupt: 'Interrupted', insert_event: 'Event queued', insert_speech: 'Speech queued', insert_sound: 'Chime queued', cache_answer: 'Answer cached', clear_cache: 'Cache cleared', add_filler: 'Adding the filler…', remove_filler: 'Filler removed', save_settings: 'Saving…' }[f.op] || 'Done'); break;
+        case 'error': if (setSaving) { setSaving = false; setBar(); } if (starting && !inCall) { starting = false; closeAudio(); } if (v.saving) voiceAnswer(null, f.message); if (fl.adding && /^Filler/.test(f.message)) { fl.adding = null; fillerNote(f.message, 'bad'); fillerUi(); } callBtn(); toast(f.message); break;
       }
     };
   }, delay);
