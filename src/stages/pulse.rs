@@ -41,7 +41,7 @@ use crate::audio::wave::voiced_ms;
 use crate::events::{Phase, SessionEvent};
 use crate::resilience::{Stt, Vad};
 use crate::stages::{Ctx, Heartbeat, Shared};
-use crate::traits::{FillerBank, FillerMatch};
+use crate::traits::{FillerBank, FillerMatch, SplitAudio};
 
 /// Consecutive VAD failures (~3 s at 30 ms frames) before the session gives up
 /// rather than sit deaf.
@@ -75,7 +75,7 @@ pub struct PulseIo {
     pub fillers: Option<Arc<dyn FillerBank>>,
     /// Each hop the mic was split into voices: where it starts (samples of
     /// mic audio heard) and each voice's audio — for the call's recording.
-    pub splits: mpsc::UnboundedSender<(u64, Vec<Vec<f32>>)>,
+    pub splits: mpsc::UnboundedSender<SplitAudio>,
 }
 
 pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>, stt: Arc<Stt>) {
@@ -157,15 +157,13 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                             ctx.fatal(&format!("VAD failing continuously: {e:#}"));
                             break;
                         }
-                        vec![(chunk, false)]
+                        // Silence, not this chunk: it could still reach STT, unsplit, as pre-roll.
+                        vec![(vec![0.0; chunk.len()], false)]
                     }
                 };
-                if let Some(split) = vad.take_split() {
-                    let end = heard + pieces.iter().map(|(c, _)| c.len() as u64).sum::<u64>();
-                    let at = end.saturating_sub(split.hop as u64);
-                    ctx.events.emit(SessionEvent::VoicesSplit { levels: split.levels, user: split.user, audio_ms: ms_of(at), hop_ms: ms_of(split.hop as u64) });
-                    let tracks = split.voices.into_iter().chain(split.sent).collect();
-                    let _ = io.splits.send((at, tracks)); // nobody records: dropped
+                while let Some(split) = vad.take_split() {
+                    ctx.events.emit(SessionEvent::VoicesSplit { levels: split.levels, user: split.user, audio_ms: ms_of(split.at), hop_ms: ms_of(split.hop as u64) });
+                    let _ = io.splits.send(SplitAudio::Voices(split.at, split.voices)); // nobody records: dropped
                 }
                 let other = vad.heard_other();
                 for (chunk, is_speech) in pieces {
@@ -198,6 +196,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                             let pre = &pre[pre.len().saturating_sub(room)..];
                             speech.extend_from_slice(pre);
                             stt.feed(pre);
+                            let _ = io.splits.send(SplitAudio::Sent(heard - (chunk.len() + pre.len()) as u64, pre.to_vec()));
                         }
                         talking = true;
                         io.unsent.send_if_modified(|u| !std::mem::replace(u, true));
@@ -207,6 +206,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         let take = &chunk[..chunk.len().min(room)];
                         speech.extend_from_slice(take);
                         stt.feed(take);
+                        let _ = io.splits.send(SplitAudio::Sent(heard - chunk.len() as u64, take.to_vec()));
                         // Longer than any filler: no filler, pause at once.
                         if let (Some(from), Some(longest)) = (probe, io.fillers.as_ref().and_then(|b| b.longest_ms())) {
                             let ms = voiced_ms(&speech[from.min(speech.len())..], spec.input_sample_rate_hz);
@@ -270,6 +270,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         let take = &chunk[..chunk.len().min(room)];
                         speech.extend_from_slice(take);
                         stt.feed(take);
+                        let _ = io.splits.send(SplitAudio::Sent(heard - chunk.len() as u64, take.to_vec()));
                         let since = *pause_since.get_or_insert_with(Instant::now);
                         if *io.unsent.borrow() && since.elapsed() >= pause {
                             debug!(target: "pulse", "pause flush to ASR");

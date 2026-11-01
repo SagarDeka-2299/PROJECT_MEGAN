@@ -83,7 +83,7 @@ pub struct SessionIo {
     /// Each hop the mic was split into voices: where it starts (samples of mic
     /// audio, at the input rate) and each voice's audio. For a recording;
     /// nothing waits on it.
-    pub splits_rx: mpsc::UnboundedReceiver<(u64, Vec<Vec<f32>>)>,
+    pub splits_rx: mpsc::UnboundedReceiver<crate::traits::SplitAudio>,
 }
 
 /// A running voice conversation. Dropping it shuts everything down.
@@ -199,7 +199,7 @@ struct Bus {
     audio_tx: PipeTx<Segment>,
     audio_rx: Shared<PipeRx<Segment>>,
     output_tx: mpsc::Sender<Vec<u8>>,
-    splits_tx: mpsc::UnboundedSender<(u64, Vec<Vec<f32>>)>,
+    splits_tx: mpsc::UnboundedSender<crate::traits::SplitAudio>,
     insert_tx: mpsc::Sender<Insert>,
     insert_rx: Shared<mpsc::Receiver<Insert>>,
     phrase_tx: mpsc::Sender<String>,
@@ -216,7 +216,7 @@ struct Bus {
 
 impl Bus {
     /// The bus plus the consumer's speaker-PCM receiver.
-    fn new(ctx: &Ctx, backends: Backends, context: ContextEngine) -> (Self, mpsc::Receiver<Vec<u8>>, mpsc::UnboundedReceiver<(u64, Vec<Vec<f32>>)>) {
+    fn new(ctx: &Ctx, backends: Backends, context: ContextEngine) -> (Self, mpsc::Receiver<Vec<u8>>, mpsc::UnboundedReceiver<crate::traits::SplitAudio>) {
         let (spec, events) = (&ctx.spec, &ctx.events);
         let tts = Arc::new(Tts::new(backends.tts, spec, events.clone()));
         // The input path (mic → frame → VAD → ASR) is unbounded end to end:

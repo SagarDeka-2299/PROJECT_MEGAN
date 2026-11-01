@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc};
 use vesper::context::ContextEngine;
-use vesper::traits::tag_guide;
+use vesper::traits::{tag_guide, SplitAudio};
 use vesper::{Director, NexusSession, Observer, SessionEvent, Stamped};
 use vesper_link::AppConfig;
 
@@ -128,8 +128,11 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
         Some(r) => {
             let (rec, mut splits) = (r.clone(), io.splits_rx);
             tokio::spawn(async move {
-                while let Some((at, voices)) = splits.recv().await {
-                    rec.voices(at, &voices);
+                while let Some(split) = splits.recv().await {
+                    match split {
+                        SplitAudio::Voices(at, voices) => rec.voices(at, &voices),
+                        SplitAudio::Sent(at, voice) => rec.sent(at, &voice),
+                    }
                 }
             });
             recorder::tap(r.clone(), io.input_tx, io.output_rx, capacity)

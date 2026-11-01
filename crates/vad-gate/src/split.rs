@@ -1,5 +1,5 @@
 //! Voices out of the gate's window: **Conv-TasNet** (Asteroid, noisy
-//! 2-speaker Libri2Mix at 16 kHz; `export_convtasnet.py`) splits it into 2
+//! 3-speaker Libri3Mix at 16 kHz; `export_convtasnet.py`) splits it into 3
 //! voices, each fitted back to its level in the mix. **Hush** (weya-ai, a
 //! DeepFilterNet3 trained to suppress background speakers) then cleans the
 //! user's.
@@ -10,7 +10,7 @@ use ndarray::Array2;
 use ort::session::Session;
 use ort::value::Value;
 
-pub const MODEL_FILE: &str = "convtasnet-libri2mix-16k.onnx";
+pub const MODEL_FILE: &str = "convtasnet-libri3mix-16k.onnx";
 pub const HUSH_FILE: &str = "hush-weights.bin";
 
 pub struct Splitter(Session);
@@ -20,7 +20,7 @@ impl Splitter {
         let path = vesper::resolve_model!(MODEL_FILE, None::<&Path>)?;
         let session = Session::builder()?.with_intra_threads(threads.max(1))?.with_intra_op_spinning(false)?.with_inter_op_spinning(false)?.commit_from_file(path)?;
         let mut s = Self(session);
-        s.voices(&[0.0; crate::WINDOW])?; // the first run is the slow one: not on a live hop
+        s.voices(&[0.0; crate::SPLIT_CONTEXT + crate::SPLIT_HOP])?; // the first run is the slow one: not on a live hop
         Ok(s)
     }
 

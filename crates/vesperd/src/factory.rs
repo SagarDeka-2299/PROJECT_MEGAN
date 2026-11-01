@@ -74,6 +74,7 @@ pub(crate) fn gate(cfg: &AppConfig) -> Option<vad_gate::GateConfig> {
         threshold_over_assistant: v.gate_threshold_over_assistant,
         num_threads: v.num_threads.max(2),
         split: v.split_voices,
+        hush: false,
     })
 }
 

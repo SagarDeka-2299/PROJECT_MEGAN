@@ -30,7 +30,7 @@ BIN="$VESPER_HOME/bin"
 MODELS="$VESPER_HOME/models"
 PORTAL_HOME="$VESPER_HOME/portal"
 CONFIG="$VESPER_HOME/config.toml"
-SPLIT_MODEL="$MODELS/convtasnet-libri2mix-16k.onnx"
+SPLIT_MODEL="$MODELS/convtasnet-libri3mix-16k.onnx"
 
 step() { printf '\n\033[1m▶ %s\033[0m\n' "$*"; }
 warn() { printf '\033[33m⚠️  %s\033[0m\n' "$*"; }

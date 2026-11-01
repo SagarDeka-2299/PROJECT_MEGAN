@@ -1,6 +1,6 @@
 //! The whole call as one WAV, written as it happens: channel 1 the user's
-//! mic, 2 VESPER as heard and — with the voice splitter on — 3 and 4 the
-//! voices it split the mic into, 5 the user's voice cleaned, as sent to STT; 16-bit at the input rate, on one timeline
+//! mic, 2 VESPER as heard and — with the voice splitter on — 3 to 5 the
+//! voices it split the mic into, 6 what went to STT; 16-bit at the input rate, on one timeline
 //! from the start of the call (`trace-audio/<call>/call.wav`, so the remote
 //! door serves it at `/audio/<call>/call.wav`).
 //!
@@ -24,8 +24,8 @@ use vesper::audio::{i16_bytes_to_f32, Resampler};
 /// audio can no longer land (it is placed at most `lead + latency` ahead).
 const KEEP: Duration = Duration::from_secs(3);
 
-/// Channels at most: the mic, VESPER, the splitter's two voices and what went to STT.
-const MAX_CHANNELS: usize = 5;
+/// Channels at most: the mic, VESPER, the splitter's three voices and what went to STT.
+const MAX_CHANNELS: usize = 6;
 type Frame = [i16; MAX_CHANNELS];
 
 pub struct Recorder(Mutex<Rec>);
@@ -36,7 +36,7 @@ struct Rec {
     t0: Instant,
     /// How long after leaving the session VESPER's audio is heard.
     heard_after: Duration,
-    /// Channels in the file (2, or 5 with the voices).
+    /// Channels in the file (2, or 6 with the voices).
     channels: usize,
     /// Frames from `written` on.
     pending: VecDeque<Frame>,
@@ -109,18 +109,27 @@ impl Recorder {
         r.place(at, &samples, 1);
     }
 
-    /// One hop of the mic split into voices (then what went to STT, if any),
-    /// from mic sample `at` (they line up with the mic they came from). Without room for voices: ignored.
+    /// Part of the mic split into voices, from mic sample `at` (the voices
+    /// line up with the mic they came from). Without room for voices: ignored.
     pub fn voices(&self, at: u64, voices: &[Vec<f32>]) {
+        for (k, v) in voices.iter().take(MAX_CHANNELS - 3).enumerate() {
+            self.track(at, v, 2 + k);
+        }
+    }
+
+    /// What went to STT, from mic sample `at`.
+    pub fn sent(&self, at: u64, voice: &[f32]) {
+        self.track(at, voice, MAX_CHANNELS - 1);
+    }
+
+    fn track(&self, at: u64, pcm: &[f32], ch: usize) {
         let mut r = self.lock();
         if r.channels < MAX_CHANNELS || !r.mic_started {
             return;
         }
         let at = r.mic_at + at;
-        for (k, v) in voices.iter().take(MAX_CHANNELS - 2).enumerate() {
-            let samples: Vec<i16> = v.iter().map(|s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16).collect();
-            r.place(at, &samples, 2 + k);
-        }
+        let samples: Vec<i16> = pcm.iter().map(|s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16).collect();
+        r.place(at, &samples, ch);
     }
 
     /// A barge-in or a hold: what was sent but not heard yet never will be.
@@ -276,14 +285,16 @@ mod tests {
         let rec = Recorder::create(&path, 1_000, 1_000, Duration::ZERO, Instant::now(), true).unwrap();
         rec.mic(&[100i16; 500].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
         rec.voices(200, &[vec![0.25; 100], vec![0.5; 100], vec![-0.25; 100]]); // mic samples 200..300
+        rec.sent(250, &[0.125; 50]);
         rec.finish();
         let b = std::fs::read(&path).unwrap();
-        assert_eq!(u16::from_le_bytes([b[22], b[23]]), 5, "five channels");
-        let frames: Vec<Vec<i16>> = b[44..].chunks_exact(10).map(|f| f.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect()).collect();
+        assert_eq!(u16::from_le_bytes([b[22], b[23]]), 6, "six channels");
+        let frames: Vec<Vec<i16>> = b[44..].chunks_exact(12).map(|f| f.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect()).collect();
         assert_eq!(frames.len(), 500);
         let start = frames.iter().position(|f| f[0] == 100).unwrap();
         assert!(frames[start + 200..start + 300].iter().all(|f| f[2] == 8192 && f[3] == 16384 && f[4] == -8192), "each voice in its channel, where its mic audio is");
-        assert!(frames[start..start + 200].iter().all(|f| f[2..] == [0, 0, 0]), "nothing before");
+        assert!(frames[start + 250..start + 300].iter().all(|f| f[5] == 4096), "what went to STT, in its own channel");
+        assert!(frames[start..start + 200].iter().all(|f| f[2..] == [0, 0, 0, 0]), "nothing before");
         let _ = std::fs::remove_file(path);
     }
 

@@ -34,7 +34,7 @@ pub trait VoiceActivation: Send + Sync + 'static {
         Ok(vec![(chunk.to_vec(), self.is_speech(chunk).await?)])
     }
 
-    /// The voices the last [`Self::filter`] split the mic into, if it did; taken once.
+    /// A split the gate has made (oldest first); each taken once.
     fn take_split(&self) -> Option<VoiceSplit> {
         None
     }
@@ -46,19 +46,27 @@ pub trait VoiceActivation: Send + Sync + 'static {
     }
 }
 
-/// One hop of the mic split into voices (see [`VoiceActivation::take_split`]).
+/// Split audio for whoever records the call (`at`: mic samples from the start).
+#[derive(Debug, Clone)]
+pub enum SplitAudio {
+    /// Each voice's audio from `at`.
+    Voices(u64, Vec<Vec<f32>>),
+    /// What went to STT, from `at`.
+    Sent(u64, Vec<f32>),
+}
+
+/// Part of the mic split into voices (see [`VoiceActivation::take_split`]).
 #[derive(Debug, Clone, Default)]
 pub struct VoiceSplit {
     /// Each voice's level over the hop.
     pub levels: Vec<f32>,
     /// Which voice is the user's (`None`: none of them).
     pub user: Option<usize>,
-    /// The hop's length in samples: the newest audio `filter` returned.
+    /// Where the split audio starts in the mic stream, in samples, and its length.
+    pub at: u64,
     pub hop: usize,
     /// Each voice's audio over the hop.
     pub voices: Vec<Vec<f32>>,
-    /// What went on to STT instead of the mic: the user's voice, cleaned.
-    pub sent: Option<Vec<f32>>,
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────

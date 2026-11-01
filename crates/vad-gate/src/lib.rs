@@ -3,34 +3,39 @@
 //! [`VoiceGate`] (`VoiceActivation`) checks every [`HOP`] of mic audio with
 //! **CAM++** speaker verification: the voiced frames of the last [`WINDOW`]
 //! are embedded and compared with the user's voiceprint (cosine ≥
-//! `threshold`). Hops that match are speech and reach STT as the **raw
-//! mic**; anyone else's speech is not speech and never reaches STT.
+//! `threshold`). Hops that match are speech; anyone else's speech is not
+//! speech and never reaches STT.
 //!
 //! A verdict needs [`MIN_FRAMES`] of voiced audio, and judges the whole
 //! window, so the gate may report a short word only once all of it is in
 //! ([`VoiceGate::lag_ms`]; Pulse's pre-roll covers it). A match
 //! holds one extra hop so the gaps between words don't end the utterance.
 //!
-//! **Voice split** (feature `split`, config `split`): every hop the user is
-//! heard in is split into 2 voices (Conv-TasNet, `split`), and the voice closest
-//! to the voiceprint — the most probably the user's — reaches STT instead of
-//! the mix, with what is left of other voices in it suppressed (Hush). Silence and other people cost nothing extra (~17 ms a hop); a hop
-//! with the user costs a split (~220 ms of its 250 ms). The split is skipped
-//! when the gate runs behind real time (the mix passes on), so it never
-//! builds up a delay.
+//! **Voice split** (feature `split`, config `split`), as the voice lab's live
+//! split does it: every [`SPLIT_HOP`] of the mic, heard or silent, is split into
+//! 3 voices (Conv-TasNet, `split`) with the [`SPLIT_CONTEXT`] before it, each
+//! voice following its track by the whole overlap. The track that sounds most
+//! like the voiceprint over everything it has held so far is the user's: it is
+//! all that reaches STT (the mic never does), with what is left of other voices
+//! suppressed (Hush). Without a splitter, hops pass on as the mic. Verdicts stay a [`HOP`] apart: audio
+//! goes out one hop late, once its split is done. A split is never skipped: a
+//! gate that runs late catches up.
 //!
 //! Files: `campplus-zh-en-advanced.onnx` (fetched at build), the voiceprint JSON written
-//! at enrollment ([`voiceprint`]) and, to split, `convtasnet-libri2mix-16k.onnx`
+//! at enrollment ([`voiceprint`]) and, to split, `convtasnet-libri3mix-16k.onnx`
 //! and `hush-weights.bin` (fetched at build).
 
+#[cfg(feature = "split")]
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use async_trait::async_trait;
 use tracing::info;
 
-use vesper::traits::{VoiceActivation, VoiceSplit};
+use vesper::traits::VoiceActivation;
+#[cfg(feature = "split")]
+use vesper::traits::VoiceSplit;
 
 pub mod campplus;
 pub mod filler;
@@ -46,13 +51,16 @@ const WINDOW: usize = 24_000;
 const HOP: usize = 4_000;
 /// Voiced 10 ms frames a verdict needs (0.5 s).
 const MIN_FRAMES: usize = 50;
-/// Running this far behind real time, the gate stops splitting until it
-/// catches up.
-const MAX_BEHIND_S: f64 = 0.5;
-/// The newest audio of the user's voice Hush cleans each hop (it costs
+/// New audio per split (0.5 s): two hops.
+#[cfg_attr(not(feature = "split"), allow(dead_code))]
+const SPLIT_HOP: usize = 2 * HOP;
+/// Earlier audio each split has with it, and its tracks are followed by (1.5 s).
+#[cfg_attr(not(feature = "split"), allow(dead_code))]
+const SPLIT_CONTEXT: usize = 24_000;
+/// The newest audio of the user's voice Hush cleans each split (it costs
 /// about 1/8 of it on CPUs without AVX2).
 #[cfg_attr(not(feature = "split"), allow(dead_code))]
-const HUSH_CONTEXT: usize = HOP + 800;
+const HUSH_CONTEXT: usize = SPLIT_HOP + 800;
 
 
 #[derive(Debug, Clone)]
@@ -72,6 +80,8 @@ pub struct GateConfig {
     /// Split voice that is not clearly the user's into voices (needs the
     /// `split` feature and its model).
     pub split: bool,
+    /// Suppress background voices in the user's split voice (Hush).
+    pub hush: bool,
 }
 
 pub struct VoiceGate {
@@ -94,15 +104,9 @@ struct Shared {
     /// Cleans the user's split voice (`None`: it passes on as split).
     #[cfg(feature = "split")]
     hush: Option<split::Hush>,
-    /// The voice tracks so far (the splitter lists voices in any order).
+    /// The split so far.
     #[cfg(feature = "split")]
-    tracks: Mutex<Tracks>,
-    /// Hops judged so far (to tell consecutive splits apart).
-    hops: AtomicU64,
-    /// Real time vs audio heard: (first chunk, samples, baseline lateness).
-    pace: Mutex<(Option<Instant>, u64, f64)>,
-    /// The last hop's split into voices, until taken.
-    last_split: Mutex<Option<VoiceSplit>>,
+    split: Mutex<SplitState>,
     /// A hop since the last `heard_other` held a voice that is not the user's.
     other: AtomicBool,
 }
@@ -121,7 +125,7 @@ impl VoiceGate {
             None => None,
         };
         #[cfg(feature = "split")]
-        let hush = splitter.as_ref().and_then(|_| {
+        let hush = splitter.as_ref().filter(|_| cfg.hush).and_then(|_| {
             split::Hush::new().map_err(|e| tracing::warn!(target: "vad_gate", "no background-voice suppression (Hush): {e:#}")).ok()
         });
         #[cfg(feature = "split")]
@@ -147,12 +151,9 @@ impl VoiceGate {
                 splitter,
                 #[cfg(feature = "split")]
                 hush,
-                pace: Mutex::new((None, 0, 0.0)),
-                last_split: Mutex::new(None),
                 other: AtomicBool::new(false),
                 #[cfg(feature = "split")]
-                tracks: Mutex::default(),
-                hops: AtomicU64::new(0),
+                split: Mutex::default(),
             }),
             buf: Mutex::new((vec![0.0; WINDOW], Vec::with_capacity(2 * HOP))),
         })
@@ -180,129 +181,141 @@ impl VoiceGate {
 }
 
 impl Shared {
-    /// `n` more samples arrived: is the gate running behind real time?
-    /// Lateness is measured against a baseline that creeps up (0.025 s/s),
-    /// so a mic clock drifting from the wall clock never reads as falling behind.
-    fn behind(&self, n: usize) -> bool {
-        let mut guard = self.pace.lock().unwrap_or_else(|p| p.into_inner());
-        let (t0, heard, base) = &mut *guard;
-        let elapsed = t0.get_or_insert_with(Instant::now).elapsed().as_secs_f64();
-        late(heard, base, n, elapsed)
-    }
-
-    /// Whether the newest hop of `window` is the user speaking, and — when
-    /// the user's voice was split out of a mix — that voice for the hop
-    /// (else the mic passes on). `may_split`: the split is allowed now.
-    fn verdict(&self, window: &[f32], may_split: bool) -> anyhow::Result<(bool, Option<Vec<f32>>)> {
-        let hop = self.hops.fetch_add(1, Ordering::Relaxed) + 1;
+    /// Whether the newest hop of `window` is the user speaking, and the audio
+    /// to pass on now (`None`: none yet). `hop`: the window's newest hop.
+    fn verdict(&self, window: &[f32], hop: Vec<f32>) -> anyhow::Result<(bool, Option<Vec<f32>>)> {
         let mut model = self.model.lock().unwrap_or_else(|p| p.into_inner());
         let score = model.embed(window, self.floor_dbfs, MIN_FRAMES)?.map(|e| cosine(&e, &self.voiceprint));
         let threshold = if self.assistant_speaking.load(Ordering::Relaxed) { self.threshold_over_assistant } else { self.threshold };
         let present = score.is_some_and(|s| s >= threshold);
-        // Every hop with a voice — the user's or someone else's — is split (to
-        // be seen and recorded); only the user's voice, the one most like
-        // theirs, is passed on. Not while behind real time (`may_split`).
         #[cfg(feature = "split")]
-        let voice = match score {
-            Some(_) if may_split && self.splitter.is_some() => self.split(&mut model, window, present, hop)?,
-            _ => None,
-        };
+        let audio = if self.splitter.is_some() { self.split_hop(&mut model, hop, present)? } else { Some(hop) };
         #[cfg(not(feature = "split"))]
-        let voice: Option<Vec<f32>> = None;
-        let _ = (may_split, hop);
+        let audio = Some(hop);
         if score.is_some_and(|s| s < threshold) {
             self.other.store(true, Ordering::Relaxed); // a voice, not the user's
         }
         if let Some(score) = score {
-            tracing::debug!(target: "vad_gate", score = format!("{score:.2}"), present, split = voice.is_some(), "gate");
+            tracing::debug!(target: "vad_gate", score = format!("{score:.2}"), present, "gate");
         }
         let (speaking, hold) = next(present, self.hold.load(Ordering::Relaxed));
         self.hold.store(hold, Ordering::Relaxed);
-        Ok((speaking, voice))
+        Ok((speaking, audio))
     }
 
-    /// The window, split into voices: when `present`, the hop of the voice
-    /// closest to the voiceprint, cleaned (`None`: not present, or no voice had
-    /// enough voiced audio to tell). The hop's voices are kept for `take_split`.
+    /// One more hop for the splitter; the oldest hop of the user's voice goes
+    /// out (the mic never does).
     #[cfg(feature = "split")]
-    fn split(&self, model: &mut CamPlus, window: &[f32], present: bool, hop: u64) -> anyhow::Result<Option<Vec<f32>>> {
-        let t = Instant::now();
-        let voices = self.splitter.as_ref().expect("guarded").lock().unwrap_or_else(|p| p.into_inner()).voices(window)?;
-        let embs = voices.iter().map(|v| model.embed(v, self.floor_dbfs, MIN_FRAMES)).collect::<anyhow::Result<Vec<_>>>()?;
-        // The same voice stays on the same track from hop to hop.
-        let order = self.tracks.lock().unwrap_or_else(|p| p.into_inner()).follow(&voices, &embs, hop);
-        let (voices, embs): (Vec<Vec<f32>>, Vec<Option<Vec<f32>>>) = order.iter().map(|&j| (voices[j].clone(), embs[j].clone())).unzip();
-        let mut best: Option<(f32, usize)> = None;
-        for (i, e) in embs.iter().enumerate() {
-            if let Some(e) = e {
-                let s = cosine(e, &self.voiceprint);
-                if best.is_none_or(|(b, _)| s > b) {
-                    best = Some((s, i));
-                }
+    fn split_hop(&self, model: &mut CamPlus, hop: Vec<f32>, present: bool) -> anyhow::Result<Option<Vec<f32>>> {
+        let mut guard = self.split.lock().unwrap_or_else(|p| p.into_inner());
+        let s = &mut *guard;
+        s.fresh.extend_from_slice(&hop);
+        if s.fresh.len() >= SPLIT_HOP {
+            self.split(model, s, present)?;
+        }
+        Ok(s.ready.pop_front())
+    }
+
+    /// Splits the waiting hops, with the audio before them, into voices: each
+    /// voice's part is kept for `take_split`, the hops for `split_hop`.
+    #[cfg(feature = "split")]
+    fn split(&self, model: &mut CamPlus, s: &mut SplitState, present: bool) -> anyhow::Result<()> {
+        let t = std::time::Instant::now();
+        let fresh = std::mem::take(&mut s.fresh);
+        let window = [s.history.as_slice(), &fresh].concat();
+        let context = s.history.len();
+        s.history = window[window.len().saturating_sub(SPLIT_CONTEXT)..].to_vec();
+        let voices = self.splitter.as_ref().expect("guarded").lock().unwrap_or_else(|p| p.into_inner()).voices(&window)?;
+        // The same voice stays on the same track from split to split.
+        let order = s.tracks.follow(&voices, context);
+        let voices: Vec<Vec<f32>> = order.iter().map(|&j| voices[j].clone()).collect();
+        for (k, v) in voices.iter().enumerate() {
+            if let Some(e) = model.embed(v, self.floor_dbfs, MIN_FRAMES)? {
+                s.tracks.heard(k, &e);
             }
         }
-        let hops: Vec<Vec<f32>> = voices.iter().map(|v| v[window.len() - HOP..].to_vec()).collect();
-        let levels = hops.iter().map(|h| vesper::audio::wave::rms(h)).collect();
-        let user = best.map(|(_, i)| i).filter(|_| present);
-        // Only the user's voice goes on (to STT): only it is cleaned.
-        let sent = match (user, &self.hush) {
-            (Some(i), Some(hush)) => Some(hush.clean(&voices[i][window.len().saturating_sub(HUSH_CONTEXT)..], HOP)?),
-            (Some(i), None) => Some(hops[i].clone()),
-            _ => None,
+        let best = s.tracks.closest(&self.voiceprint);
+        let parts: Vec<Vec<f32>> = voices.iter().map(|v| v[context..].to_vec()).collect();
+        let levels = parts.iter().map(|h| vesper::audio::wave::rms(h)).collect();
+        // Only the user's voice goes on: only it is cleaned. Before any track
+        // has enough voice to tell whose it is, the loudest is the best guess.
+        let you = best.unwrap_or_else(|| (0..parts.len()).max_by(|&a, &b| campplus::dbfs(&parts[a]).total_cmp(&campplus::dbfs(&parts[b]))).unwrap_or(0));
+        let voice = match &self.hush {
+            Some(hush) if campplus::dbfs(&parts[you]) >= self.floor_dbfs => hush.clean(&voices[you][window.len().saturating_sub(HUSH_CONTEXT)..], SPLIT_HOP)?,
+            _ => parts[you].clone(),
         };
-        tracing::debug!(target: "vad_gate", best = ?best.map(|b| format!("{:.2}", b.0)), ms = t.elapsed().as_millis() as u64, "voices split");
-        *self.last_split.lock().unwrap_or_else(|p| p.into_inner()) = Some(VoiceSplit { levels, user, hop: HOP, voices: hops, sent: sent.clone() });
-        Ok(sent)
+        tracing::debug!(target: "vad_gate", best = ?best, ms = t.elapsed().as_millis() as u64, "voices split");
+        s.splits.push_back(VoiceSplit { levels, user: best.filter(|_| present), at: s.done, hop: fresh.len(), voices: parts });
+        s.done += fresh.len() as u64;
+        s.ready.extend(voice.chunks(HOP).map(<[f32]>::to_vec));
+        Ok(())
     }
 }
 
-/// The voice tracks: each one's latest window part, who it sounds like (its
-/// speaker embedding, kept from the last window it had enough voice in), and
-/// the hop it was last extended in. The splitter lists the voices of each
-/// window in any order. A window overlaps the ones before it (all but its
-/// newest hop), so the order whose overlap sounds most like the tracks'
-/// latest audio keeps each voice on its own track (as the voice lab did);
-/// after a gap with no overlap left, the order whose voices sound most like
-/// the tracks' speakers does.
-/// The newest part of the overlap a track is followed by.
-const RECENT: usize = 2 * HOP;
+/// The split so far.
+#[cfg(feature = "split")]
+#[derive(Default)]
+struct SplitState {
+    /// The [`SPLIT_CONTEXT`] of the mic before `fresh`.
+    history: Vec<f32>,
+    /// Hops waiting to be split.
+    fresh: Vec<f32>,
+    /// Samples split so far.
+    done: u64,
+    tracks: Tracks,
+    /// Hops of the user's voice not passed on yet.
+    ready: VecDeque<Vec<f32>>,
+    /// The splits, until taken.
+    splits: VecDeque<VoiceSplit>,
+}
 
+/// The voice tracks, as the voice lab's live split keeps them: each one's
+/// newest [`SPLIT_CONTEXT`], and who it has sounded like so far (the sum of its
+/// speaker embeddings). The splitter lists the voices of each window in any
+/// order: the order whose overlap with the tracks matches best wins.
 #[cfg_attr(not(feature = "split"), allow(dead_code))]
 #[derive(Default)]
 struct Tracks {
     tails: Vec<Vec<f32>>,
-    who: Vec<Option<Vec<f32>>>,
-    at: u64,
+    who: Vec<Vec<f32>>,
 }
 
 #[cfg_attr(not(feature = "split"), allow(dead_code))]
 impl Tracks {
-    /// For each track, which of `voices` (a window, split) continues it; the
-    /// tracks then hold this window. `hop`: the window's hop number.
-    fn follow(&mut self, voices: &[Vec<f32>], embs: &[Option<Vec<f32>>], hop: u64) -> Vec<usize> {
-        let ctx = voices.first().map_or(0, |v| v.len().saturating_sub(HOP)); // the window before its newest hop
-        let lag = (hop.saturating_sub(self.at).max(1) - 1) as usize * HOP; // hops skipped since the tracks' last
-        let best = |sim: Vec<Vec<f32>>| orders(voices.len()).into_iter().max_by(|p, q| score(&sim, p).total_cmp(&score(&sim, q))).unwrap_or_default();
-        let known = self.who.iter().filter(|w| w.is_some()).count();
-        let order = if self.tails.len() == voices.len() && lag < ctx {
-            // The tracks' last `ctx - lag` samples are the window's first ones; the
-            // newest of them, next to the new hop, matter most (the splitter may
-            // move a voice between its outputs within one window).
-            let n = ctx - lag;
-            let m = n.min(RECENT);
-            best(self.tails.iter().map(|t| voices.iter().map(|v| cosine_pcm(&t[t.len() - m..], &v[n - m..n])).collect()).collect())
-        } else if self.who.len() == voices.len() && known >= 2 {
-            // No overlap left: by who each voice sounds like.
-            best(self.who.iter().map(|w| embs.iter().map(|e| match (w, e) { (Some(w), Some(e)) => campplus::cosine(w, e), _ => 0.0 }).collect()).collect())
+    /// For each track, which of `voices` (a window, its first `context`
+    /// samples heard before) continues it; the tracks then hold the rest.
+    fn follow(&mut self, voices: &[Vec<f32>], context: usize) -> Vec<usize> {
+        let order = if self.tails.len() == voices.len() && context > 0 {
+            let sim: Vec<Vec<f32>> = self.tails.iter().map(|t| {
+                let m = context.min(t.len());
+                voices.iter().map(|v| cosine_pcm(&t[t.len() - m..], &v[context - m..context])).collect()
+            }).collect();
+            orders(voices.len()).into_iter().max_by(|p, q| score(&sim, p).total_cmp(&score(&sim, q))).unwrap_or_default()
         } else {
             (0..voices.len()).collect() // nothing to follow: as listed
         };
-        self.tails = order.iter().map(|&j| voices[j][HOP.min(voices[j].len())..].to_vec()).collect();
-        // A track's speaker stays known through windows too quiet to tell.
-        let old = std::mem::take(&mut self.who);
-        self.who = order.iter().enumerate().map(|(k, &j)| embs.get(j).cloned().flatten().or_else(|| old.get(k).cloned().flatten())).collect();
-        self.at = hop;
+        self.tails.resize(voices.len(), Vec::new());
+        self.who.resize(voices.len(), Vec::new());
+        for (t, &j) in self.tails.iter_mut().zip(&order) {
+            t.extend_from_slice(&voices[j][context..]);
+            t.drain(..t.len().saturating_sub(SPLIT_CONTEXT));
+        }
         order
+    }
+
+    /// Track `k` sounded like `embedding` in this window.
+    fn heard(&mut self, k: usize, embedding: &[f32]) {
+        let who = &mut self.who[k];
+        who.resize(embedding.len(), 0.0);
+        let norm = embedding.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+        who.iter_mut().zip(embedding).for_each(|(w, e)| *w += e / norm);
+    }
+
+    /// The track that has sounded most like `voiceprint` so far.
+    // ponytail: never forgets, like the lab's whole-track score; a swap of voices mid-call stays wrong
+    fn closest(&self, voiceprint: &[f32]) -> Option<usize> {
+        let like = |w: &Vec<f32>| cosine(w, voiceprint) / w.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9); // a sum: its length is not its likeness
+        self.who.iter().enumerate().filter(|(_, w)| !w.is_empty()).map(|(k, w)| (k, like(w))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|b| b.0)
     }
 }
 
@@ -326,16 +339,6 @@ fn cosine_pcm(a: &[f32], b: &[f32]) -> f32 {
     let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
     let n = (a.iter().map(|x| x * x).sum::<f32>() * b.iter().map(|y| y * y).sum::<f32>()).sqrt();
     if n > 1e-9 { dot / n } else { 0.0 }
-}
-
-/// `n` more samples arrived `elapsed` s after the first (`heard`: samples so
-/// far; `base`: the baseline lateness, creeping up 0.000 5 s a chunk): more
-/// than [`MAX_BEHIND_S`] behind it?
-fn late(heard: &mut u64, base: &mut f64, n: usize, elapsed: f64) -> bool {
-    *heard += n as u64;
-    let late = elapsed - *heard as f64 / RATE as f64;
-    *base = (*base + 0.000_5).min(late);
-    late - *base > MAX_BEHIND_S
 }
 
 /// A hop with the voice speaks and arms one hop of hold; a hop without it
@@ -367,16 +370,11 @@ impl VoiceActivation for VoiceGate {
             fresh.extend_from_slice(chunk);
             Self::windows(window, fresh)
         };
-        // Behind real time, or hops piled up: no split (only the newest may).
-        let behind = self.shared.behind(chunk.len());
-        let n = hops.len();
         let mut pieces = Vec::new();
-        for (i, (window, hop)) in hops.into_iter().enumerate() {
+        for (window, hop) in hops {
             let shared = self.shared.clone();
-            let may_split = !behind && i + 1 == n;
-            let (speaking, voice) = tokio::task::spawn_blocking(move || shared.verdict(&window, may_split)).await??;
-            let hop = voice.unwrap_or(hop);
-            pieces.extend(hop.chunks(chunk.len().max(1)).map(|c| (c.to_vec(), speaking)));
+            let (speaking, audio) = tokio::task::spawn_blocking(move || shared.verdict(&window, hop)).await??;
+            pieces.extend(audio.iter().flat_map(|a| a.chunks(chunk.len().max(1))).map(|c| (c.to_vec(), speaking)));
         }
         Ok(pieces)
     }
@@ -389,9 +387,11 @@ impl VoiceActivation for VoiceGate {
         self.shared.assistant_speaking.store(on, Ordering::Relaxed);
     }
 
+    #[cfg(feature = "split")]
     fn take_split(&self) -> Option<VoiceSplit> {
-        self.shared.last_split.lock().unwrap_or_else(|p| p.into_inner()).take()
+        self.shared.split.lock().unwrap_or_else(|p| p.into_inner()).splits.pop_front()
     }
+
 }
 
 #[cfg(test)]
@@ -402,33 +402,35 @@ mod tests {
     #[test]
     fn each_voice_stays_on_its_own_track() {
         let voice = |k: usize, at: usize| ((at as f32) * (0.01 + 0.013 * k as f32)).sin() * (1.0 + k as f32);
-        let window = |end: usize, order: [usize; 3]| order.map(|k| (end - WINDOW..end).map(|i| voice(k, i)).collect::<Vec<f32>>()).to_vec();
-        // Who each voice is: a made-up speaker embedding per voice.
-        let who = |order: [usize; 3]| order.map(|k| Some((0..4).map(|d| if d == k { 1.0 } else { 0.1 }).collect::<Vec<f32>>())).to_vec();
+        let window = |end: usize, context: usize, order: [usize; 3]| order.map(|k| (end - context - SPLIT_HOP..end).map(|i| voice(k, i)).collect::<Vec<f32>>()).to_vec();
         let mut tracks = Tracks::default();
-        assert_eq!(tracks.follow(&window(WINDOW, [0, 1, 2]), &who([0, 1, 2]), 1), [0, 1, 2], "the first window as listed");
-        // Next hop, listed as voices 2, 0, 1: track 0 must take entry 1 (voice 0), and so on.
-        assert_eq!(tracks.follow(&window(WINDOW + HOP, [2, 0, 1]), &who([2, 0, 1]), 2), [1, 2, 0]);
-        // Two hops skipped, listed 1, 2, 0: the smaller overlap still lines them up.
-        assert_eq!(tracks.follow(&window(WINDOW + 4 * HOP, [1, 2, 0]), &who([1, 2, 0]), 5), [2, 0, 1]);
-        // A long gap, no overlap left: who they sound like decides.
-        assert_eq!(tracks.follow(&window(WINDOW + 40 * HOP, [2, 1, 0]), &who([2, 1, 0]), 41), [2, 1, 0]);
+        assert_eq!(tracks.follow(&window(SPLIT_HOP, 0, [0, 1, 2]), 0), [0, 1, 2], "the first window as listed");
+        // Next split, listed as voices 2, 0, 1: track 0 must take entry 1 (voice 0), and so on.
+        assert_eq!(tracks.follow(&window(2 * SPLIT_HOP, SPLIT_HOP, [2, 0, 1]), SPLIT_HOP), [1, 2, 0], "a short history is compared whole");
+        assert_eq!(tracks.follow(&window(3 * SPLIT_HOP, 2 * SPLIT_HOP, [1, 2, 0]), 2 * SPLIT_HOP), [2, 0, 1]);
+        for end in 4..8 {
+            assert_eq!(tracks.follow(&window(end * SPLIT_HOP, SPLIT_CONTEXT, [2, 1, 0]), SPLIT_CONTEXT), [2, 1, 0]);
+            assert_eq!(tracks.tails[0].len(), SPLIT_CONTEXT.min(end * SPLIT_HOP), "a track holds its newest context");
+        }
         assert_eq!(orders(3).len(), 6);
     }
 
+    /// The choice is made on all a track has held: one window that sounds
+    /// like someone else does not move it.
     #[test]
-    fn behind_means_a_backlog_not_a_drifting_clock() {
-        let chunk = RATE / 50; // 20 ms
-        let (mut heard, mut base) = (0u64, 0.0);
-        // In real time for a minute, the mic 0.1 % slow (a drifting clock).
-        let mut t = 0.0;
-        for _ in 0..3_000 {
-            t += 0.020_02;
-            assert!(!late(&mut heard, &mut base, chunk, t), "drift is no backlog (t={t:.1})");
+    fn the_users_track_stays_chosen() {
+        let me = [1.0, 0.0];
+        let mut tracks = Tracks::default();
+        tracks.follow(&[vec![0.0; 10], vec![0.0; 10]], 0);
+        assert_eq!(tracks.closest(&me), None, "nothing heard yet");
+        for _ in 0..4 {
+            tracks.heard(0, &[1.0, 0.1]);
+            tracks.heard(1, &[0.1, 1.0]);
         }
-        // The gate stalls 0.8 s: the next chunk is processed that late.
-        t += 0.8;
-        assert!(late(&mut heard, &mut base, chunk, t), "a stall is");
+        assert_eq!(tracks.closest(&me), Some(0));
+        tracks.heard(0, &[0.0, 1.0]);
+        tracks.heard(1, &[1.0, 0.0]);
+        assert_eq!(tracks.closest(&me), Some(0));
     }
 
     #[test]
@@ -476,14 +478,14 @@ mod tests {
 #[ignore]
 async fn gate_a_folder() {
     let var = |k| std::env::var(k).unwrap();
-    let gate = VoiceGate::new(&GateConfig { voiceprint: var("GATE_VOICEPRINT"), model: String::new(), floor_dbfs: -45.0, threshold: 0.36, threshold_over_assistant: 0.2, num_threads: 2, split: std::env::var("GATE_SPLIT").is_ok() }).unwrap();
+    let gate = VoiceGate::new(&GateConfig { voiceprint: var("GATE_VOICEPRINT"), model: String::new(), floor_dbfs: -45.0, threshold: 0.36, threshold_over_assistant: 0.2, num_threads: 2, split: std::env::var("GATE_SPLIT").is_ok(), hush: false }).unwrap();
     let mut files: Vec<_> = std::fs::read_dir(var("GATE_IN")).unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
     for f in files {
         let wav = std::fs::read(&f).unwrap();
         let mut pcm = vesper::audio::i16_bytes_to_f32(&wav[44..]);
         pcm.extend(vec![0.0; WINDOW]); // silence between files
-        let (mut marks, t) = (String::new(), Instant::now());
+        let (mut marks, t) = (String::new(), std::time::Instant::now());
         for hop in pcm.chunks(HOP) {
             let pieces = gate.filter(hop).await.unwrap();
             marks.push(if pieces.iter().any(|p| p.1) { '█' } else { '·' });
@@ -502,22 +504,25 @@ async fn gate_a_folder() {
 #[ignore]
 async fn hush_a_folder() {
     let var = |k| std::env::var(k).unwrap();
-    let cfg = GateConfig { voiceprint: var("GATE_VOICEPRINT"), model: String::new(), floor_dbfs: -45.0, threshold: 0.36, threshold_over_assistant: 0.2, num_threads: 4, split: true };
+    let cfg = GateConfig { voiceprint: var("GATE_VOICEPRINT"), model: String::new(), floor_dbfs: -45.0, threshold: 0.36, threshold_over_assistant: 0.2, num_threads: 4, split: true, hush: false };
     let mut files: Vec<_> = std::fs::read_dir(var("GATE_IN")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.to_string_lossy().ends_with("_mic.wav")).collect();
     files.sort();
     for f in files {
         let pcm = vesper::audio::i16_bytes_to_f32(&std::fs::read(&f).unwrap()[44..]);
         let name = f.file_name().unwrap().to_string_lossy().replace("_mic.wav", "");
-        for (tag, hush) in [("sent", true), ("unhushed", false)] {
-            let mut gate = VoiceGate::new(&cfg).unwrap();
-            if !hush {
-                Arc::get_mut(&mut gate.shared).unwrap().hush = None;
+        for tag in ["sent"] {
+            let gate = VoiceGate::new(&cfg).unwrap();
+            let (mut out, mut passed, t) = (vec![0.0; pcm.len()], 0, std::time::Instant::now());
+            for hop in pcm.chunks_exact(HOP) {
+                for (audio, speaking) in gate.filter(hop).await.unwrap() {
+                    let mic = &pcm[passed..passed + audio.len()];
+                    assert!(audio == mic && mic.iter().all(|s| *s == 0.0) || audio != mic, "the mic never passes on");
+                    let _ = speaking;
+                    out[passed..passed + audio.len()].copy_from_slice(&audio);
+                    passed += audio.len();
+                }
             }
-            let (mut out, t) = (Vec::with_capacity(pcm.len()), Instant::now());
-            for hop in pcm.chunks(HOP) {
-                gate.filter(hop).await.unwrap();
-                out.extend(gate.take_split().and_then(|s| s.sent).unwrap_or_else(|| vec![0.0; hop.len()]));
-            }
+            assert_eq!(passed, (pcm.len() / HOP - 1) * HOP, "every hop goes out once, one hop late");
             let mut wav = Vec::new();
             for (k, v) in [(b"RIFF", 36 + 2 * out.len() as u32), (b"WAVE", 0), (b"fmt ", 16)] {
                 wav.extend_from_slice(k);
