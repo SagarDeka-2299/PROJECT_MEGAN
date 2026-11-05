@@ -4350,11 +4350,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vesper-web"
+version = "0.1.0"
+
+[[package]]
 name = "vesperd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "base64",
  "chrono",
  "coreaudio-rs",
@@ -4368,8 +4373,10 @@ dependencies = [
  "openai-compat",
  "reqwest",
  "rtrb",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tar",
  "tokio",
  "toml",
@@ -4381,10 +4388,14 @@ dependencies = [
  "vesper",
  "vesper-build",
  "vesper-http",
+ "vesper-insight",
+ "vesper-jobs",
  "vesper-link",
  "vesper-observe",
  "vesper-store",
+ "vesper-telephony",
  "vesper-trace",
+ "vesper-web",
  "webrtc-audio-processing",
  "zip",
 ]

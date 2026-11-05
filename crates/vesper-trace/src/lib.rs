@@ -312,6 +312,25 @@ impl Store {
         .collect()
     }
 
+    /// Call `call_id`'s events of these `types` only (e.g. its failures), in
+    /// order, shaped like [`Self::events`] (without diffs and snapshots).
+    pub fn events_typed(&self, call_id: &str, types: &[&str]) -> anyhow::Result<Vec<serde_json::Value>> {
+        if types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = self.read.lock().unwrap_or_else(|p| p.into_inner());
+        let marks = vec!["?"; types.len()].join(",");
+        let mut q = db.prepare_cached(&format!("SELECT seq, t_ms, turn, stage, event FROM call_event WHERE call_id = ? AND type IN ({marks}) ORDER BY seq"))?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&call_id];
+        args.extend(types.iter().map(|t| t as &dyn rusqlite::ToSql));
+        let rows = q.query_map(args.as_slice(), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
+        rows.map(|r| {
+            let (seq, t_ms, turn, stage, event) = r?;
+            Ok(serde_json::json!({ "seq": seq, "t_ms": t_ms, "turn": turn, "stage": stage, "event": serde_json::from_str::<serde_json::Value>(&event).unwrap_or_default() }))
+        })
+        .collect()
+    }
+
     /// Call `call_id`'s whole state right after event `seq`: the nearest
     /// snapshot at or before it, then each diff after that. `None`: no such
     /// event, or no snapshot before it.

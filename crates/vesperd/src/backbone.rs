@@ -15,7 +15,37 @@ use vesper_link::local::{Origin, Voice};
 use vesper_link::{route, AppConfig, CallRecord, HistoryStore};
 
 use crate::audio::Meter;
-use crate::session_runtime::{self, AudioSource, SessionHandle};
+use crate::session_runtime::{self, AudioSource, SessionExtras, SessionHandle};
+
+/// How a call is started, beyond the config.
+#[derive(Debug, Clone, Default)]
+pub struct CallOptions {
+    /// The call flow it follows, by name (none: an open conversation).
+    pub flow: Option<String>,
+    /// How its audio travels: `local`, `browser`, `webrtc`, `phone`.
+    pub channel: String,
+    /// A phone call's direction: `inbound` or `outbound`.
+    pub direction: String,
+    /// The other party (a phone number).
+    pub peer: Option<String>,
+    /// Added to the session instruction for this call (an agent's task).
+    pub instructions: Option<String>,
+    /// Said as soon as the call is live.
+    pub greeting: Option<String>,
+    /// Who asked for it, when not a person at the web app.
+    pub requested_by: Option<String>,
+    /// The call ends after this long (on top of the hourly limit).
+    pub max_duration: Option<std::time::Duration>,
+    /// Lets whoever started the call find it among the live ones.
+    pub tag: Option<String>,
+}
+
+/// What the backbone hands to the background jobs, and reads the playbook from.
+#[derive(Clone)]
+pub struct Learn {
+    pub jobs: vesper_jobs::JobQueue,
+    pub insight: Arc<vesper_insight::Store>,
+}
 
 pub enum Cmd {
     Hello(oneshot::Sender<Hello>),
@@ -23,8 +53,7 @@ pub enum Cmd {
     /// The web app's settings (see [`AppConfig::settings`]), for the next call.
     SaveSettings(serde_json::Value),
     DeleteHistory(Uuid),
-    /// The last: the call flow it follows, by name (none: an open conversation).
-    StartCall(Origin, AudioSource, Option<String>),
+    StartCall(Origin, AudioSource, CallOptions),
     /// End the live call, or cancel one that is still starting.
     EndCall,
     /// End any call gracefully, then stop.
@@ -39,6 +68,8 @@ pub enum Cmd {
     /// Speak this in the user's cloned voice and keep it as a filler.
     AddFiller(String),
     RemoveFiller(u64),
+    /// The fillers changed (a background job finished): read them again.
+    RefreshFillers,
 }
 
 /// How an enrollment went.
@@ -80,6 +111,12 @@ pub struct Live {
     pub record: Arc<Mutex<CallRecord>>,
     /// The call's id (its history record and its provider traces share it).
     pub call_id: Uuid,
+    /// How its audio travels: `local`, `browser`, `webrtc`, `phone`.
+    pub channel: String,
+    /// The other party (a phone number).
+    pub peer: Option<String>,
+    /// The tag it was started with (see [`CallOptions::tag`]).
+    pub tag: Option<String>,
 }
 
 /// A handle on the backbone (cheap to clone).
@@ -90,6 +127,8 @@ pub struct Backbone {
     pub live: watch::Receiver<Option<Live>>,
     /// The user's fillers (see [`crate::fillers::list`]).
     pub fillers: watch::Receiver<serde_json::Value>,
+    /// The config in use (it changes when settings are saved).
+    pub config: watch::Receiver<Arc<AppConfig>>,
 }
 
 impl Backbone {
@@ -97,7 +136,7 @@ impl Backbone {
     /// and the history, and start the actor. `traces`: where every provider
     /// call of every call is recorded (`None`: nowhere).
     /// `vectors`: the vector store every call shares.
-    pub fn spawn(path: PathBuf, traces: Option<Arc<vesper_trace::Store>>, vectors: Option<Arc<vesper_store::Store>>) -> Self {
+    pub fn spawn(path: PathBuf, traces: Option<Arc<vesper_trace::Store>>, vectors: Option<Arc<vesper_store::Store>>, learn: Option<Learn>) -> Self {
         let (config, config_error) = match AppConfig::load(&path) {
             Ok(c) => (c, None),
             Err(e) => {
@@ -111,16 +150,17 @@ impl Backbone {
         let (updates, _) = broadcast::channel(64);
         let (live_tx, live) = watch::channel(None);
         let (fillers_tx, fillers) = watch::channel(serde_json::json!([]));
+        let (config_tx, config_rx) = watch::channel(Arc::new(config.clone()));
         refresh_fillers(&vectors, &fillers_tx);
         // An enrolled voice whose bank has no presets yet (enrolled before fillers existed).
         if let Some(v) = &vectors {
             if !config.vad.voiceprint.trim().is_empty() && config_error.is_none() {
-                presets(config.clone(), v.clone(), true, fillers_tx.clone());
+                presets(config.clone(), v.clone(), true, fillers_tx.clone(), learn.as_ref());
             }
         }
-        let actor = Actor { path, config, config_error, store, history, traces, vectors, fillers: fillers_tx, updates: updates.clone(), live: live_tx, starting: None, call: None, me: cmds.clone() };
+        let actor = Actor { path, config, config_error, config_tx, store, history, traces, vectors, learn, fillers: fillers_tx, updates: updates.clone(), live: live_tx, starting: None, call: None, me: cmds.clone() };
         tokio::spawn(actor.run(rx));
-        Self { cmds, updates, live, fillers }
+        Self { cmds, updates, live, fillers, config: config_rx }
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -149,6 +189,7 @@ struct Starting {
     call_id: Uuid,
     tracer: Tracer,
     flow: Option<vesper::conversation::ConversationDef>,
+    options: CallOptions,
 }
 
 struct Running {
@@ -167,6 +208,9 @@ struct Actor {
     path: PathBuf,
     config: AppConfig,
     config_error: Option<String>,
+    /// Everyone else's view of `config`.
+    config_tx: watch::Sender<Arc<AppConfig>>,
+    learn: Option<Learn>,
     store: Option<HistoryStore>,
     history: Vec<CallRecord>,
     traces: Option<Arc<vesper_trace::Store>>,
@@ -182,7 +226,17 @@ struct Actor {
 
 /// Speak the preset fillers in the user's cloned voice, in the background
 /// (`only_if_missing`: unless the bank has them already).
-fn presets(config: AppConfig, vectors: Arc<vesper_store::Store>, only_if_missing: bool, list: watch::Sender<serde_json::Value>) {
+fn presets(config: AppConfig, vectors: Arc<vesper_store::Store>, only_if_missing: bool, list: watch::Sender<serde_json::Value>, learn: Option<&Learn>) {
+    // Durable when there is a queue: a restart mid-way picks it up again.
+    if let Some(l) = learn {
+        let voice = config.vad.voiceprint.trim().to_string();
+        let stamp = std::fs::metadata(vesper::model_path::expand_tilde(&voice)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let key = format!("{voice}@{stamp}");
+        if let Err(e) = crate::learn::enqueue_fresh(&l.jobs, crate::learn::FILLER_PRESETS, &key, serde_json::json!({ "only_if_missing": only_if_missing })) {
+            warn!(target: "vesperd", "preset fillers not queued: {e:#}");
+        }
+        return;
+    }
     tokio::spawn(async move {
         let store = vectors.scoped(crate::factory::USER);
         if only_if_missing && crate::fillers::has_presets(&store).await {
@@ -259,7 +313,10 @@ impl Actor {
             Cmd::SaveConfig(config, tx) => {
                 let result = match &self.config_error {
                     Some(e) => Err(format!("not saving over a config that did not load — {e}")),
-                    None => config.save(&self.path).map(|()| self.config = *config).map_err(|e| format!("could not save config: {e:#}")),
+                    None => config.save(&self.path).map(|()| {
+                        self.config = *config;
+                        self.config_tx.send_replace(Arc::new(self.config.clone()));
+                    }).map_err(|e| format!("could not save config: {e:#}")),
                 };
                 let _ = tx.send(result);
             }
@@ -278,7 +335,8 @@ impl Actor {
                     }
                 }
             }
-            Cmd::StartCall(origin, audio, flow) => self.start(origin, audio, flow),
+            Cmd::StartCall(origin, audio, options) => self.start(origin, audio, options),
+            Cmd::RefreshFillers => refresh_fillers(&self.vectors, &self.fillers),
             Cmd::EndCall => self.end(None),
             Cmd::Shutdown(_) => unreachable!("handled in run"),
             Cmd::Enroll(pcm, reply) => self.enroll(pcm, reply),
@@ -306,7 +364,7 @@ impl Actor {
                     info!(target: "vesperd", seconds = voice.seconds, "✅ voice enrolled — the voice gate is the VAD from the next call");
                     self.update(Update::Voice(voice.clone()));
                     if let Some(v) = &self.vectors {
-                        presets(self.config.clone(), v.clone(), false, self.fillers.clone()); // a new voice: new presets
+                        presets(self.config.clone(), v.clone(), false, self.fillers.clone(), self.learn.as_ref()); // a new voice: new presets
                     }
                 }
                 let _ = reply.send(result);
@@ -342,10 +400,12 @@ impl Actor {
         }
         config.save(&self.path).map_err(|e| format!("could not save config: {e:#}"))?;
         self.config = config;
+        self.config_tx.send_replace(Arc::new(self.config.clone()));
         Ok(voice_of(&self.config.vad.voiceprint))
     }
 
-    fn start(&mut self, origin: Origin, audio: AudioSource, flow: Option<String>) {
+    fn start(&mut self, origin: Origin, audio: AudioSource, options: CallOptions) {
+        let flow = options.flow.clone();
         if self.call.is_some() || self.starting.is_some() {
             return self.update(Update::Failed("A call is already running".into()));
         }
@@ -361,7 +421,10 @@ impl Actor {
             },
         };
         let deadline = match self.call_time_left() {
-            Ok(left) => left.map(|left| tokio::time::Instant::now() + left),
+            Ok(left) => match (left, options.max_duration) {
+                (Some(a), Some(b)) => Some(tokio::time::Instant::now() + a.min(b)),
+                (a, b) => a.or(b).map(|left| tokio::time::Instant::now() + left),
+            },
             Err(message) => return self.update(Update::Failed(message)),
         };
         let cfg = self.config.clone();
@@ -372,6 +435,8 @@ impl Actor {
             Origin::Remote => "remote",
             Origin::Phone => "phone",
         });
+        let playbook_from = self.learn.as_ref().filter(|_| self.config.insight.playbook).map(|l| (l.insight.clone(), self.config.insight.max_notes as usize));
+        let instructions = options.instructions.clone();
         let (tx, rx) = oneshot::channel();
         let followed = flow.clone();
         // Loading backends and opening devices block: keep them off the actor.
@@ -381,7 +446,16 @@ impl Actor {
         // The whole call as one recording, next to its provider audio (served at /audio/<call>/call.wav).
         let recording = self.traces.is_some().then(|| vesper_link::local::socket_path().with_file_name("trace-audio").join(call_id.to_string()).join("call.wav"));
         tokio::task::spawn_blocking(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(session_runtime::build_session(&cfg, audio, flow, session_tracer, vectors, recording))));
+            // What VESPER learned from earlier calls goes into this one's prompt.
+            let playbook = playbook_from.and_then(|(store, max)| match store.playbook(max) {
+                Ok(notes) => vesper_insight::render_playbook(&notes, 2_400),
+                Err(e) => {
+                    warn!(target: "vesperd", "the playbook could not be read: {e:#}");
+                    None
+                }
+            });
+            let extras = SessionExtras { instructions, playbook };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(session_runtime::build_session(&cfg, audio, flow, session_tracer, vectors, recording, extras))));
             let result = outcome.unwrap_or_else(|p| {
                 let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-string panic".into());
                 Err(anyhow::anyhow!("panic during backend init: {msg}"))
@@ -389,12 +463,12 @@ impl Actor {
             let _ = tx.send(result);
         });
         info!(target: "vesperd", ?origin, "📞 starting a call");
-        self.starting = Some(Starting { origin, deadline, rx, cancelled: false, call_id, tracer, flow: followed });
+        self.starting = Some(Starting { origin, deadline, rx, cancelled: false, call_id, tracer, flow: followed, options });
         self.update(Update::Starting(origin));
     }
 
     fn on_built(&mut self, result: anyhow::Result<SessionHandle>) {
-        let Some(Starting { origin, deadline, cancelled, call_id, tracer, flow, .. }) = self.starting.take() else { return };
+        let Some(Starting { origin, deadline, cancelled, call_id, tracer, flow, options, .. }) = self.starting.take() else { return };
         let handle = match result {
             Ok(handle) if cancelled => {
                 tracer.call_ended();
@@ -417,7 +491,19 @@ impl Actor {
             c.vad.backend.clone(),
         );
         record.flow = flow.and_then(|f| serde_json::to_value(f).ok());
+        record.channel = options.channel.clone();
+        record.direction = options.direction.clone();
+        record.peer = options.peer.clone();
+        record.requested_by = options.requested_by.clone();
         let record = Arc::new(Mutex::new(record));
+        if let Some(greeting) = options.greeting.clone().filter(|g| !g.trim().is_empty()) {
+            let director = handle.director.clone();
+            tokio::spawn(async move {
+                if let Err(e) = director.insert_speech(greeting).await {
+                    warn!(target: "vesperd", "the greeting was not said: {e}");
+                }
+            });
+        }
         let live = Live {
             origin,
             observer: handle.observer.clone(),
@@ -427,6 +513,9 @@ impl Actor {
             meter: handle.meter(),
             record: record.clone(),
             call_id,
+            channel: options.channel.clone(),
+            peer: options.peer.clone(),
+            tag: options.tag.clone(),
         };
         info!(target: "vesperd", ?origin, %call_id, "📞 call live");
         self.call = Some(Running { handle, deadline, record, tracer, started: std::time::Instant::now(), events: 0, state: serde_json::Value::Null });
@@ -474,6 +563,14 @@ impl Actor {
         let Some(vectors) = self.vectors.clone() else {
             return self.update(Update::Failed("No vector store: fillers are off".into()));
         };
+        if let (Some(l), Some(text)) = (&self.learn, &text) {
+            // Speaking it takes a TTS call in the cloned voice: a durable job.
+            let key = text.trim().to_lowercase();
+            if let Err(e) = crate::learn::enqueue_fresh(&l.jobs, crate::learn::FILLER_ADD, &key, serde_json::json!({ "text": text })) {
+                self.update(Update::Failed(format!("Filler “{text}” not queued: {e:#}")));
+            }
+            return;
+        }
         let (config, list, updates) = (self.config.clone(), self.fillers.clone(), self.updates.clone());
         tokio::spawn(async move {
             let store = vectors.scoped(crate::factory::USER);
@@ -508,9 +605,17 @@ impl Actor {
             self.history.insert(0, rec.clone());
             if let Some(store) = self.store.clone() {
                 let rec = rec.clone();
+                let analyze = self.learn.as_ref().filter(|_| self.config.insight.enabled).map(|l| l.jobs.clone());
                 tokio::task::spawn_blocking(move || {
                     if let Err(e) = store.save(&rec) {
                         warn!(target: "vesperd", "could not save history: {e:#}");
+                        return;
+                    }
+                    // Learn from it in the background, once (keyed by the call).
+                    if let Some(jobs) = analyze {
+                        if let Err(e) = jobs.enqueue(crate::learn::ANALYZE, &rec.id.to_string(), serde_json::json!({ "call_id": rec.id }), vesper_jobs::Options::default().max_attempts(4)) {
+                            warn!(target: "vesperd", "the call's analysis was not queued: {e:#}");
+                        }
                     }
                 });
             }

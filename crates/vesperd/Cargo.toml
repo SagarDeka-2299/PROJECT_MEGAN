@@ -30,7 +30,10 @@ zip    = { version = "0.6", default-features = false, features = ["deflate"] }
 #   cargo build -p vesperd --no-default-features --features remote,aec-vpio   # web only
 default    = ["local", "remote", "aec-vpio"]
 local      = []
-remote     = ["dep:vesper-observe"]
+remote     = ["dep:vesper-observe", "dep:axum"]
+# Browser calls over WebRTC (Opus over UDP; builds libopus with cmake). The
+# WebSocket path stays as the fallback. Not to be confused with `aec-webrtc`.
+webrtc-calls = ["remote", "vesper-observe/webrtc"]
 aec-vpio   = []
 aec-webrtc = ["dep:webrtc-audio-processing"]
 
@@ -53,6 +56,13 @@ deepgram      = { path = "../deepgram" }
 fish-audio    = { path = "../fish-audio" }
 
 vesper-observe = { path = "../vesper-observe", optional = true }
+vesper-jobs      = { path = "../vesper-jobs" }
+vesper-insight   = { path = "../vesper-insight" }
+vesper-telephony = { path = "../vesper-telephony" }
+vesper-web       = { path = "../vesper-web" }
+axum             = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json", "query", "form"], optional = true }
+sha2             = { workspace = true }
+rusqlite         = { version = "0.32", features = ["bundled"] }
 
 tokio              = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs", "net", "io-util"] }
 anyhow             = { workspace = true }
@@ -64,7 +74,7 @@ minijinja          = "2"
 toml               = "0.8"
 async-trait        = { workspace = true }
 chrono             = { version = "0.4", default-features = false, features = ["clock", "std"] }
-uuid               = { version = "1" }
+uuid               = { version = "1", features = ["v4", "serde"] }
 
 # Microphone capture + speaker playback
 cpal = "0.15"

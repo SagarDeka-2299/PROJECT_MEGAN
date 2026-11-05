@@ -17,6 +17,7 @@ members = [
     "crates/vesper-store",
     "crates/vesper-telephony",
     "crates/vesper-trace",
+    "crates/vesper-web",
     "crates/vesperd",
 ]
 default-members = ["crates/vesperd", "crates/vesper-cli", "crates/vesper-portal"]

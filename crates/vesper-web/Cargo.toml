@@ -1,0 +1,8 @@
+[package]
+name        = "vesper-web"
+version     = "0.1.0"
+edition     = "2021"
+rust-version.workspace = true
+description = "VESPER's web pages, embedded: the web app (web/app, built to web/dist), the classic page, and the portal's sign-in page"
+license     = "MIT"
+build       = "build.rs"

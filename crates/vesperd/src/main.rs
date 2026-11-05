@@ -13,19 +13,27 @@
 // A one-door build leaves the other door's half of the backbone unused.
 #![cfg_attr(not(all(feature = "local", feature = "remote")), allow(dead_code))]
 
+#[cfg(feature = "remote")]
+mod agents;
 mod audio;
 mod backbone;
 mod check;
 mod event_log;
 mod factory;
 mod fillers;
+mod learn;
 #[cfg(feature = "local")]
 mod local;
 mod recorder;
 mod ort_runtime;
 #[cfg(feature = "remote")]
+mod phone;
+#[cfg(feature = "remote")]
 mod remote;
 mod session_runtime;
+mod tokens;
+#[cfg(feature = "remote")]
+mod ui;
 
 use anyhow::Result;
 use tracing_subscriber::EnvFilter;
@@ -71,9 +79,17 @@ async fn run(path: std::path::PathBuf) -> Result<()> {
     let vectors = vesper_store::Store::open(&data.join("vectors.sqlite"))
         .map_err(|e| tracing::warn!(target: "vesperd", "no vector store (cached answers and fillers last one call): {e:#}"))
         .ok();
-    let backbone = Backbone::spawn(path, traces.clone(), vectors);
+    // What VESPER learns from its calls: a durable job queue and the insight store.
+    let learn = learn::open(&data).map_err(|e| tracing::warn!(target: "vesperd", "no call insight (analysis, reflection, playbook): {e:#}")).ok();
+    let backbone = Backbone::spawn(path, traces.clone(), vectors.clone(), learn.clone());
+    // Topics the background jobs publish to the web app (through the remote door).
+    let (topics, topics_rx) = tokio::sync::mpsc::unbounded_channel::<(String, serde_json::Value)>();
+    let notify: learn::Notify = std::sync::Arc::new(move |topic: &str, data: serde_json::Value| drop(topics.send((topic.to_string(), data))));
+    let runner = learn.as_ref().map(|l| learn::run(l, backbone.clone(), traces.clone(), vectors, notify));
     #[cfg(feature = "remote")]
-    let remote = remote::open(&backbone, &backbone.hello().await?.config.remote, traces.clone()).await?;
+    let remote = remote::open(&backbone, &backbone.hello().await?.config.remote, traces.clone(), learn.clone(), topics_rx, &data).await?;
+    #[cfg(not(feature = "remote"))]
+    drop(topics_rx);
     #[cfg(feature = "remote")]
     let remote_addr = remote.as_ref().map(|(addr, _)| addr.clone());
     #[cfg(not(feature = "remote"))]
@@ -86,6 +102,9 @@ async fn run(path: std::path::PathBuf) -> Result<()> {
     stopped().await;
     tracing::info!(target: "vesperd", "🌘 stopping");
     backbone.shutdown().await;
+    if let Some(r) = runner {
+        r.shutdown(std::time::Duration::from_secs(10)).await;
+    }
     Ok(())
 }
 

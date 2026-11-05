@@ -31,7 +31,9 @@ use tokio::sync::mpsc;
 
 #[cfg(feature = "aec-webrtc")]
 pub use aec::EchoCanceller as Aec;
-pub use browser::{BrowserAudio, BROWSER_LATENCY_MS};
+pub use browser::BrowserAudio;
+#[cfg(feature = "remote")]
+pub use browser::BROWSER_LATENCY_MS;
 pub use file::FileAudio;
 pub use ring::PLAYBACK_LATENCY_MS;
 

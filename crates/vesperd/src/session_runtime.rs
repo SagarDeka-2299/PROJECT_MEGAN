@@ -10,7 +10,7 @@ use vesper::traits::{tools_guide, TrackAudio};
 use vesper::{Director, NexusSession, Observer, SessionEvent, Stamped};
 use vesper_link::AppConfig;
 
-use crate::audio::{BrowserAudio, Duplex, FileAudio, Meter, BROWSER_LATENCY_MS, PLAYBACK_LATENCY_MS};
+use crate::audio::{BrowserAudio, Duplex, FileAudio, Meter, PLAYBACK_LATENCY_MS};
 use crate::factory;
 use crate::recorder::{self, Recorder};
 
@@ -18,8 +18,33 @@ use crate::recorder::{self, Recorder};
 pub enum AudioSource {
     /// This machine's mic + speaker (or `VESPER_MIC_FILE` for a headless run).
     Device,
-    /// The web app's browser: its mic in, the reply out (i16 LE mono PCM).
-    Browser { mic: mpsc::UnboundedReceiver<Vec<u8>>, speaker: mpsc::Sender<Vec<u8>> },
+    /// A remote end — the web app's browser (WebSocket or WebRTC) or a phone
+    /// line — its mic in, the reply out (i16 LE mono PCM at the session's
+    /// rates). `latency_ms`: its playback buffer plus the network, so the
+    /// heard prefix on barge-in stays accurate.
+    Stream { mic: mpsc::UnboundedReceiver<Vec<u8>>, speaker: mpsc::Sender<Vec<u8>>, latency_ms: u32 },
+}
+
+/// Per-call additions to what the config says.
+#[derive(Default, Clone)]
+pub struct SessionExtras {
+    /// Added to the session instruction (e.g. the task an agent gave the call).
+    pub instructions: Option<String>,
+    /// The lessons from earlier calls (`vesper-insight`'s playbook).
+    pub playbook: Option<String>,
+}
+
+/// The playbook as a context source: the same text in every prompt of the call.
+struct Playbook(String);
+
+#[async_trait::async_trait]
+impl vesper::context::ContextSource for Playbook {
+    fn name(&self) -> &str {
+        "playbook"
+    }
+    async fn render(&self, _: &vesper::context::ContextView<'_>) -> Option<String> {
+        Some(self.0.clone())
+    }
 }
 
 /// A running call. `end()` shuts it down gracefully; dropping it also stops
@@ -98,7 +123,7 @@ impl SessionHandle {
 /// `vectors`: the store every call shares. `recording`: where the whole call
 /// is recorded (`None`: nowhere). `flow`: the call flow it follows (`None`: an
 /// open conversation).
-pub async fn build_session(cfg: &AppConfig, source: AudioSource, flow: Option<vesper::conversation::ConversationDef>, tracer: vesper::trace::Tracer, vectors: Option<Arc<vesper_store::Store>>, recording: Option<std::path::PathBuf>) -> anyhow::Result<SessionHandle> {
+pub async fn build_session(cfg: &AppConfig, source: AudioSource, flow: Option<vesper::conversation::ConversationDef>, tracer: vesper::trace::Tracer, vectors: Option<Arc<vesper_store::Store>>, recording: Option<std::path::PathBuf>, extras: SessionExtras) -> anyhow::Result<SessionHandle> {
     let built = factory::build(cfg, &vesper_http::Http::new(tracer)?, vectors.as_ref())?;
     let judge_armed = built.backends.turn_judge.is_some();
     // Tell the LLM which audio tags the (primary) voice performs.
@@ -107,13 +132,19 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, flow: Option<ve
     context_cfg.tts_guide = cfg.tts.guides.get(&cfg.tts.model).filter(|g| !g.trim().is_empty()).cloned().unwrap_or_else(|| tts.guide());
     context_cfg.tools_guide = tools_guide(&cfg.tools);
     context_cfg.conversation = flow.map(|def| Arc::new(vesper::conversation::Conversation::new(def)));
-    let context = ContextEngine::spawn(context_cfg, built.summarizer)?;
+    if let Some(task) = extras.instructions.filter(|t| !t.trim().is_empty()) {
+        let base = context_cfg.session_instruction.trim();
+        context_cfg.session_instruction = if base.is_empty() { task } else { format!("{base}\n\n{task}") };
+    }
+    let sources: Vec<Arc<dyn vesper::context::ContextSource>> = extras.playbook.filter(|p| !p.trim().is_empty()).map(|p| Arc::new(Playbook(p)) as _).into_iter().collect();
+    let target = context_cfg.summary_target_chars;
+    let context = ContextEngine::spawn_with(context_cfg, Arc::new(vesper::context::LlmSummarizer::new(built.summarizer, target)), sources)?;
     let mut spec = cfg.blueprint.clone();
     // The configured value is extra device delay; add our own playback
     // buffering so the heard-prefix on barge-in matches what was audible.
-    let buffering = match source {
+    let buffering = match &source {
         AudioSource::Device => PLAYBACK_LATENCY_MS,
-        AudioSource::Browser { .. } => BROWSER_LATENCY_MS,
+        AudioSource::Stream { latency_ms, .. } => *latency_ms,
     };
     spec.output_latency_ms = spec.output_latency_ms.saturating_add(buffering);
     let rates = (spec.input_sample_rate_hz, spec.output_sample_rate_hz);
@@ -142,7 +173,7 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, flow: Option<ve
         None => (io.input_tx, io.output_rx),
     };
     let audio = match source {
-        AudioSource::Browser { mic, speaker } => Audio::Browser(BrowserAudio::start(mic, speaker, input_tx, output_rx)),
+        AudioSource::Stream { mic, speaker, .. } => Audio::Browser(BrowserAudio::start(mic, speaker, input_tx, output_rx)),
         AudioSource::Device => match std::env::var("VESPER_MIC_FILE") {
             Ok(files) if !files.is_empty() => Audio::File(FileAudio::start(&files, rates.0, rates.1, input_tx, output_rx)?),
             _ => Audio::Devices(Duplex::start(rates.0, rates.1, input_tx, output_rx)?),
