@@ -16,3 +16,7 @@ temp/
 # macOS junk
 .DS_Store
 **/.DS_Store
+
+# The web app's dependencies and build (built in CI, Docker and deploy; embedded by crates/vesper-web)
+web/app/node_modules/
+/web/dist/
