@@ -105,6 +105,7 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
     let tts = &built.backends.tts[0];
     context_cfg.tts_guide = if cfg.tts.guide.trim().is_empty() { tts.guide() } else { cfg.tts.guide.clone() };
     context_cfg.tools_guide = tools_guide(&cfg.tools);
+    context_cfg.conversation = cfg.conversation.enabled.then(|| Arc::new(vesper::conversation::Conversation::new(cfg.conversation.clone())));
     let context = ContextEngine::spawn(context_cfg, built.summarizer)?;
     let mut spec = cfg.blueprint.clone();
     // The configured value is extra device delay; add our own playback
@@ -120,7 +121,7 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
     let (session, io) = NexusSession::awaken(spec, built.backends, context)?;
     // One time 0 for the events and the recording, so they line up exactly.
     let t0 = std::time::Instant::now();
-    let observer = Observer::spawn_at(io.events_rx, t0);
+    let (observer, events) = Observer::spawn_listening(io.events_rx, t0);
     let recorder = recording.and_then(|path| {
         let voices = factory::gate(cfg).is_some_and(|g| g.split); // room for the splitter's voices
         Recorder::create(&path, rates.0, rates.1, heard_after, t0, voices).map_err(|e| tracing::warn!(target: "vesperd", "call not recorded: {e:#}")).ok()
@@ -147,7 +148,7 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
             _ => Audio::Devices(Duplex::start(rates.0, rates.1, input_tx, output_rx)?),
         },
     };
-    Ok(SessionHandle { events: observer.events(), observer, director: io.director, judge_armed, rates, session: Some(session), audio, recorder })
+    Ok(SessionHandle { events, observer, director: io.director, judge_armed, rates, session: Some(session), audio, recorder })
 }
 
 async fn next_event(events: &mut broadcast::Receiver<Stamped>) -> SessionEvent {

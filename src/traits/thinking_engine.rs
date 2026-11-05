@@ -69,6 +69,25 @@ impl ToolSpec {
     }
 }
 
+/// What a tool the application runs itself said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutcome {
+    /// Goes back to the LLM.
+    pub result: String,
+    /// The reply ends here: the application says what comes next.
+    pub stop: bool,
+}
+
+/// Tools for one reply that run in-process, not over HTTP.
+pub trait LocalTools: Send + Sync + 'static {
+    /// As the chat API wants them.
+    fn declarations(&self) -> Vec<serde_json::Value>;
+    /// The tools that must be called before the reply goes on.
+    fn forced(&self) -> Vec<String>;
+    /// Run `name`; `None` when it is not one of these.
+    fn call(&self, name: &str, arguments: &str) -> Option<ToolOutcome>;
+}
+
 /// The enabled tools in words (`@tools`).
 pub fn tools_guide(tools: &[ToolSpec]) -> String {
     tools.iter().filter(|t| t.enabled).map(|t| format!("- {}: {}", t.name, t.description.trim())).collect::<Vec<_>>().join("\n")
@@ -138,6 +157,20 @@ pub trait ThinkingEngine: Send + Sync + 'static {
     /// status). Mark retry-safe failures with [`crate::error::transient`].
     /// Dropping the returned stream must cancel the generation.
     async fn generate(&self, prompt: &ChatPrompt) -> anyhow::Result<TokenStream>;
+
+    /// [`Self::generate`] with `tools` offered too. A backend without tool
+    /// calls ignores them (nothing is forced then).
+    async fn generate_with(&self, prompt: &ChatPrompt, tools: std::sync::Arc<dyn LocalTools>) -> anyhow::Result<TokenStream> {
+        let _ = tools;
+        self.generate(prompt).await
+    }
+
+    /// Run the configured tool `name` directly, not through the model: its
+    /// reply, failures included.
+    async fn run_tool(&self, name: &str, arguments: &str) -> anyhow::Result<String> {
+        let _ = arguments;
+        anyhow::bail!("no tool named {name} here")
+    }
 
     /// Get `prompt` (a prefix of the next request) into the provider's
     /// prompt cache ahead of time, so the real request's first token comes

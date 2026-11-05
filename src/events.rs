@@ -180,6 +180,27 @@ pub enum SessionEvent {
     CompactionStarted { turns: usize },
     /// …and finished (`ok: false`: it failed and is retried next turn).
     CompactionDone { turns: usize, ok: bool },
+    /// System 1 on the user's words, for the conversation state.
+    StateInspected { mentioned: Vec<String>, off_topic: bool, held: Vec<String> },
+    /// The LLM set a conversation variable.
+    StateVariableSet { name: String, value: String },
+    /// One piece of a fork's work finished (`reused`: its inputs had not changed).
+    StateWork { name: String, ok: bool, reused: bool, ms: u64 },
+    /// The user would not give a variable, or does not know it.
+    StateVariableRefused { name: String, status: String, required: bool },
+    /// A variable's value no longer applies.
+    StateVariableCleared { name: String, reason: String },
+    /// The conversation moved to another state.
+    StateChanged { from: String, to: String, reason: String },
+    /// A value changed and the decisions were replayed: `kept` still stand, and
+    /// `superseded` do not, if one flipped (`back_to`: where the call went).
+    StateCorrected { name: String, old: String, new: String, back_to: Option<String>, kept: usize, superseded: Vec<String>, cleared: Vec<String> },
+    /// Read aloud, for the user to confirm before the state can be left.
+    StateReadBack { text: String },
+    /// The user said yes to the read-back.
+    StateConfirmed { state: String },
+    /// The conversation reached its end, and what it had to say has played.
+    ConversationEnded { success: bool, reason: String },
     /// `count` telemetry events were dropped just before this (the consumer
     /// fell behind): a recording shows exactly where it has a gap.
     EventsShed { count: u64 },

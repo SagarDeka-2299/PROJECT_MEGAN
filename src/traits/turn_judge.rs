@@ -64,6 +64,8 @@ impl Default for JudgePrompts {
 /// The judge's answer for one utterance.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnVerdict {
+    /// The answers to the conversation state's questions, when it asked any.
+    pub state: Option<crate::conversation::Verdict>,
     /// The user has finished their turn; the reply may start now.
     pub complete: bool,
     /// A short backchannel to play while the user continues (e.g. "Go on.").
@@ -87,6 +89,13 @@ pub trait TurnJudge: Send + Sync + 'static {
     /// Mark retry-safe failures with [`crate::error::transient`]. A failure
     /// never blocks a turn: the silence timer still ends it.
     async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict>;
+
+    /// [`Self::judge`], answering the conversation state's `questions` in the
+    /// same call. System 1 only recognises; the LLM extracts values.
+    async fn judge_with(&self, history: &ChatPrompt, user_said: &str, questions: &crate::conversation::Questions) -> anyhow::Result<TurnVerdict> {
+        let _ = questions;
+        self.judge(history, user_said).await
+    }
 
     /// Every filler this judge may return, so the session can voice them
     /// ahead of time (phrase → speech). Others are voiced on first use.

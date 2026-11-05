@@ -281,7 +281,13 @@ impl Snapshot {
             SessionEvent::PlaybackHeld => self.notice(t_ms, false, "paused — checking whether that was speech".into()),
             SessionEvent::PlaybackResumed => self.notice(t_ms, false, "not speech — resumed where it stopped".into()),
             SessionEvent::FillerHeard { text, score } => self.notice(t_ms, false, format!("filler “{text}” ({score:.2}) — kept talking")),
-            SessionEvent::Aside { .. } | SessionEvent::VoicesSplit { .. } | SessionEvent::CompactionStarted { .. } | SessionEvent::MicStarted | SessionEvent::TurnJudging | SessionEvent::TtsTextStarted { .. } | SessionEvent::PhraseSaid { .. } => {}
+            SessionEvent::StateInspected { .. } | SessionEvent::StateVariableSet { .. } | SessionEvent::StateChanged { .. }
+            | SessionEvent::StateWork { .. }
+            | SessionEvent::StateVariableRefused { .. }
+            | SessionEvent::StateVariableCleared { .. }
+            | SessionEvent::StateCorrected { .. }
+            | SessionEvent::StateReadBack { .. }
+            | SessionEvent::StateConfirmed { .. } | SessionEvent::ConversationEnded { .. } | SessionEvent::Aside { .. } | SessionEvent::VoicesSplit { .. } | SessionEvent::CompactionStarted { .. } | SessionEvent::MicStarted | SessionEvent::TurnJudging | SessionEvent::TtsTextStarted { .. } | SessionEvent::PhraseSaid { .. } => {}
             SessionEvent::CompactionDone { ok: false, .. } => self.notice(t_ms, false, "summarising older turns failed — retried next turn".into()),
             SessionEvent::CompactionDone { .. } => {}
             SessionEvent::EventsShed { count } => self.notice(t_ms, false, format!("{count} telemetry events dropped (the observer fell behind)")),
@@ -363,8 +369,14 @@ impl Observer {
     }
 
     /// [`Self::spawn`], timing events from `started` (shared with a recording).
-    pub fn spawn_at(mut rx: SessionEventRx, started: Instant) -> Self {
-        let (events, _) = broadcast::channel(BACKLOG);
+    pub fn spawn_at(rx: SessionEventRx, started: Instant) -> Self {
+        Self::spawn_listening(rx, started).0
+    }
+
+    /// As [`Self::spawn_at`], with a receiver that misses nothing: the session
+    /// already runs, and it may speak first.
+    pub fn spawn_listening(mut rx: SessionEventRx, started: Instant) -> (Self, broadcast::Receiver<Stamped>) {
+        let (events, first) = broadcast::channel(BACKLOG);
         let snapshot = watch::Sender::new(Snapshot::default());
         let recent: Arc<Mutex<VecDeque<Stamped>>> = Arc::default();
         let (tx, snap, keep) = (events.clone(), snapshot.clone(), recent.clone());
@@ -385,7 +397,7 @@ impl Observer {
                 let _ = tx.send(stamped);
             }
         });
-        Self { started, events, snapshot, recent }
+        (Self { started, events, snapshot, recent }, first)
     }
 
     /// The call's lifecycle events so far (the last [`RECENT`]), for an

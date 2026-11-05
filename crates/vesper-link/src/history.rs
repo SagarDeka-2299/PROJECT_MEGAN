@@ -215,7 +215,15 @@ impl CallRecord {
                 }
             }
             SessionEvent::UserTranscript(t) => self.push_user_segment(t, t_ms),
-            SessionEvent::AssistantSentence(s) => self.push_assistant_sentence(s),
+            SessionEvent::AssistantSentence(s) => {
+                self.push_assistant_sentence(s);
+                // Started over audio already playing: no Speaking event will time it.
+                if !matches!(self.seen.phase, Phase::Thinking) {
+                    if let Some(r) = self.reply().filter(|r| r.from_ms.is_none()) {
+                        r.from_ms = Some(t_ms);
+                    }
+                }
+            }
             SessionEvent::BargeIn => {
                 if let Some(r) = self.reply().filter(|r| r.from_ms.is_some() && r.to_ms.is_none()) {
                     r.to_ms = Some(t_ms);

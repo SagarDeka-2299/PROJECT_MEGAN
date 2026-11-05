@@ -435,15 +435,30 @@ impl Llm {
     }
 
     pub async fn generate(&self, prompt: &ChatPrompt) -> anyhow::Result<TokenStream> {
+        self.generate_with(prompt, None).await
+    }
+
+    /// Run one of the tools, whichever provider takes the call. A tool's own
+    /// failure comes back as its text: it says nothing about the provider.
+    pub async fn run_tool(&self, name: &str, arguments: &str) -> anyhow::Result<String> {
+        self.chain.call(|_, p| async move { p.run_tool(name, arguments).await }).await
+    }
+
+    /// [`Self::generate`], with `tools` offered if any.
+    pub async fn generate_with(&self, prompt: &ChatPrompt, tools: Option<Arc<dyn crate::traits::LocalTools>>) -> anyhow::Result<TokenStream> {
         self.busy.fetch_add(1, Ordering::SeqCst);
         let generating = Generating(self.busy.clone(), self.idle.clone()); // until the stream is dropped
+        let tools = &tools;
         let (first, rest) = self
             .chain
             .call(|_, p| async move {
                 attempt(self.policy, "llm first token", || {
-                    let p = p.clone();
+                    let (p, tools) = (p.clone(), tools.clone());
                     async move {
-                        let mut s = p.generate(prompt).await?;
+                        let mut s = match tools {
+                            Some(tools) => p.generate_with(prompt, tools).await?,
+                            None => p.generate(prompt).await?,
+                        };
                         match s.next().await {
                             Some(Ok(tok)) => Ok((Some(tok), s)),
                             Some(Err(e)) => Err(e),
@@ -535,9 +550,9 @@ impl Judge {
         self.inner.as_ref().map(|j| j.fillers()).unwrap_or_default()
     }
 
-    pub async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict> {
+    pub async fn judge(&self, history: &ChatPrompt, user_said: &str, questions: &crate::conversation::Questions) -> anyhow::Result<TurnVerdict> {
         let judge = self.inner.as_ref().ok_or_else(|| anyhow::anyhow!("no turn judge"))?;
-        system1("turn judge", || judge.judge(history, user_said)).await
+        system1("turn judge", || judge.judge_with(history, user_said, questions)).await
     }
 }
 

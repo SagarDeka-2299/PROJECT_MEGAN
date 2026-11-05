@@ -303,6 +303,7 @@ impl Bus {
             asides: self.aside_rx.clone(),
             cache: self.cache.clone(),
             check: self.check.clone(),
+            judge: self.judge.clone(),
             on_air: self.on_air.clone(),
             tokens: self.tts.streams_text(),
         }

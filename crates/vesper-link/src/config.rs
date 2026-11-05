@@ -40,6 +40,8 @@ pub struct AppConfig {
     pub fillers: FillersConfig,
     /// What the LLM can call.
     pub tools: Vec<ToolSpec>,
+    /// A call driven through states towards a goal (off by default).
+    pub conversation: vesper::conversation::ConversationDef,
     #[serde(alias = "observe")]
     pub remote: RemoteConfig,
     pub limits: LimitsConfig,
@@ -134,6 +136,7 @@ impl Default for AppConfig {
             cache: CacheTask::default(),
             fillers: FillersConfig::default(),
             tools: Vec::new(),
+            conversation: Default::default(),
             remote: RemoteConfig::default(),
             limits: LimitsConfig::default(),
         }
@@ -470,6 +473,15 @@ impl AppConfig {
 
     /// Everything a call needs, checked before anything is contacted.
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.conversation.check().map_err(|e| anyhow::anyhow!(e))?;
+        if self.conversation.enabled && !self.judge.enabled {
+            anyhow::bail!("the conversation state needs system 1: turn the judge on");
+        }
+        if self.conversation.enabled {
+            for tool in self.conversation.tools() {
+                anyhow::ensure!(self.tools.iter().any(|t| t.enabled && t.name == tool), "the conversation's work calls `{tool}`, which is not an enabled tool");
+            }
+        }
         for (i, t) in self.tools.iter().enumerate() {
             t.check().map_err(|e| anyhow::anyhow!(e))?;
             anyhow::ensure!(!self.tools[..i].iter().any(|o| o.name == t.name), "two tools are named `{}`", t.name);

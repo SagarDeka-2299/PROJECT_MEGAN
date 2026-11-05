@@ -436,8 +436,11 @@ impl Actor {
             run.tracer.event(run.events, run.started.elapsed().as_millis() as u64, snap.counters.turns, &stage, &ev, changed.as_ref(), keyframe.then_some(&state));
             run.state = state;
         }
-        if let SessionEvent::Fatal(e) = ev {
-            self.end(Some(format!("Call ended: {e}")));
+        match ev {
+            SessionEvent::Fatal(e) => self.end(Some(format!("Call ended: {e}"))),
+            SessionEvent::ConversationEnded { success: true, .. } => self.end(Some("The conversation reached its goal.".into())),
+            SessionEvent::ConversationEnded { reason, .. } => self.end(Some(format!("The conversation ended without reaching its goal: {reason}"))),
+            _ => {}
         }
     }
 

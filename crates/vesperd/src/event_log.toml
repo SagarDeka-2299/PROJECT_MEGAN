@@ -381,3 +381,53 @@ text = "{{ type|replace('_', ' ') }}"
 module = "Session"
 role = "progress"
 quiet = true
+
+["event.state_inspected"]
+text = "System 1 on your words:{% if data.mentioned %} mentioned {{ data.mentioned | join(', ') }};{% endif %}{% if data.off_topic %} off topic;{% endif %}{% if data.held %} holds: {{ data.held | join('; ') }}{% endif %}"
+module = "State"
+role = "progress"
+
+["event.state_variable_set"]
+text = "{{ data.name }} set to “{{ data.value }}”"
+module = "State"
+role = "progress"
+
+["event.state_changed"]
+text = "State {{ data.from }} → {{ data.to }} ({{ data.reason }})"
+module = "State"
+role = "progress"
+
+["event.state_work"]
+text = "Work on {{ data.name }}: {% if data.reused %}inputs unchanged, kept{% elif data.ok %}done in {{ data.ms }} ms{% else %}failed{% endif %}"
+module = "State"
+role = "progress"
+
+["event.state_variable_refused"]
+text = "{{ data.name }} {{ data.status }}{% if data.required %} (required){% endif %}"
+module = "State"
+role = "progress"
+
+["event.state_variable_cleared"]
+text = "{{ data.name }} cleared: {{ data.reason }}"
+module = "State"
+role = "progress"
+
+["event.state_corrected"]
+text = "{{ data.name }} changed from “{{ data.old }}” to “{{ data.new }}”: {% if data.back_to %}back to {{ data.back_to }}, {{ data.kept }} decisions kept, {{ data.superseded | length }} replaced{% else %}{{ data.kept }} decisions still stand{% endif %}"
+module = "State"
+role = "progress"
+
+["event.state_read_back"]
+text = "Read back: {{ data.text }}"
+module = "State"
+role = "progress"
+
+["event.state_confirmed"]
+text = "Confirmed in {{ data.state }}"
+module = "State"
+role = "progress"
+
+["event.conversation_ended"]
+text = "Conversation {% if data.success %}reached its goal{% else %}failed{% if data.reason %}: {{ data.reason }}{% endif %}{% endif %}"
+module = "State"
+role = "progress"

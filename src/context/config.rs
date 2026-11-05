@@ -29,6 +29,10 @@ pub struct ContextConfig {
     /// The tools the LLM can call (`@tools`), set for each call.
     #[serde(skip)]
     pub tools_guide: String,
+    /// The call's conversation state, if it has one: the prompt tells the LLM
+    /// where it stands, and the turn reads and changes it.
+    #[serde(skip)]
+    pub conversation: Option<std::sync::Arc<crate::conversation::Conversation>>,
 }
 
 impl Default for ContextConfig {
@@ -44,6 +48,7 @@ impl Default for ContextConfig {
             channel_capacity: 128,
             tts_guide: String::new(),
             tools_guide: String::new(),
+            conversation: None,
         }
     }
 }

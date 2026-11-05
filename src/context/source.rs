@@ -107,6 +107,19 @@ fn non_empty(s: String) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// Where the call's conversation state stands.
+pub struct ConversationState;
+
+#[async_trait]
+impl ContextSource for ConversationState {
+    fn name(&self) -> &str {
+        "conversation_state"
+    }
+    async fn render(&self, v: &ContextView<'_>) -> Option<String> {
+        v.config.conversation.as_ref().map(|c| c.section())
+    }
+}
+
 /// The immutable charter plus the spoken-output contract.
 pub struct Charter(String);
 

@@ -29,7 +29,7 @@ pub use embedder::{BagOfWords, Embedder};
 pub use filler_bank::{same_words, FillerBank, FillerMatch};
 pub use speech_decoder::{EchoStt, SpeechDecoder};
 pub use speech_synth::{audio_tags, tag_guide, LiveSpeech, SineSynth, SpeechSynth, TagKind, Voiced, Word};
-pub use thinking_engine::{tools_guide, ChatMessage, ChatPrompt, EchoLlm, Role, ThinkingEngine, TokenStream, ToolSpec};
+pub use thinking_engine::{tools_guide, ChatMessage, ChatPrompt, EchoLlm, LocalTools, Role, ThinkingEngine, TokenStream, ToolOutcome, ToolSpec};
 pub use turn_judge::{JudgePrompts, TurnJudge, TurnVerdict};
 pub use vector_store::{cosine, Hit, MemoryStore, VectorStore};
 pub use voice_activation::{EnergyVad, SplitAudio, VoiceActivation, VoiceSplit};

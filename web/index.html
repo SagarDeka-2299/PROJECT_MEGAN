@@ -759,6 +759,7 @@ const ROWS = [
   ['timer', 'Silence timer', '--lavender', 'Counts your silence after you stop; when it runs out the turn can end.'],
   ['judge', 'Turn detector', '--lavender', 'Decides whether your turn is over, and marks where it ended.'],
   ['context', 'Context', '--mint', 'Composes the prompt (the history and your words); summarises old turns in the background.'],
+  ['state', 'State', '--mint', 'The conversation state: what system 1 noticed in your words, variables set, moves between states, and how it ended.'],
   ['vector', 'Answer cache', '--mint', 'Answers an external agent prepared (the Cache button), looked up by meaning before the LLM is asked.'],
   ['brain', 'LLM', '--lavender', 'The reply: lighter while waiting for the first token, solid while writing.'],
   ['tts', 'TTS', '--peach', 'The voice, from the first words in to the end of its audio; │ = a part flushed to be spoken.'],
@@ -890,6 +891,16 @@ function tlEvent(type, data) {
       break;
     }
     case 'phrase_said': R.first = R.filler = mark('filler', `VESPER said ${quote(data.text, 24)}: you were not done`, '', { sym: 'phrase', cause: R.judged }); break; // its voicing follows
+    case 'state_inspected': if (data.mentioned.length || data.off_topic || data.held.length) mark('state', `system 1: ${[data.mentioned.length ? `mentioned ${data.mentioned.join(', ')}` : '', data.off_topic ? 'off topic' : '', ...data.held].filter(Boolean).join('; ')}`, '', { sym: 'decision', cause: R.transcript }); break;
+    case 'state_variable_set': mark('state', `${data.name} = ${quote(data.value, 24)}`, 'ok'); break;
+    case 'state_changed': mark('state', `${data.from} → ${data.to}: ${data.reason}`, data.to === 'on_failure' ? 'bad' : 'ok', { sym: 'decision' }); break;
+    case 'state_work': mark('state', `work on ${data.name}: ${data.reused ? 'inputs unchanged, kept' : data.ok ? `${data.ms} ms` : 'failed'}`, data.ok ? 'ok' : 'bad'); break;
+    case 'state_variable_refused': mark('state', `${data.name} ${data.status}${data.required ? ' (required)' : ''}`, data.required ? 'bad' : '', { sym: 'decision' }); break;
+    case 'state_variable_cleared': mark('state', `${data.name} cleared: ${data.reason}`, ''); break;
+    case 'state_corrected': mark('state', `${data.name}: ${quote(data.old, 16)} → ${quote(data.new, 16)}: ${data.back_to ? `traced back to ${data.back_to}, ${data.kept} steps stood, ${data.superseded.length} replaced${data.cleared.length ? `; ${data.cleared.join(', ')} no longer apply` : ''}` : `${data.kept} steps still stand`}`, data.back_to ? 'bad' : 'ok', { sym: 'decision' }); break;
+    case 'state_read_back': mark('state', `read back: ${quote(data.text, 48)}`, ''); break;
+    case 'state_confirmed': mark('state', `confirmed in ${data.state}`, 'ok', { sym: 'decision' }); break;
+    case 'conversation_ended': mark('state', data.success ? 'the goal was reached' : `failed: ${data.reason}`, data.success ? 'ok' : 'bad', { sym: 'end' }); break;
     case 'compaction_started': spanOpen('context', `summarising ${data.turns} turns (in the background)`, '', 'compact', { tone: 'bg' }); break;
     case 'compaction_done': spanClose('context', data.ok ? `folded ${data.turns} turns into the summary` : 'summary failed', data.ok ? 'ok' : 'bad', 'compact'); break;
     case 'cache_lookup':
