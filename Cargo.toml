@@ -9,6 +9,8 @@ members = [
     "crates/vesper-build",
     "crates/vesper-cli",
     "crates/vesper-http",
+    "crates/vesper-insight",
+    "crates/vesper-jobs",
     "crates/vesper-link",
     "crates/vesper-observe",
     "crates/vesper-portal",

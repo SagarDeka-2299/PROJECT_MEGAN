@@ -3149,6 +3149,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "vesper-insight"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "futures",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+ "vesper",
+ "vesper-link",
+]
+
+[[package]]
+name = "vesper-jobs"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "vesper-link"
 version = "0.1.0"
 dependencies = [

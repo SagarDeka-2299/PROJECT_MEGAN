@@ -1,0 +1,23 @@
+[package]
+name        = "vesper-insight"
+version     = "0.1.0"
+edition     = "2021"
+rust-version.workspace = true
+description = "VESPER's call insight: per-call metrics, sentiment and emotion (System 1), call analysis and reflection (System 2), a decision graph, and trends"
+license     = "MIT"
+
+[dependencies]
+vesper      = { path = "../.." }
+vesper-link = { path = "../vesper-link" }
+anyhow      = { workspace = true }
+async-trait = { workspace = true }
+futures     = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+tracing     = { workspace = true }
+rusqlite    = { version = "0.32", features = ["bundled"] }
+chrono      = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid        = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
