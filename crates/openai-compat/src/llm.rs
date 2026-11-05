@@ -4,12 +4,13 @@
 //! from the context engine, so a fallback provider continues seamlessly.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::stream::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use vesper::traits::{ChatPrompt, ThinkingEngine, TokenStream, ToolSpec};
+use vesper::traits::{ChatPrompt, LocalTools, ThinkingEngine, TokenStream, ToolSpec};
 
 use crate::endpoint::{Endpoint, OPENAI_BASE_URL};
 use vesper::trace::Task;
@@ -61,6 +62,8 @@ struct ChatRequest<'a> {
     temperature: f32,
     #[serde(skip_serializing_if = "<[Value]>::is_empty")]
     tools: &'a [Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<Value>,
     /// OpenRouter's sticky-routing key: every request of a call reaches the
     /// same provider, so its prompt cache (warmed ahead) is reused.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -164,10 +167,40 @@ impl OpenAiLlm {
 }
 
 impl OpenAiLlm {
+    /// Tokens as they come; when the model calls tools instead, they run and it goes on.
+    async fn reply(&self, prompt: &ChatPrompt, local: Option<Arc<dyn LocalTools>>) -> anyhow::Result<TokenStream> {
+        let messages: Vec<Value> = messages(prompt).iter().map(serde_json::to_value).collect::<Result<_, _>>()?;
+        let chunks = self.request(&messages, true, local.as_ref()).await?;
+        let run = Run { llm: self.shallow(), messages, chunks, lines: SseLines::default(), ready: VecDeque::new(), rounds: 0, local, stopped: false };
+        Ok(Box::pin(futures::stream::try_unfold(run, |mut run| async move {
+            loop {
+                if let Some(token) = run.ready.pop_front() {
+                    return Ok(Some((token, run)));
+                }
+                if run.stopped {
+                    return Ok(None);
+                }
+                match run.chunks.next().await {
+                    Some(bytes) => run.ready.extend(run.lines.push(&bytes?)),
+                    None if run.lines.calls.is_empty() => return Ok(None),
+                    None => run.next_round().await?,
+                }
+            }
+        })))
+    }
+
     /// One streaming request, `offer_tools` or not.
-    async fn request(&self, messages: &[Value], offer_tools: bool) -> anyhow::Result<vesper_http::Chunks> {
-        let tools = if offer_tools { self.declarations.as_slice() } else { &[] };
-        let body = ChatRequest { model: &self.endpoint.model, messages, stream: true, stream_options: StreamOptions { include_usage: true }, temperature: self.temperature, tools, session_id: self.session_id.as_deref(), extra: &self.extra };
+    async fn request(&self, messages: &[Value], offer_tools: bool, local: Option<&Arc<dyn LocalTools>>) -> anyhow::Result<vesper_http::Chunks> {
+        let tools: Vec<Value> = if offer_tools { self.declarations.iter().cloned().chain(local.into_iter().flat_map(|l| l.declarations())).collect() } else { Vec::new() };
+        // One tool to force: by name. Several: any of them now, the rest next round.
+        let forced = local.filter(|_| offer_tools).map(|l| l.forced()).unwrap_or_default();
+        let tool_choice = match forced.as_slice() {
+            [] => None,
+            [one] => Some(json!({ "type": "function", "function": { "name": one } })),
+            _ => Some(json!("required")),
+        };
+        let tools = tools.as_slice();
+        let body = ChatRequest { model: &self.endpoint.model, messages, stream: true, stream_options: StreamOptions { include_usage: true }, temperature: self.temperature, tools, tool_choice, session_id: self.session_id.as_deref(), extra: &self.extra };
         // Ask for the usage in the final chunk (the transport records it).
         self.endpoint.call(Task::Llm, "LLM", "chat/completions").json(&body)?.stream().await
     }
@@ -186,6 +219,9 @@ struct Run {
     lines: SseLines,
     ready: VecDeque<String>,
     rounds: usize,
+    local: Option<Arc<dyn LocalTools>>,
+    /// A local tool ended the reply.
+    stopped: bool,
 }
 
 impl Run {
@@ -197,11 +233,20 @@ impl Run {
         let declared: Vec<Value> = calls.values().map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.arguments } })).collect();
         self.messages.push(json!({ "role": "assistant", "content": std::mem::take(&mut self.lines.said), "tool_calls": declared }));
         for c in calls.values() {
-            let result = crate::tools::call(&self.llm.tools, &c.name, &c.arguments, self.llm.allow_local_tools).await;
+            let result = match self.local.as_ref().and_then(|l| l.call(&c.name, &c.arguments)) {
+                Some(outcome) => {
+                    self.stopped |= outcome.stop;
+                    outcome.result
+                }
+                None => crate::tools::call(&self.llm.tools, &c.name, &c.arguments, self.llm.allow_local_tools).await,
+            };
             self.messages.push(json!({ "role": "tool", "tool_call_id": c.id, "content": result }));
         }
+        if self.stopped {
+            return Ok(());
+        }
         self.rounds += 1;
-        self.chunks = self.llm.request(&self.messages, self.rounds < MAX_TOOL_ROUNDS).await?;
+        self.chunks = self.llm.request(&self.messages, self.rounds < MAX_TOOL_ROUNDS, self.local.as_ref()).await?;
         self.lines = SseLines::default();
         Ok(())
     }
@@ -210,22 +255,15 @@ impl Run {
 #[async_trait]
 impl ThinkingEngine for OpenAiLlm {
     async fn generate(&self, prompt: &ChatPrompt) -> anyhow::Result<TokenStream> {
-        let messages: Vec<Value> = messages(prompt).iter().map(serde_json::to_value).collect::<Result<_, _>>()?;
-        let chunks = self.request(&messages, true).await?;
-        // Tokens as they come; when the model calls tools instead, they run and it goes on.
-        let run = Run { llm: self.shallow(), messages, chunks, lines: SseLines::default(), ready: VecDeque::new(), rounds: 0 };
-        Ok(Box::pin(futures::stream::try_unfold(run, |mut run| async move {
-            loop {
-                if let Some(token) = run.ready.pop_front() {
-                    return Ok(Some((token, run)));
-                }
-                match run.chunks.next().await {
-                    Some(bytes) => run.ready.extend(run.lines.push(&bytes?)),
-                    None if run.lines.calls.is_empty() => return Ok(None),
-                    None => run.next_round().await?,
-                }
-            }
-        })))
+        self.reply(prompt, None).await
+    }
+
+    async fn generate_with(&self, prompt: &ChatPrompt, tools: Arc<dyn LocalTools>) -> anyhow::Result<TokenStream> {
+        self.reply(prompt, Some(tools)).await
+    }
+
+    async fn run_tool(&self, name: &str, arguments: &str) -> anyhow::Result<String> {
+        Ok(crate::tools::call(&self.tools, name, arguments, self.allow_local_tools).await)
     }
 
     /// Providers with automatic prefix caching (OpenAI, DeepSeek, … — via
@@ -373,5 +411,79 @@ mod tests {
         // A private address is refused unless allowed (a tool in the user's settings).
         let reply = crate::tools::call(&llm.tools, "weather", "{}", false).await;
         assert!(reply.contains("not on the public internet"), "{reply}");
+    }
+
+    /// A mentioned variable: its tool is forced by name, runs in-process, and
+    /// the reply follows without forcing; `stop` ends the reply there.
+    #[tokio::test]
+    async fn a_forced_local_tool_runs_then_the_reply_goes_on() {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        struct Set {
+            pending: AtomicBool,
+            stop: bool,
+        }
+        impl LocalTools for Set {
+            fn declarations(&self) -> Vec<Value> {
+                vec![json!({ "type": "function", "function": { "name": "set_budget", "description": "d", "parameters": {} } })]
+            }
+            fn forced(&self) -> Vec<String> {
+                if self.pending.load(Ordering::SeqCst) { vec!["set_budget".into()] } else { vec![] }
+            }
+            fn call(&self, name: &str, arguments: &str) -> Option<vesper::traits::ToolOutcome> {
+                assert_eq!((name, arguments), ("set_budget", r#"{"value":5}"#));
+                self.pending.store(false, Ordering::SeqCst);
+                Some(vesper::traits::ToolOutcome { result: "stored-it".into(), stop: self.stop })
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (mut buf, mut n) = (vec![0u8; 65_536], 0);
+                loop {
+                    n += sock.read(&mut buf[n..]).await.unwrap();
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let Some(head) = text.find("\r\n\r\n") else { continue };
+                    let len = text.to_lowercase().split("content-length:").nth(1).and_then(|l| l.split("\r\n").next()?.trim().parse::<usize>().ok()).unwrap_or(0);
+                    if n >= head + 4 + len {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if text.contains("stored-it") {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Noted.\"}}]}\n\ndata: [DONE]\n\n".to_string()
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"set_budget\",\"arguments\":\"{\\\"value\\\":5}\"}}]}}]}\n\ndata: [DONE]\n\n".to_string()
+                };
+                log.lock().unwrap().push(text);
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                sock.write_all(reply.as_bytes()).await.unwrap();
+                sock.shutdown().await.ok();
+            }
+        });
+        let cfg = LlmConfig { base_url: format!("http://{addr}/v1"), model: "m".into(), ..Default::default() };
+        let llm = OpenAiLlm::new(&cfg, Http::untraced().unwrap()).unwrap();
+        let prompt = ChatPrompt { system: String::new(), messages: vec![vesper::traits::ChatMessage::user("Five.")] };
+
+        let tools = Arc::new(Set { pending: AtomicBool::new(true), stop: false });
+        let tokens: Vec<String> = llm.generate_with(&prompt, tools).await.unwrap().map(|t| t.unwrap()).collect().await;
+        assert_eq!(tokens.concat(), "Noted.");
+        {
+            let mut seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "forced round, then the reply");
+            assert!(seen[0].contains(r#""tool_choice":{"function":{"name":"set_budget"},"type":"function"}"#), "forced by name: {}", seen[0]);
+            assert!(!seen[1].contains("tool_choice") && seen[1].contains("\"tools\":["), "then free, tools still offered: {}", seen[1]);
+            seen.clear();
+        }
+
+        let tools = Arc::new(Set { pending: AtomicBool::new(true), stop: true });
+        let tokens: Vec<String> = llm.generate_with(&prompt, tools).await.unwrap().map(|t| t.unwrap()).collect().await;
+        assert!(tokens.is_empty(), "a fixed reply comes next: the LLM says nothing");
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }

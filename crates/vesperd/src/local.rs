@@ -132,7 +132,7 @@ async fn command(backbone: &Backbone, wr: &mut OwnedWriteHalf, cmd: ToDaemon) ->
             }
         }
         ToDaemon::DeleteHistory { id } => backbone.send(Cmd::DeleteHistory(id)),
-        ToDaemon::StartCall => backbone.send(Cmd::StartCall(Origin::Local, AudioSource::Device)),
+        ToDaemon::StartCall => backbone.send(Cmd::StartCall(Origin::Local, AudioSource::Device, None)),
         ToDaemon::EndCall => backbone.send(Cmd::EndCall),
         // The result reaches every TUI as an update; only a failure is answered here.
         ToDaemon::EnrollVoice { seconds } => {

@@ -14,6 +14,7 @@
 # api = "openai" (default, OpenAI-compatible) | "elevenlabs" (stt + tts) |
 # "deepgram" (stt) | "fish" (Fish Audio tts).
 # extra = { … } is merged into every LLM / judge request body.
+# The web app adds providers and models under them (Settings → Models); each model is checked first.
 [providers.openai]
 base_url = "https://api.openai.com/v1"
 api_key = ""
@@ -68,7 +69,8 @@ voiceprint = ""                     # set by enrollment
 gate_floor_dbfs = -45.0             # frames quieter than this are not voice
 gate_threshold = 0.36               # similarity to your voiceprint that counts as you (people nearby scored ≤ 0.35)
 gate_threshold_over_assistant = 0.2 # …while VESPER speaks: your voice mixed with its own scores lower (0.21–0.35)
-split_voices = true                 # voice not clearly yours is split into voices, only yours passes (build feature voice-split)
+hush = true                         # background voices and noise out of the mic first (Hush)
+isolate_voice = true                # only your voice goes on (VoxLock): told by your enrollment, or found by itself in 3 s without one
 
 [fillers]                           # your fillers keep VESPER talking (no pause, no barge-in)
 enabled = true
@@ -150,9 +152,8 @@ output_chunk_duration_ms = 20
 output_latency_ms = 0               # extra device delay (the CLI adds its own buffering)
 output_lead_ms = 200
 
-silence_timeout_ms = 800            # silence that ends a turn (the judge may end it sooner)
+silence_timeout_ms = 1000           # silence that ends a turn, and the audio before speech sent to STT with it (raised if under 2 VAD reports)
 pause_flush_ms = 250                # a pause this long sends speech to ASR + the judge
-speech_pad_before_ms = 300          # audio before speech sent to STT with it (+ the VAD's own delay)
 speech_pad_after_ms = 300           # a segment carries at least this much audio after the speech
 judge_min_chars = 4
 nudge_after_ms = 4000              # quiet this long after the judge rules a turn unfinished → the nudge it picked

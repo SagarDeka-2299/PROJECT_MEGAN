@@ -40,9 +40,9 @@ pub struct Spec {
     /// A pause this long sends the speech so far to ASR (and the turn judge)
     /// without ending the turn; more speech merges into the same query.
     pub pause_flush_ms: u64,
-    /// Audio kept from before speech starts and sent to STT with it (the
-    /// VAD's own reporting delay is added on top), so first syllables survive.
-    pub speech_pad_before_ms: u64,
+    /// Saved settings from before the pre-roll followed the silence timeout: read and dropped.
+    #[serde(rename = "speech_pad_before_ms", skip_serializing)]
+    pub old_speech_pad_before_ms: Option<u64>,
     /// A segment goes to STT with at least this much audio after the speech.
     pub speech_pad_after_ms: u64,
     /// Don't ask the turn judge about utterances shorter than this (chars).
@@ -115,9 +115,9 @@ impl Default for Spec {
             output_latency_ms: 0,
             output_lead_ms: 200,
 
-            silence_timeout_ms: 800,
+            silence_timeout_ms: 1_000,
             pause_flush_ms: 250,
-            speech_pad_before_ms: 300,
+            old_speech_pad_before_ms: None,
             speech_pad_after_ms: 300,
             judge_min_chars: 4,
             nudge_after_ms: 1_500,

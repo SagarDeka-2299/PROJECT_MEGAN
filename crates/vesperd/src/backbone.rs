@@ -23,7 +23,8 @@ pub enum Cmd {
     /// The web app's settings (see [`AppConfig::settings`]), for the next call.
     SaveSettings(serde_json::Value),
     DeleteHistory(Uuid),
-    StartCall(Origin, AudioSource),
+    /// The last: the call flow it follows, by name (none: an open conversation).
+    StartCall(Origin, AudioSource, Option<String>),
     /// End the live call, or cancel one that is still starting.
     EndCall,
     /// End any call gracefully, then stop.
@@ -147,6 +148,7 @@ struct Starting {
     cancelled: bool,
     call_id: Uuid,
     tracer: Tracer,
+    flow: Option<vesper::conversation::ConversationDef>,
 }
 
 struct Running {
@@ -276,7 +278,7 @@ impl Actor {
                     }
                 }
             }
-            Cmd::StartCall(origin, audio) => self.start(origin, audio),
+            Cmd::StartCall(origin, audio, flow) => self.start(origin, audio, flow),
             Cmd::EndCall => self.end(None),
             Cmd::Shutdown(_) => unreachable!("handled in run"),
             Cmd::Enroll(pcm, reply) => self.enroll(pcm, reply),
@@ -343,13 +345,21 @@ impl Actor {
         Ok(voice_of(&self.config.vad.voiceprint))
     }
 
-    fn start(&mut self, origin: Origin, audio: AudioSource) {
+    fn start(&mut self, origin: Origin, audio: AudioSource, flow: Option<String>) {
         if self.call.is_some() || self.starting.is_some() {
             return self.update(Update::Failed("A call is already running".into()));
         }
         if let Err(e) = self.config.validate() {
             return self.update(Update::Failed(format!("Cannot start call: {e:#}")));
         }
+        let flow = match flow.as_deref().map(|name| (name, self.config.flow(name))) {
+            None => None,
+            Some((name, None)) => return self.update(Update::Failed(format!("Cannot start call: there is no call flow named `{name}`"))),
+            Some((name, Some(def))) => match self.config.flow_ready(&def) {
+                Ok(()) => Some(def),
+                Err(e) => return self.update(Update::Failed(format!("Cannot start call: the flow `{name}` needs fixing: {e}"))),
+            },
+        };
         let deadline = match self.call_time_left() {
             Ok(left) => left.map(|left| tokio::time::Instant::now() + left),
             Err(message) => return self.update(Update::Failed(message)),
@@ -362,6 +372,7 @@ impl Actor {
             Origin::Remote => "remote",
         });
         let (tx, rx) = oneshot::channel();
+        let followed = flow.clone();
         // Loading backends and opening devices block: keep them off the actor.
         let rt = tokio::runtime::Handle::current();
         let session_tracer = tracer.clone();
@@ -369,7 +380,7 @@ impl Actor {
         // The whole call as one recording, next to its provider audio (served at /audio/<call>/call.wav).
         let recording = self.traces.is_some().then(|| vesper_link::local::socket_path().with_file_name("trace-audio").join(call_id.to_string()).join("call.wav"));
         tokio::task::spawn_blocking(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(session_runtime::build_session(&cfg, audio, session_tracer, vectors, recording))));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(session_runtime::build_session(&cfg, audio, flow, session_tracer, vectors, recording))));
             let result = outcome.unwrap_or_else(|p| {
                 let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-string panic".into());
                 Err(anyhow::anyhow!("panic during backend init: {msg}"))
@@ -377,12 +388,12 @@ impl Actor {
             let _ = tx.send(result);
         });
         info!(target: "vesperd", ?origin, "📞 starting a call");
-        self.starting = Some(Starting { origin, deadline, rx, cancelled: false, call_id, tracer });
+        self.starting = Some(Starting { origin, deadline, rx, cancelled: false, call_id, tracer, flow: followed });
         self.update(Update::Starting(origin));
     }
 
     fn on_built(&mut self, result: anyhow::Result<SessionHandle>) {
-        let Some(Starting { origin, deadline, cancelled, call_id, tracer, .. }) = self.starting.take() else { return };
+        let Some(Starting { origin, deadline, cancelled, call_id, tracer, flow, .. }) = self.starting.take() else { return };
         let handle = match result {
             Ok(handle) if cancelled => {
                 tracer.call_ended();
@@ -397,13 +408,15 @@ impl Actor {
             }
         };
         let c = &self.config;
-        let record = Arc::new(Mutex::new(CallRecord::with_id(
+        let mut record = CallRecord::with_id(
             call_id,
             route(&c.stt.provider, &c.stt.model),
             route(&c.tts.provider, &c.tts.model),
             route(&c.llm.provider, &c.llm.model),
             c.vad.backend.clone(),
-        )));
+        );
+        record.flow = flow.and_then(|f| serde_json::to_value(f).ok());
+        let record = Arc::new(Mutex::new(record));
         let live = Live {
             origin,
             observer: handle.observer.clone(),
@@ -436,8 +449,11 @@ impl Actor {
             run.tracer.event(run.events, run.started.elapsed().as_millis() as u64, snap.counters.turns, &stage, &ev, changed.as_ref(), keyframe.then_some(&state));
             run.state = state;
         }
-        if let SessionEvent::Fatal(e) = ev {
-            self.end(Some(format!("Call ended: {e}")));
+        match ev {
+            SessionEvent::Fatal(e) => self.end(Some(format!("Call ended: {e}"))),
+            SessionEvent::ConversationEnded { success: true, .. } => self.end(Some("The conversation reached its goal.".into())),
+            SessionEvent::ConversationEnded { reason, .. } => self.end(Some(format!("The conversation ended without reaching its goal: {reason}"))),
+            _ => {}
         }
     }
 

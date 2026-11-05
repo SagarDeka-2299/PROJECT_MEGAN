@@ -115,8 +115,8 @@ mic PCM ─► frame ─► pulse ──────► scribe ─────�
 
 1. **frame** re-cuts arbitrary mic chunks into fixed VAD frames.
 2. **pulse** classifies speech (Silero, or the voice gate once a voice is
-   enrolled) and pads each segment with `speech_pad_before_ms` /
-   `speech_pad_after_ms` of audio. A short pause (`pause_flush_ms`) sends the
+   enrolled) and pads each segment with `silence_timeout_ms` of audio before it and
+   `speech_pad_after_ms` after it. A short pause (`pause_flush_ms`) sends the
    speech so far to ASR without ending the turn; `silence_timeout_ms` of
    silence sends the rest marked *end of turn*. Speech during an assistant
    turn holds it (see barge-in below).
@@ -227,7 +227,7 @@ last build for them — the gate is unreliable there).
 | Live TTS: a whole reply over one session where the provider has one (`SpeechSynth::live`; Fish's WebSocket) — no wait between sentences, no word timings (the heard point is estimated); a voice that takes tokens (`streams_text`) gets each LLM token as it arrives, told to speak at each sentence's end; if it does not open or fails, the rest goes one request per sentence | `stages/chorus.rs`, `traits/speech_synth.rs` | `[tts] live` |
 | A broken STT / LLM / TTS is said aloud: "There is something wrong with my hearing / brain / vocal cord." (voiced at start, so it plays even when the TTS broke) | `stages/{scribe,oracle,chorus}.rs` | — |
 | Error budget: repeated failed turns end the call | `stages/mod.rs` | `max_consecutive_failures` |
-| Voice split: voice not clearly the user's (the user over someone else) is split into voices (Conv-TasNet) and only theirs passes; skipped when the gate runs behind real time | `vad-gate/src/split.rs` | feature `voice-split`, `[vad] split_voices` |
+| Voice isolation: Hush, then only the caller's voice goes on, to the VAD and to STT (VoxLock); told by the enrollment, or found by itself after 3 s of speech. If it breaks, the mic passes on | `vad-gate/src/isolate.rs` | `[vad] hush`, `isolate_voice` |
 | Stage restart on a panic | `session/supervisor.rs` | `max_stage_restarts` |
 | Bounded queues everywhere; telemetry is shed before lifecycle events | `events.rs`, `session/` | `*_queue_capacity` |
 
@@ -694,7 +694,7 @@ session.decommission().await;
 
 | Trait | Method | Implemented by |
 |---|---|---|
-| `VoiceActivation` | `is_speech(&[f32]) -> Result<bool>`; `filter` (the audio Pulse uses, with verdicts), `lag_ms` | `vad-silero`, `vad-gate::VoiceGate`, `EnergyVad` |
+| `VoiceActivation` | `is_speech(&[f32]) -> Result<bool>`; `filter` (the audio Pulse uses, with verdicts), `report_ms` | `vad-silero`, `vad-gate::VoiceGate`, `EnergyVad` |
 | `SpeechDecoder` | `transcribe(&[f32]) -> Result<Option<String>>`; `feed` / `discard` when streaming | `deepgram`, `openai-compat::OpenAiStt`, `elevenlabs` |
 | `TurnJudge` | `judge(&history, user_said) -> Result<TurnVerdict { complete, filler, nudge, repair }>` | `openai-compat` (`DecisionJudge`, `OpenAiJudge`) |
 | `AnswerCheck` | `fits` (cached answer as-is?), `resume` (go on with a paused answer?) | `openai-compat` (system 1) |

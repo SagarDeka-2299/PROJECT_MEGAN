@@ -50,11 +50,13 @@ pub async fn open(backbone: &Backbone, cfg: &RemoteConfig, traces: Option<Arc<St
         server.serve_audio(t.audio_dir().to_path_buf());
     }
     server.serve_voice(crate::backbone::voice_dir());
+    let current = Arc::new(std::sync::RwLock::new(vesper_link::AppConfig::default()));
     server.serve_api(api(traces.clone(), backbone.live.clone()));
     // The web app learns the enrolled voice (not its file path) and its fillers,
     // and VESPER's own voice and the fillers it says (from the config).
     let hello = backbone.hello().await?;
     server.settings(settings(&hello.config));
+    *current.write().unwrap_or_else(|p| p.into_inner()) = hello.config.clone();
     let first_agent = agent(&hello.config);
     let voice_json = move |v: &vesper_link::local::Voice| serde_json::json!({ "enrolled": v.enrolled, "seconds": v.seconds, "agent": first_agent });
     let mut voice = voice_json(&hello.voice);
@@ -71,6 +73,7 @@ pub async fn open(backbone: &Backbone, cfg: &RemoteConfig, traces: Option<Arc<St
         let mut updates = backbone.updates.subscribe();
         let mut every = tokio::time::interval(USAGE_EVERY);
         let mut last = serde_json::Value::Null;
+        let (checked, mut checks) = tokio::sync::mpsc::unbounded_channel();
         loop {
             tokio::select! {
                 _ = every.tick(), if traces.is_some() => {
@@ -102,6 +105,7 @@ pub async fn open(backbone: &Backbone, cfg: &RemoteConfig, traces: Option<Arc<St
                     }
                     Ok(Update::Settings(config)) => {
                         server.settings(settings(&config));
+                        *current.write().unwrap_or_else(|p| p.into_inner()) = (*config).clone();
                         voice["agent"] = agent(&config);
                         publish(&server, &voice, &fillers.borrow());
                     }
@@ -109,14 +113,23 @@ pub async fn open(backbone: &Backbone, cfg: &RemoteConfig, traces: Option<Arc<St
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
                 Ok(()) = fillers.changed() => publish(&server, &voice, &fillers.borrow_and_update()),
+                Some(check) = checks.recv() => server.checked(check),
                 Some(req) = requests.recv() => match req {
-                    Request::StartCall { audio } => backbone.send(Cmd::StartCall(Origin::Remote, AudioSource::Browser { mic: audio.mic, speaker: audio.speaker })),
+                    Request::StartCall { audio, flow } => backbone.send(Cmd::StartCall(Origin::Remote, AudioSource::Browser { mic: audio.mic, speaker: audio.speaker }, flow)),
                     Request::EndCall => backbone.send(Cmd::EndCall),
                     Request::Enroll { pcm } => enroll(&backbone, |tx| Cmd::Enroll(pcm, tx)),
                     Request::ForgetVoice => enroll(&backbone, Cmd::ForgetVoice),
                     Request::AddFiller { text } => backbone.send(Cmd::AddFiller(text)),
                     Request::RemoveFiller { id } => backbone.send(Cmd::RemoveFiller(id)),
                     Request::SaveSettings { settings } => backbone.send(Cmd::SaveSettings(settings)),
+                    Request::CheckModel { id, provider, model, settings, preview } => {
+                        let (config, checked) = (current.read().unwrap_or_else(|p| p.into_inner()).clone(), checked.clone());
+                        tokio::spawn(async move {
+                            let mut found = if preview { crate::check::preview(&config, &settings, &provider, model).await } else { crate::check::model(&config, &settings, &provider, model).await };
+                            found["id"] = id.into();
+                            let _ = checked.send(found);
+                        });
+                    }
                 },
             }
         }
@@ -129,11 +142,12 @@ fn agent(config: &vesper_link::AppConfig) -> serde_json::Value {
     serde_json::json!({ "provider": config.tts.provider, "model": config.tts.model, "voice": config.tts.voice, "fillers": config.judge.fillers })
 }
 
-/// The settings for the web app: what the config lets it see, the guide the
-/// current voice gives, and what the system prompt can name.
+/// The settings for the web app: what the config lets it see, the guide each
+/// voice gives, and what the system prompt can name.
 fn settings(config: &vesper_link::AppConfig) -> serde_json::Value {
     let mut s = config.settings().unwrap_or_default();
-    s["tts_guide_auto"] = crate::factory::tts_guide(config).unwrap_or_default().into();
+    s["tts_guides"] = crate::factory::tts_guides(config).into_iter().map(|(model, guide)| serde_json::json!({ "model": model, "guide": guide })).collect();
+    s["flow_example"] = serde_json::to_value(vesper::conversation::ConversationDef::example()).unwrap_or_default();
     s["variables"] = vesper::context::source::VARIABLES.iter().map(|(name, about)| serde_json::json!({ "name": name, "about": about })).collect();
     s
 }
@@ -192,13 +206,7 @@ fn timeline(rows: &[serde_json::Value]) -> Vec<serde_json::Value> {
             "vad_frame" if data["is_speech"] == true => grow(&mut speech, &mut out, "vad_segment"),
             "vad_frame" if data["other"] == true => grow(&mut other, &mut out, "other_voice"),
             "playback_queued" => grow(&mut play, &mut out, "playback_segment"),
-            "voices_split" => {
-                let mut d = data.clone();
-                d["end"] = (at + data["hop_ms"].as_i64().unwrap_or(250)).into();
-                d["lag"] = (t - at).into();
-                out.push(serde_json::json!({ "t": at, "type": ty, "data": d }));
-            }
-            "vad_frame" | "assistant_token" | "llm_token_count" => {}
+            "vad_frame" | "assistant_token" | "llm_token_count" | "voices_split" => {} // voices_split: older calls
             _ => out.push(serde_json::json!({ "t": t, "type": ty, "data": data })),
         }
     }
@@ -320,16 +328,14 @@ mod tests {
     }
 
     #[test]
-    fn speech_and_split_go_where_their_audio_is() {
+    fn speech_goes_where_its_audio_is() {
         // The mic started at 50 ms; the VAD decided on audio at 100 ms only at 600 ms.
         let rows = vec![
             row(50, serde_json::json!({ "type": "mic_started", "data": null })),
             row(600, serde_json::json!({ "type": "vad_frame", "data": { "is_speech": true, "rms": 0.1, "audio_ms": 50 } })),
             row(620, serde_json::json!({ "type": "vad_frame", "data": { "is_speech": true, "rms": 0.1, "audio_ms": 70 } })),
-            row(900, serde_json::json!({ "type": "voices_split", "data": { "levels": [0.1, 0.0, 0.0], "user": 0, "audio_ms": 300, "hop_ms": 250 } })),
         ];
         let t = timeline(&rows);
         assert_eq!((t[0]["t"].as_i64(), t[0]["data"]["end"].as_i64(), t[0]["data"]["lag"].as_i64()), (Some(100), Some(140), Some(500)), "speech at its audio, decided 500 ms later");
-        assert_eq!((t[1]["type"].as_str(), t[1]["t"].as_i64(), t[1]["data"]["end"].as_i64(), t[1]["data"]["lag"].as_i64()), (Some("voices_split"), Some(350), Some(600), Some(550)));
     }
 }

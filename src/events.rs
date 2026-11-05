@@ -138,6 +138,8 @@ pub enum SessionEvent {
     TurnJudgeFailed(String),
     SilenceCountdown { remaining_ms: u64 },
     AsrBusy(bool),
+    /// The transcript of a segment came back with no words.
+    TranscriptEmpty,
     GateFired { path: GatePath },
     LlmStreaming(bool),
     LlmTokenCount(usize),
@@ -151,17 +153,6 @@ pub enum SessionEvent {
     /// conversation splits around it — `None` when that point is not exactly
     /// known (no word timings): the aside then goes after the answer.
     Aside { said: String, heard: Option<String>, ago_ms: u64 },
-    /// The voice gate split the mic into voices (one hop): each voice's
-    /// level, and which one is the user's (`None`: none was).
-    /// `audio_ms`/`hop_ms`: the hop's audio in the mic stream (as for `VadFrame`).
-    VoicesSplit {
-        levels: Vec<f32>,
-        user: Option<usize>,
-        #[serde(default)]
-        audio_ms: u64,
-        #[serde(default)]
-        hop_ms: u64,
-    },
     /// The mic's first audio reached the session: time 0 of `audio_ms`.
     MicStarted,
     /// A voice that takes tokens got the first words of sentence
@@ -180,6 +171,27 @@ pub enum SessionEvent {
     CompactionStarted { turns: usize },
     /// …and finished (`ok: false`: it failed and is retried next turn).
     CompactionDone { turns: usize, ok: bool },
+    /// System 1 on the user's words, for the conversation state.
+    StateInspected { mentioned: Vec<String>, off_topic: bool, held: Vec<String> },
+    /// The LLM set a conversation variable.
+    StateVariableSet { name: String, value: String },
+    /// One piece of a fork's work finished (`reused`: its inputs had not changed).
+    StateWork { name: String, ok: bool, reused: bool, ms: u64 },
+    /// The user would not give a variable, or does not know it.
+    StateVariableRefused { name: String, status: String, required: bool },
+    /// A variable's value no longer applies.
+    StateVariableCleared { name: String, reason: String },
+    /// The conversation moved to another state.
+    StateChanged { from: String, to: String, reason: String },
+    /// A value changed and the decisions were replayed: `kept` still stand, and
+    /// `superseded` do not, if one flipped (`back_to`: where the call went).
+    StateCorrected { name: String, old: String, new: String, back_to: Option<String>, kept: usize, superseded: Vec<String>, cleared: Vec<String> },
+    /// Read aloud, for the user to confirm before the state can be left.
+    StateReadBack { text: String },
+    /// The user said yes to the read-back.
+    StateConfirmed { state: String },
+    /// The conversation reached its end, and what it had to say has played.
+    ConversationEnded { success: bool, reason: String },
     /// `count` telemetry events were dropped just before this (the consumer
     /// fell behind): a recording shows exactly where it has a gap.
     EventsShed { count: u64 },
@@ -199,7 +211,6 @@ impl SessionEvent {
                 | SessionEvent::TtsSynthesized { .. }
                 | SessionEvent::AsrBusy(_)
                 | SessionEvent::UserHearing(_)
-                | SessionEvent::VoicesSplit { .. }
         )
     }
 }

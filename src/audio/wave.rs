@@ -10,6 +10,25 @@
 //! - **Internal processing** : f32 samples, range `[-1.0, 1.0]`
 //! - **Output to client**   : raw i16 PCM bytes
 
+/// Raw i16 LE audio arriving in chunks that can split a sample.
+#[derive(Debug, Default)]
+pub struct PcmPieces {
+    odd: Option<u8>,
+}
+
+impl PcmPieces {
+    /// The whole samples so far; a last odd byte waits for the next chunk.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<f32> {
+        let mut bytes = Vec::with_capacity(chunk.len() + 1);
+        bytes.extend(self.odd.take());
+        bytes.extend_from_slice(chunk);
+        if bytes.len() % 2 == 1 {
+            self.odd = bytes.pop();
+        }
+        i16_bytes_to_f32(&bytes)
+    }
+}
+
 /// Convert a slice of raw i16 PCM **bytes** (little-endian) into a `Vec<f32>`
 /// with values normalised to `[-1.0, 1.0]`.
 ///
@@ -118,6 +137,15 @@ pub fn wav(pcm: &[f32], rate: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_sample_split_across_chunks_survives() {
+        let mut pieces = PcmPieces::default();
+        let bytes = [0x00, 0x40, 0x00, 0xC0]; // 0.5, -0.5
+        assert_eq!(pieces.push(&bytes[..1]), Vec::<f32>::new());
+        assert_eq!(pieces.push(&bytes[1..3]), vec![0.5]);
+        assert_eq!(pieces.push(&bytes[3..]), vec![-0.5]);
+    }
+
     use super::*;
 
     #[test]

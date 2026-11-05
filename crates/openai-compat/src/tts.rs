@@ -5,8 +5,10 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use vesper::audio::i16_bytes_to_f32;
-use vesper::traits::{audio_tags, SpeechSynth, TagKind};
+use futures::StreamExt;
+use tokio::sync::mpsc;
+use vesper::audio::{i16_bytes_to_f32, PcmPieces};
+use vesper::traits::{audio_tags, SpeechSynth, TagKind, Voiced};
 
 use crate::endpoint::{Endpoint, OPENAI_BASE_URL};
 
@@ -53,12 +55,23 @@ impl OpenAiTts {
             sample_rate: cfg.sample_rate,
         })
     }
+
+    /// The request for this text and its length (none: there is nothing to say).
+    fn request(&self, text: &str) -> Option<(SpeechRequest<'_>, u64)> {
+        let (text, tags) = audio_tags(text);
+        if text.is_empty() {
+            return None;
+        }
+        let instructions = (!tags.is_empty() && self.endpoint.model.starts_with("gpt-4o")).then(|| format!("Delivery: {}.", tags.join(", ")));
+        let chars = text.chars().count() as u64;
+        Some((SpeechRequest { model: &self.endpoint.model, input: text, voice: &self.voice, response_format: "pcm", speed: self.speed, instructions }, chars))
+    }
 }
 
 #[derive(Serialize)]
 struct SpeechRequest<'a> {
     model: &'a str,
-    input: &'a str,
+    input: String,
     voice: &'a str,
     response_format: &'static str,
     speed: f32,
@@ -69,21 +82,36 @@ struct SpeechRequest<'a> {
 #[async_trait]
 impl SpeechSynth for OpenAiTts {
     async fn synthesize(&self, text: &str) -> anyhow::Result<Vec<f32>> {
-        let (text, tags) = audio_tags(text);
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
-        let instructions = (!tags.is_empty() && self.endpoint.model.starts_with("gpt-4o")).then(|| format!("Delivery: {}.", tags.join(", ")));
-        let body = SpeechRequest { model: &self.endpoint.model, input: &text, voice: &self.voice, response_format: "pcm", speed: self.speed, instructions };
+        let Some((body, chars)) = self.request(text) else { return Ok(Vec::new()) };
         let bytes = self
             .endpoint
             .call(vesper::trace::Task::Tts, "TTS", "audio/speech")
             .json(&body)?
-            .usage(vesper::trace::Usage { chars: Some(text.chars().count() as u64), ..Default::default() })
+            .usage(vesper::trace::Usage { chars: Some(chars), ..Default::default() })
             .audio_out(self.sample_rate)
             .send()
             .await?;
         Ok(i16_bytes_to_f32(&bytes))
+    }
+
+    async fn synthesize_stream(&self, text: &str, out: &mpsc::Sender<Voiced>) -> anyhow::Result<()> {
+        let Some((body, chars)) = self.request(text) else { return Ok(()) };
+        let mut chunks = self
+            .endpoint
+            .call(vesper::trace::Task::Tts, "TTS", "audio/speech")
+            .json(&body)?
+            .usage(vesper::trace::Usage { chars: Some(chars), ..Default::default() })
+            .audio_out(self.sample_rate)
+            .stream()
+            .await?;
+        let mut pieces = PcmPieces::default();
+        while let Some(chunk) = chunks.next().await {
+            let pcm = pieces.push(&chunk?);
+            if !pcm.is_empty() && out.send(Voiced { pcm, words: Vec::new() }).await.is_err() {
+                return Ok(()); // nobody listens any more (barge-in)
+            }
+        }
+        Ok(())
     }
 
     fn sample_rate_hz(&self) -> u32 {

@@ -30,7 +30,6 @@ BIN="$VESPER_HOME/bin"
 MODELS="$VESPER_HOME/models"
 PORTAL_HOME="$VESPER_HOME/portal"
 CONFIG="$VESPER_HOME/config.toml"
-SPLIT_MODEL="$MODELS/convtasnet-libri3mix-16k.onnx"
 
 step() { printf '\n\033[1m▶ %s\033[0m\n' "$*"; }
 warn() { printf '\033[33m⚠️  %s\033[0m\n' "$*"; }
@@ -68,34 +67,18 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
   export PATH="$HOME/.cargo/bin:$PATH"
   cargo --version
 
-  # ── 4. Build: vesperd (web door + voice splitter) and the portal ───────────
-  # The build fetches ONNX Runtime, CAM++ and the filler embedder into
+  # ── 4. Build: vesperd (web door + voice isolation) and the portal ───────────
+  # The build fetches ONNX Runtime, CAM++, VoxLock and the filler embedder into
   # $MODELS (size + SHA-256 checked) and the binaries look there at run time.
   step "Building (the first build takes a while)"
   export VESPER_MODEL_CACHE_DIR="$MODELS"
   command -v sccache >/dev/null || export RUSTC_WRAPPER=""   # .cargo/config.toml asks for sccache; build without it
   cd "$REPO"
-  cargo build --release --locked -p vesperd --no-default-features --features remote,voice-split
+  cargo build --release --locked -p vesperd --no-default-features --features remote
   cargo build --release --locked -p vesper-portal
   install -d "$BIN"
   install -m 755 target/release/vesperd target/release/vesper-portal "$BIN/"
   echo "✅ Installed into $BIN"
-
-  # ── 5. The voice splitter's model: made once with Python, whose tools ──────
-  #       (PyTorch, ~1–2 GB) are deleted right after. Only the 20 MB .onnx stays.
-  if [ ! -f "$SPLIT_MODEL" ]; then
-    step "Voice splitter model (one time)"
-    TOOLS="$(mktemp -d)"
-    export_model() {
-      python3 -m venv "$TOOLS/env"
-      # torch and torchaudio together from the CPU index (a mismatched torchaudio does not load)
-      "$TOOLS/env/bin/pip" install -q --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchaudio
-      "$TOOLS/env/bin/pip" install -q --no-cache-dir asteroid onnx onnxruntime numpy requests huggingface_hub
-      HF_HOME="$TOOLS/hf" TORCH_HOME="$TOOLS/torch" VESPER_MODEL_CACHE_DIR="$MODELS" "$TOOLS/env/bin/python" "$REPO/crates/vad-gate/export_convtasnet.py"
-    }
-    if export_model; then echo "✅ $SPLIT_MODEL"; else warn "The voice splitter model was not made: VESPER runs without splitting voices. Run this script again to retry."; fi
-    rm -rf "$TOOLS"
-  fi
 
   if [ "${CLEAN:-0}" = 1 ]; then
     step "Removing the build folder"

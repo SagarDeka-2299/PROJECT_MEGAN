@@ -23,6 +23,13 @@ pub trait AnswerCheck: Send + Sync + 'static {
     /// user's `fillers` it was, a filler not among them, or no filler (go
     /// on anyway, or answer anew).
     async fn resume(&self, history: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str, fillers: &[String]) -> anyhow::Result<Resume>;
+
+    /// The conversation state's questions about what the user just said.
+    /// System 1 only recognises; the LLM extracts values.
+    async fn inspect(&self, history: &ChatPrompt, user_said: &str, questions: &crate::conversation::Questions) -> anyhow::Result<crate::conversation::Verdict> {
+        let _ = (history, user_said, questions);
+        Ok(Default::default())
+    }
 }
 
 /// System 1 on a paused answer.

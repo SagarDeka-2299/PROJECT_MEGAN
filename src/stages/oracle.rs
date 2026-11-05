@@ -25,6 +25,7 @@
 //! - no insert starts while the user is speaking.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,7 +37,7 @@ use tracing::{info, warn};
 use crate::audio::Clause;
 use crate::context::{ContextEngine, SemanticCache, TurnRecord};
 use crate::events::{CacheRoute, Phase, SessionEvent};
-use crate::resilience::{Check, Llm};
+use crate::resilience::{Check, Judge, Llm};
 use crate::session::{Insert, InsertKind};
 use crate::control::PipeTx;
 use crate::stages::ledger::Ledger;
@@ -89,6 +90,8 @@ pub struct OracleIo {
     pub cache: Option<Arc<SemanticCache>>,
     /// System 1's verdict on a cached answer: as-is or as context.
     pub check: Arc<Check>,
+    /// System 1 on what was said over a reply, for the conversation state.
+    pub judge: Judge,
     /// Where the answer being delivered is published (for a paused answer's verdict).
     pub on_air: OnAir,
     /// The voice takes the reply token by token: each LLM token goes to the
@@ -168,6 +171,14 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
     let mut live: VecDeque<Live> = VecDeque::new();
     let mut producing: Option<Owned<anyhow::Result<()>>> = None;
     let mut user_ready = false;
+    // A call with a conversation state opens it.
+    if let Some(c) = context.conversation() {
+        c.attach(ctx.events.clone());
+        queue.push_back(match c.fixed_reply() {
+            Some(say) => Insert::Speech(say),
+            None => Insert::Event("The call has just connected. Open the conversation now.".into()),
+        });
+    }
 
     info!(target: "oracle", "🧠 Oracle online");
     loop {
@@ -242,6 +253,9 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
                     let said = std::mem::take(&mut turn.asides);
                     interrupted(&ctx, &io.slot, &context, turn, heard, unspoken, said).await;
                 }
+                if let Some(c) = context.conversation() {
+                    c.turn_over(false);
+                }
                 if matches!(ctx.events.current_phase(), Phase::Thinking | Phase::Speaking) {
                     ctx.events.phase(Phase::Listening);
                 }
@@ -255,6 +269,10 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
             Step::PlayedOut if ctx.halt.is_held() => {} // held as it ended: wait for the verdict
             Step::PlayedOut => {
                 if let Some(mut turn) = live.pop_front() {
+                    // A filler is not a reply.
+                    if let Some(c) = context.conversation().filter(|_| !matches!(turn.what, What::Phrase | What::Sound)) {
+                        c.reply_played(&turn.ledger.full_text());
+                    }
                     let (heard, unspoken) = turn.ledger.split_at(Instant::now());
                     let said = std::mem::take(&mut turn.asides);
                     if let Some(t) = completed(&ctx, &context, turn, heard, unspoken, said).await {
@@ -264,6 +282,19 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
                 if live.is_empty() {
                     ctx.halt.end_turn();
                     ctx.events.phase(Phase::Listening);
+                    if let Some(c) = context.conversation() {
+                        c.turn_over(true);
+                        if c.closing_due() {
+                            queue.push_back(match c.fixed_reply() {
+                                Some(say) => Insert::Speech(say),
+                                None => Insert::Event("The call has reached its end. Close it in one short sentence.".into()),
+                            });
+                        }
+                        // Said over the reply, which went on. It may be the answer.
+                        if let Some(words) = c.take_overheard() {
+                            tokio::spawn(answered_in_passing(c, context.clone(), io.judge.clone(), io.slot.clone(), io.brain.clone(), words));
+                        }
+                    }
                 }
             }
             Step::UserTurn => user_ready = true,
@@ -274,10 +305,15 @@ pub async fn oracle_loop(ctx: Ctx, io: OracleIo, llm: Arc<Llm>, context: Context
             Step::Phrase(None) => phrases_open = false,
             // It belongs inside the answer it was said over (the one on air); with
             // none left, it goes in now.
-            Step::Aside(Some(said)) => match live.iter_mut().find(|l| !matches!(l.what, What::Phrase)) {
-                Some(turn) => turn.asides.push(said),
-                None => commit_asides(&context, vec![said]).await,
-            },
+            Step::Aside(Some(said)) => {
+                if let Some(c) = context.conversation() {
+                    c.overhear(&said.said);
+                }
+                match live.iter_mut().find(|l| !matches!(l.what, What::Phrase)) {
+                    Some(turn) => turn.asides.push(said),
+                    None => commit_asides(&context, vec![said]).await,
+                }
+            }
             Step::Aside(None) => asides_open = false,
             Step::Recheck => {}
         }
@@ -312,15 +348,24 @@ async fn start(
     }
     let ledger = Arc::new(Ledger::default());
     let (sentence_tx, sentences) = mpsc::channel(ctx.spec.text_queue_capacity);
-    let llm_turn = |query: String, note: Option<String>, cache: Option<Arc<SemanticCache>>| {
+    let llm_turn = |query: String, note: Option<String>, cache: Option<Arc<SemanticCache>>, user_turn: bool| {
         let brain = Brain { ctx: ctx.clone(), llm: llm.clone(), context: context.clone(), cache, check: io.check.clone(), tokens: io.tokens };
-        Owned(tokio::spawn(think(brain, query, note, sentence_tx.clone(), ledger.clone())))
+        Owned(tokio::spawn(think(brain, query, note, user_turn, sentence_tx.clone(), ledger.clone())))
+    };
+    // A reply can follow audio still playing: the LLM is told what that says.
+    let still_saying = || {
+        let playing: Vec<String> = live.iter().map(|l| l.ledger.full_text()).filter(|t| !t.is_empty()).collect();
+        (!playing.is_empty()).then(|| format!("You are still saying: \"{}\". Your reply follows it directly.", playing.join(" ")))
     };
     let (what, body, task) = match next {
         Next::User(query) => {
             let unfinished = io.unfinished.swap(false, std::sync::atomic::Ordering::SeqCst);
             info!(target: "oracle", %query, unfinished, "💭 turn start");
-            let task = if unfinished { llm_turn(query.clone(), Some(UNFINISHED.into()), None) } else { llm_turn(query.clone(), None, io.cache.clone()) };
+            // A prepared answer knows nothing of the conversation state.
+            let cache = io.cache.clone().filter(|_| context.conversation().is_none());
+            // Unfinished, but with what the conversation was waiting for: a turn like any other.
+            let unfinished = unfinished && !context.conversation().is_some_and(|c| c.prepared_moves(&query));
+            let task = if unfinished { llm_turn(query.clone(), Some(UNFINISHED.into()), None, false) } else { llm_turn(query.clone(), still_saying(), cache, true) };
             (What::User(query), Body::Sentences(sentences), Some(task))
         }
         Next::Phrase(text) => {
@@ -334,14 +379,13 @@ async fn start(
             let (what, body, task, text) = match insert {
                 Insert::Event(event) => {
                     let query = format!("[external event — not said by the user] {event}");
-                    // Its reply follows audio still playing: tell the LLM what that says.
-                    let playing: Vec<String> = live.iter().map(|l| l.ledger.full_text()).filter(|t| !t.is_empty()).collect();
-                    let note = (!playing.is_empty())
-                        .then(|| format!("You are still saying: \"{}\". Your reply follows it directly.", playing.join(" ")));
-                    let task = llm_turn(query.clone(), note, None);
+                    let task = llm_turn(query.clone(), still_saying(), None, false);
                     (What::Event(query), Body::Sentences(sentences), Some(task), event)
                 }
                 Insert::Speech(text) => {
+                    if context.conversation().is_some_and(|c| c.uninterruptible_here()) {
+                        ctx.halt.seal();
+                    }
                     let task = Owned(tokio::spawn(speak(ctx.clone(), text.clone(), sentence_tx.clone(), ledger.clone())));
                     (What::Speech, Body::Sentences(sentences), Some(task), text)
                 }
@@ -367,6 +411,9 @@ async fn interrupted(ctx: &Ctx, slot: &QuerySlot, context: &ContextEngine, turn:
             // False start: nothing reached the user — give the query back so
             // what they say next is merged with it into one turn.
             info!(target: "oracle", "↩️ interrupted before any audio — query restored");
+            if let Some(c) = context.conversation() {
+                c.undo_turn(); // those words go round again
+            }
             {
                 let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
                 *slot = Some(match slot.take() {
@@ -504,6 +551,94 @@ async fn speak(ctx: Ctx, text: String, tx: mpsc::Sender<String>, ledger: Arc<Led
     Ok(())
 }
 
+/// Words said over a reply that went on: if they move the conversation (a
+/// value, a yes to the read-back), they are the user's turn now it is over.
+async fn answered_in_passing(c: Arc<crate::conversation::Conversation>, context: ContextEngine, judge: Judge, slot: QuerySlot, brain: Arc<Notify>, words: String) {
+    let history = context.history().await;
+    let verdict = judge.judge(&history, &words, &c.questions()).await.ok().and_then(|v| v.state);
+    let Some(verdict) = verdict.filter(|v| v.moves_it()) else { return };
+    let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_some() {
+        c.overhear(&words); // they went on: those words are judged with what they said next
+        return;
+    }
+    c.prepare(&words, verdict);
+    *slot = Some(words);
+    drop(slot);
+    brain.notify_one();
+}
+
+/// A fork's or an AI call's work, while the reply waits: all of it at once.
+async fn run_work(c: &crate::conversation::Conversation, llm: &Llm, ctx: &Ctx, tx: &mpsc::Sender<String>, ledger: &Ledger) {
+    use crate::conversation::TaskKind;
+    while let Some(job) = c.work_due() {
+        if !job.say.trim().is_empty() {
+            send(ctx, tx, ledger, job.say.clone()).await;
+        }
+        let names: Vec<String> = job.tasks.iter().map(|t| t.writes.clone()).collect();
+        let tasks = job.tasks.into_iter().map(|task| async move {
+            let started = Instant::now();
+            let result = match task.what {
+                TaskKind::Done(result) => Ok(result),
+                TaskKind::Prompt(prompt) => ask(llm, &prompt, None).await,
+                TaskKind::PromptWith { prompt, tool } => ask(llm, &prompt, Some(Arc::new(MustCall::new(tool)))).await,
+                TaskKind::Tool { name, args } => llm.run_tool(&name, &args).await.map_err(|e| format!("{e:#}")).and_then(tool_reply),
+            };
+            (task.writes, result, started.elapsed().as_millis() as u64)
+        });
+        let results = tokio::time::timeout(job.timeout, futures::future::join_all(tasks)).await.unwrap_or_else(|_| {
+            names.into_iter().map(|n| (n, Err("it took too long".to_string()), job.timeout.as_millis() as u64)).collect()
+        });
+        c.work_done(results);
+    }
+}
+
+/// A tool's failure comes back as its text.
+fn tool_reply(reply: String) -> Result<String, String> {
+    match serde_json::from_str::<serde_json::Value>(&reply).ok().and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string)) {
+        Some(e) => Err(e),
+        None => Ok(reply),
+    }
+}
+
+/// Makes the model call one of the configured tools, once, before it answers.
+struct MustCall {
+    tool: String,
+    called: AtomicBool,
+}
+
+impl MustCall {
+    fn new(tool: String) -> Self {
+        Self { tool, called: AtomicBool::new(false) }
+    }
+}
+
+impl crate::traits::LocalTools for MustCall {
+    fn declarations(&self) -> Vec<serde_json::Value> {
+        Vec::new() // it is already offered: all the configured tools are
+    }
+
+    fn forced(&self) -> Vec<String> {
+        if self.called.load(Ordering::SeqCst) { Vec::new() } else { vec![self.tool.clone()] }
+    }
+
+    fn call(&self, name: &str, _arguments: &str) -> Option<crate::traits::ToolOutcome> {
+        self.called.fetch_or(name == self.tool, Ordering::SeqCst);
+        None // the configured tool runs
+    }
+}
+
+/// One silent LLM answer.
+async fn ask(llm: &Llm, prompt: &str, tool: Option<Arc<MustCall>>) -> Result<String, String> {
+    let tool = tool.map(|t| t as Arc<dyn crate::traits::LocalTools>);
+    let mut stream = llm.generate_with(&ChatPrompt::single("Answer with the result only.", prompt), tool).await.map_err(|e| format!("{e:#}"))?;
+    let mut answer = String::new();
+    while let Some(token) = stream.next().await {
+        answer.push_str(&token.map_err(|e| format!("{e:#}"))?);
+    }
+    Ok(answer)
+}
+
 /// What a turn thinks with. The cache is only consulted for the user's queries.
 struct Brain {
     ctx: Ctx,
@@ -524,10 +659,56 @@ struct Brain {
 ///
 /// The cache lookup (an embedding call) runs *while* the plain LLM stream
 /// opens, so a miss — the usual case — adds no wait; a hit discards it.
-async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: mpsc::Sender<String>, ledger: Arc<Ledger>) -> anyhow::Result<()> {
+async fn think(brain: Brain, query: String, note: Option<String>, user_turn: bool, sentence_tx: mpsc::Sender<String>, ledger: Arc<Ledger>) -> anyhow::Result<()> {
+    // Conversation state: system 1 read the user's words in the turn judge's call.
+    let conversation = brain.context.conversation();
+    let Brain { ctx, llm, context, .. } = &brain;
+    if let Some(c) = conversation.as_ref().filter(|_| user_turn) {
+        let verdict = c.take_prepared(&query);
+        c.read_back_played().await;
+        c.begin_turn(verdict);
+        // A fixed reply follows: what the user mentioned still gets saved.
+        if c.silent() {
+            match llm.generate_with(&context.compose(&query).await, Some(c.clone())).await {
+                Ok(mut tools) => while tools.next().await.is_some() {},
+                Err(e) => warn!(target: "oracle", "conversation values not saved: {e:#}"),
+            }
+            c.settle_turn();
+        }
+    }
+    let mut note = note;
+    loop {
+        if let Some(c) = &conversation {
+            run_work(c, llm, ctx, &sentence_tx, &ledger).await;
+            if c.uninterruptible_here() {
+                ctx.halt.seal();
+            }
+            if let Some(say) = Some(c).filter(|_| user_turn).and_then(|c| c.take_reply()) {
+                return speak(ctx.clone(), say, sentence_tx, ledger).await;
+            }
+        }
+        let result = answer(&brain, &query, note.take(), &sentence_tx, &ledger).await;
+        let Some(c) = &conversation else { return result };
+        c.settle_turn();
+        // The tool calls reached a fixed reply, or work to do first.
+        if let Some(say) = c.take_say_now() {
+            if c.uninterruptible_here() {
+                ctx.halt.seal();
+            }
+            return speak(ctx.clone(), say, sentence_tx, ledger).await;
+        }
+        if c.work_due().is_none() {
+            return result;
+        }
+    }
+}
+
+/// The brain's answer: context engine → semantic cache → system 1 → LLM.
+async fn answer(brain: &Brain, query: &str, note: Option<String>, sentence_tx: &mpsc::Sender<String>, ledger: &Arc<Ledger>) -> anyhow::Result<()> {
     let Brain { ctx, llm, context, cache, check, tokens: by_token } = brain;
+    let (conversation, by_token) = (context.conversation(), *by_token);
     // 1. Context engine: this turn's prompt.
-    let mut prompt = context.compose(&query).await;
+    let mut prompt = context.compose(query).await;
     if let Some(note) = note {
         prompt.system.push_str("\n\n");
         prompt.system.push_str(&note);
@@ -535,15 +716,16 @@ async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: m
     // 2. Semantic cache: a prepared answer to a question that means the same?
     //    Looked up while the plain answer's stream opens.
     let lookup = async {
-        match &cache {
-            Some(cache) => cache.recall(&query).await.unwrap_or_else(|e| {
+        match cache {
+            Some(cache) => cache.recall(query).await.unwrap_or_else(|e| {
                 warn!(target: "oracle", "semantic cache lookup failed: {e:#}");
                 None
             }),
             None => None,
         }
     };
-    let (found, plain) = tokio::join!(lookup, llm.generate(&prompt));
+    let tools = conversation.clone().map(|c| c as Arc<dyn crate::traits::LocalTools>);
+    let (found, plain) = tokio::join!(lookup, llm.generate_with(&prompt, tools));
     // 3. System 1 routes a candidate; 4. otherwise the brain (system 2) answers.
     let stream = match found {
         Some((hit, true)) => {
@@ -554,14 +736,14 @@ async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: m
             ));
             // The conversation before this query, for system 1.
             let history = ChatPrompt { system: String::new(), messages: prompt.messages[..prompt.messages.len().saturating_sub(1)].to_vec() };
-            let (as_is, stream) = tokio::join!(check.fits(&history, &query, &hit.question, &hit.answer), llm.generate(&with_answer));
+            let (as_is, stream) = tokio::join!(check.fits(&history, query, &hit.question, &hit.answer), llm.generate(&with_answer));
             let route = if as_is { CacheRoute::AsIs } else { CacheRoute::AsContext };
             ctx.events.emit(SessionEvent::CacheLookup { score: hit.score, question: Some(hit.question.clone()), route });
             if as_is {
                 info!(target: "oracle", question = %hit.question, score = hit.score, "📚 cached answer delivered as it is");
                 let mut clause = Clause::new(ctx.spec.str_accumulator_min_len, ctx.spec.str_accumulator_max_len);
                 for sentence in clause.push(&hit.answer).into_iter().chain(clause.flush()) {
-                    if !send(&ctx, &sentence_tx, &ledger, sentence).await {
+                    if !send(ctx, sentence_tx, ledger, sentence).await {
                         break;
                     }
                 }
@@ -602,8 +784,8 @@ async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: m
         }
         for sentence in clause.push(&token) {
             if by_token {
-                record(&ctx, &ledger, &sentence);
-            } else if !send(&ctx, &sentence_tx, &ledger, sentence).await {
+                record(ctx, ledger, &sentence);
+            } else if !send(ctx, sentence_tx, ledger, sentence).await {
                 break 'stream; // Chorus dropped the turn
             }
         }
@@ -611,9 +793,9 @@ async fn think(brain: Brain, query: String, note: Option<String>, sentence_tx: m
     // Speak whatever was generated, even if the stream broke afterwards.
     if let Some(rest) = clause.flush() {
         if by_token {
-            record(&ctx, &ledger, &rest);
+            record(ctx, ledger, &rest);
         } else {
-            send(&ctx, &sentence_tx, &ledger, rest).await;
+            send(ctx, sentence_tx, ledger, rest).await;
         }
     }
     ctx.events.emit(SessionEvent::LlmStreaming(false));

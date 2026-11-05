@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use vesper::conversation::{Questions, Verdict};
 use vesper::error::transient;
 use vesper::traits::{AnswerCheck, ChatPrompt, Resume, TurnJudge, TurnVerdict};
 
@@ -15,6 +16,7 @@ use crate::endpoint::{transcript, Endpoint};
 use crate::judge::{phrases, JudgeConfig};
 
 const NO_FILLER: &str = "none";
+const NO_PATH: &str = "none";
 /// The `repair` option for words that make sense: no phrase, on to the LLM.
 const PASS: &str = "pass to the assistant";
 
@@ -107,12 +109,50 @@ fn verdict(answers: &BTreeMap<String, String>, j: &DecisionJudge) -> anyhow::Res
     let repair = pick("repair", &j.repairs);
     let filler = pick("filler", &j.fillers).filter(|_| !complete && repair.is_none());
     let nudge = pick("nudge", &j.nudges).filter(|_| !complete);
-    Ok(TurnVerdict { complete, filler, repair, nudge })
+    Ok(TurnVerdict { complete, filler, repair, nudge, state: None })
+}
+
+/// The conversation state's questions, asked with the turn judge's.
+fn state_questions(q: &Questions, questions: &mut Value) {
+    let yes_no = |ask: String| choice(&ask, json!({ "yes": "yes", "no": "no" }));
+    for (name, description) in &q.variables {
+        questions[format!("var_{name}")] = yes_no(format!("Do the user's latest words speak about this very value: state it, change it, refuse to give it, or say they do not know it? No if they speak about anything else. {name}: {description}"));
+    }
+    if !q.until.is_empty() {
+        questions["until"] = yes_no(format!("Going by the conversation so far, does this hold? {}", q.until));
+    }
+    for (name, paths) in &q.branches {
+        let mut options: serde_json::Map<String, Value> = paths.iter().enumerate().map(|(i, p)| ((i + 1).to_string(), json!(p))).collect();
+        options.insert(NO_PATH.into(), json!("none of these fits"));
+        questions[format!("branch_{name}")] = choice("Going by the conversation so far, which of these holds?", Value::Object(options));
+    }
+    if !q.purpose.is_empty() {
+        questions["off_topic"] = yes_no(format!("Did the user clearly change the subject to something that has nothing to do with this call? Greetings, small talk, acknowledgements, thanks, goodbyes, hesitation and questions about the call are not that: answer no to those, and when unsure. The assistant is doing: {}", q.purpose));
+    }
+    if !q.confirm.is_empty() {
+        questions["confirmed"] = yes_no(format!("Did the user clearly say yes, that is right, to this, with nothing to change? {}", q.confirm));
+    }
+}
+
+fn state_answers(q: &Questions, answers: &BTreeMap<String, String>) -> Verdict {
+    let yes = |key: String| answers.get(&key).is_some_and(|a| a == "yes");
+    Verdict {
+        mentioned: q.variables.iter().filter(|(n, _)| yes(format!("var_{n}"))).map(|(n, _)| n.clone()).collect(),
+        off_topic: yes("off_topic".into()),
+        until: yes("until".into()),
+        choices: q.branches.iter().map(|(name, paths)| (name.clone(), answers.get(&format!("branch_{name}")).and_then(|a| a.parse::<usize>().ok()).and_then(|i| i.checked_sub(1)).filter(|i| *i < paths.len()))).collect(),
+        confirmed: yes("confirmed".into()),
+        failed: false,
+    }
 }
 
 #[async_trait]
 impl TurnJudge for DecisionJudge {
     async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict> {
+        self.judge_with(history, user_said, &Questions::default()).await
+    }
+
+    async fn judge_with(&self, history: &ChatPrompt, user_said: &str, q: &Questions) -> anyhow::Result<TurnVerdict> {
         let p = &self.prompts;
         let mut questions = json!({ "complete": choice(&p.complete, json!({ "yes": p.complete_yes, "no": p.complete_no })) });
         if !self.fillers.is_empty() {
@@ -124,8 +164,12 @@ impl TurnJudge for DecisionJudge {
         if !self.nudges.is_empty() {
             questions["nudge"] = choice(&p.nudge, options(&self.nudges, &[]));
         }
-        let answers = self.decide("turn judge", state(history, &format!("The user's words up to a pause: \"{user_said}\"")), questions).await?;
-        verdict(&answers, self)
+        state_questions(q, &mut questions);
+        let earlier = if q.earlier.is_empty() { String::new() } else { format!("Said just before, over the assistant: \"{}\"\n", q.earlier) };
+        let answers = self.decide("turn judge", state(history, &format!("{earlier}The user's words up to a pause: \"{user_said}\"")), questions).await?;
+        let mut ruling = verdict(&answers, self)?;
+        ruling.state = (!q.is_empty()).then(|| state_answers(q, &answers));
+        Ok(ruling)
     }
 
     fn fillers(&self) -> Vec<String> {
@@ -182,6 +226,22 @@ mod tests {
     }
 
     #[test]
+    fn the_conversation_state_is_asked_and_answered_in_the_same_call() {
+        let q = Questions { purpose: "selling".into(), variables: vec![("budget".into(), "money".into()), ("city".into(), "where".into())], until: "agreed".into(), branches: vec![("mood".into(), vec!["hurry".into(), "details".into()]), ("other".into(), vec!["a".into()])], confirm: "pro at 5?".into(), earlier: String::new() };
+        let mut asked = json!({ "complete": {} });
+        state_questions(&q, &mut asked);
+        for key in ["complete", "var_budget", "var_city", "until", "branch_mood", "branch_other", "off_topic", "confirmed"] {
+            assert!(asked.get(key).is_some(), "{key}");
+        }
+        assert_eq!(asked["branch_mood"]["criteria"]["2"], "details");
+        let answers: BTreeMap<String, String> = [("var_city", "yes"), ("var_budget", "no"), ("until", "yes"), ("branch_mood", "2"), ("branch_other", NO_PATH), ("off_topic", "no"), ("confirmed", "yes")].map(|(k, v)| (k.to_string(), v.to_string())).into();
+        let v = state_answers(&q, &answers);
+        assert_eq!(v.mentioned, ["city"]);
+        assert!(v.until && v.confirmed && !v.off_topic && !v.failed);
+        assert_eq!((v.choices["mood"], v.choices["other"]), (Some(1), None));
+    }
+
+    #[test]
     fn choices_map_to_a_verdict() {
         let j = DecisionJudge {
             endpoint: Endpoint::new("t", "http://x", "k", "m", vesper_http::Http::untraced().unwrap()).unwrap(),
@@ -193,9 +253,9 @@ mod tests {
         };
         let answers = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
         let v = verdict(&answers(&[("complete", "no"), ("filler", "1"), ("repair", PASS), ("nudge", "1")]), &j).unwrap();
-        assert_eq!(v, TurnVerdict { complete: false, filler: Some("Go on.".into()), repair: None, nudge: Some("And then?".into()) });
+        assert_eq!(v, TurnVerdict { state: None, complete: false, filler: Some("Go on.".into()), repair: None, nudge: Some("And then?".into()) });
         let v = verdict(&answers(&[("complete", "yes"), ("filler", "1"), ("repair", PASS), ("nudge", "1")]), &j).unwrap();
-        assert_eq!(v, TurnVerdict { complete: true, ..TurnVerdict::default() }, "no filler or nudge once the turn is over");
+        assert_eq!(v, TurnVerdict { state: None, complete: true, ..TurnVerdict::default() }, "no filler or nudge once the turn is over");
         let v = verdict(&answers(&[("complete", "no"), ("filler", "1"), ("repair", "1")]), &j).unwrap();
         assert_eq!((v.repair.as_deref(), v.filler), (Some("Sorry?"), None), "mumbling: ask again, no backchannel");
         assert_eq!(verdict(&answers(&[("complete", "no"), ("filler", NO_FILLER)]), &j).unwrap().filler, None);

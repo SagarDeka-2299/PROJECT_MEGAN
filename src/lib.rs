@@ -58,6 +58,8 @@ pub mod error;
 pub mod events;
 pub mod interrupt;
 pub mod context;
+pub mod conversation;
+pub mod expr;
 pub mod model_path;
 pub mod observe;
 mod resilience;

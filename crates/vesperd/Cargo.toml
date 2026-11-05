@@ -26,25 +26,23 @@ zip    = { version = "0.6", default-features = false, features = ["deflate"] }
 #              noise suppression, zero extra deps. No-op off macOS.
 #   aec-webrtc           — WebRTC AEC3 for the cpal backend (cross-platform;
 #              builds vendored C++ with meson + ninja). Wins over VPIO if both set.
-#   voice-split (default) — the voice gate splits the mic into 3 voices
-#              (Conv-TasNet) and passes on only the user's, background voices
-#              suppressed in it (Hush, pure Rust); needs
-#              `crates/vad-gate/export_convtasnet.py` run once.
 #
 #   cargo build -p vesperd --no-default-features --features remote,aec-vpio   # web only
-default    = ["local", "remote", "aec-vpio", "voice-split"]
+default    = ["local", "remote", "aec-vpio"]
 local      = []
 remote     = ["dep:vesper-observe"]
 aec-vpio   = []
 aec-webrtc = ["dep:webrtc-audio-processing"]
-voice-split = ["vad-gate/split"]
 
 [dependencies]
+base64 = "0.22"
+futures = { workspace = true }
 vesper      = { path = "../.." }
 vesper-link = { path = "../vesper-link" }
 vesper-http = { path = "../vesper-http" }
 vesper-trace = { path = "../vesper-trace" }
 vesper-store = { path = "../vesper-store" }
+reqwest = { workspace = true }
 
 # Backends: the embedded VAD and every API task over the OpenAI-compatible standard.
 vad-silero    = { path = "../vad-silero" }
@@ -84,4 +82,3 @@ webrtc-audio-processing = { version = "2.1", features = ["bundled"], optional = 
 coreaudio-rs = "0.11"
 
 [dev-dependencies]
-futures = { workspace = true }

@@ -117,7 +117,7 @@ impl Default for FishOptions {
 }
 
 /// Models Fish documents: any other falls back to `s2.1-pro` without an error.
-const MODELS: &[&str] = &["s1", "s2-pro", "s2.1-pro", "s2.1-pro-free", "drama-3"];
+pub const MODELS: &[&str] = &["s1", "s2-pro", "s2.1-pro", "s2.1-pro-free", "drama-3"];
 
 pub struct FishTts {
     base: String,

@@ -16,9 +16,10 @@ pub trait VoiceActivation: Send + Sync + 'static {
     /// * `chunk` — normalised f32 samples in `[-1.0, 1.0]`
     async fn is_speech(&self, chunk: &[f32]) -> anyhow::Result<bool>;
 
-    /// How late speech is reported relative to the audio it describes (a VAD
-    /// that decides over windows); Pulse's pre-roll grows by this much.
-    fn lag_ms(&self) -> u32 {
+    /// How far apart reports can be (a VAD that decides a step at a time):
+    /// Pulse's silence timeout stays well above this, or it would run out
+    /// between reports while the user is speaking.
+    fn report_ms(&self) -> u32 {
         0
     }
 
@@ -34,11 +35,6 @@ pub trait VoiceActivation: Send + Sync + 'static {
         Ok(vec![(chunk.to_vec(), self.is_speech(chunk).await?)])
     }
 
-    /// A split the gate has made (oldest first); each taken once.
-    fn take_split(&self) -> Option<VoiceSplit> {
-        None
-    }
-
     /// Whether the audio of the last [`Self::filter`] held a voice that is
     /// not the user's (a speaker gate tells them apart); taken once.
     fn heard_other(&self) -> bool {
@@ -46,27 +42,13 @@ pub trait VoiceActivation: Send + Sync + 'static {
     }
 }
 
-/// Split audio for whoever records the call (`at`: mic samples from the start).
+/// Audio for whoever records the call (`at`: mic samples from the start).
 #[derive(Debug, Clone)]
-pub enum SplitAudio {
-    /// Each voice's audio from `at`.
-    Voices(u64, Vec<Vec<f32>>),
+pub enum TrackAudio {
+    /// What the VAD handed Pulse, from `at`: the mic, or the voice isolated from it.
+    Heard(u64, Vec<f32>),
     /// What went to STT, from `at`.
     Sent(u64, Vec<f32>),
-}
-
-/// Part of the mic split into voices (see [`VoiceActivation::take_split`]).
-#[derive(Debug, Clone, Default)]
-pub struct VoiceSplit {
-    /// Each voice's level over the hop.
-    pub levels: Vec<f32>,
-    /// Which voice is the user's (`None`: none of them).
-    pub user: Option<usize>,
-    /// Where the split audio starts in the mic stream, in samples, and its length.
-    pub at: u64,
-    pub hop: usize,
-    /// Each voice's audio over the hop.
-    pub voices: Vec<Vec<f32>>,
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────

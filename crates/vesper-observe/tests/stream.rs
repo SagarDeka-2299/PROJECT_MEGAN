@@ -123,7 +123,7 @@ async fn a_browser_call_streams_audio_both_ways_and_only_to_its_owner() {
 
     owner.send(Message::text(r#"{"op":"start_call"}"#)).await.unwrap();
     assert_eq!(next_kind(&mut owner, "ack").await["op"], "start_call");
-    let Some(vesper_observe::Request::StartCall { mut audio }) = requests.recv().await else { panic!("no start") };
+    let Some(vesper_observe::Request::StartCall { mut audio, flow: None }) = requests.recv().await else { panic!("no start") };
 
     server.notice("heads up");
     assert_eq!(next_kind(&mut viewer, "error").await["message"], "heads up");

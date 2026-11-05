@@ -219,6 +219,7 @@ impl Engine {
 #[derive(Clone, Debug)]
 pub struct ContextEngine {
     tx: mpsc::Sender<Msg>,
+    conversation: Option<Arc<crate::conversation::Conversation>>,
 }
 
 impl std::fmt::Debug for Msg {
@@ -253,6 +254,7 @@ impl ContextEngine {
             Arc::new(source::Charter::default()),
             Arc::new(source::SystemPrompt),
             Arc::new(source::SessionInstruction),
+            Arc::new(source::ConversationState),
         ];
         sources.extend(extra_sources);
         sources.extend([
@@ -261,6 +263,7 @@ impl ContextEngine {
             Arc::new(source::InterruptionNote),
         ]);
         let (tx, rx) = mpsc::channel(cfg.channel_capacity);
+        let conversation = cfg.conversation.clone();
         let actor = Engine {
             sources,
             cfg,
@@ -273,7 +276,12 @@ impl ContextEngine {
             on_change: None,
         };
         tokio::spawn(actor.run(rx));
-        Ok(Self { tx })
+        Ok(Self { tx, conversation })
+    }
+
+    /// The call's conversation state, if it has one.
+    pub fn conversation(&self) -> Option<Arc<crate::conversation::Conversation>> {
+        self.conversation.clone()
     }
 
     /// Report compaction to `events` (a session's), from now on.

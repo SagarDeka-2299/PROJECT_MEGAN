@@ -3,7 +3,7 @@ name        = "vad-gate"
 version     = "0.1.0"
 edition     = "2021"
 rust-version.workspace = true
-description = "VESPER voice gate: CAM++ speaker verification as a VAD that only hears the enrolled user"
+description = "VESPER voice gate (CAM++ speaker verification as a VAD) and voice isolation (VoxLock)"
 license     = "MIT"
 build       = "build.rs"
 
@@ -21,12 +21,8 @@ tracing     = { workspace = true }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
 realfft     = "3.5"
-# Hush (weya-ai): background voices out of the user's split voice.
-hush-vani   = { version = "0.1.1", default-features = false, optional = true }
+# Hush (weya-ai): background voices and noise out of the mic.
+hush-vani   = { version = "0.1.1", default-features = false }
 
-[features]
-# Split the mic into 3 voices (Conv-TasNet) and pass on only the user's,
-# background voices suppressed in it (Hush). Needs
-# `convtasnet-libri3mix-16k.onnx` in the models dir (`export_convtasnet.py`);
-# Hush's weights are fetched at build.
-split = ["dep:hush-vani"]
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

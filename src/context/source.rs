@@ -59,17 +59,37 @@ pub fn expand(template: &str, value: &dyn Fn(&str) -> Option<String>) -> String 
     let mut rest = template;
     while let Some(at) = rest.find('@') {
         let after_word = rest[..at].chars().next_back().or(out.chars().next_back()).is_some_and(|c| c.is_alphanumeric());
-        let name_len = rest[at + 1..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len() - at - 1);
-        let name = &rest[at + 1..at + 1 + name_len];
-        out.push_str(&rest[..at]);
-        match (!after_word).then(|| value(name)).flatten() {
-            Some(v) => out.push_str(&v),
-            None => out.push_str(&rest[at..at + 1 + name_len]),
+        // `@home.city`: the longest name that is known, or just `@home` of "@home.".
+        let len = rest[at + 1..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')).unwrap_or(rest.len() - at - 1);
+        let mut name = rest[at + 1..at + 1 + len].trim_end_matches('.');
+        let mut known = None;
+        if !after_word {
+            loop {
+                known = value(name);
+                match name.rfind('.') {
+                    Some(dot) if known.is_none() => name = &name[..dot],
+                    _ => break,
+                }
+            }
         }
-        rest = &rest[at + 1 + name_len..];
+        out.push_str(&rest[..at]);
+        match known {
+            Some(v) => out.push_str(&v),
+            None => out.push_str(&rest[at..at + 1 + name.len()]),
+        }
+        rest = &rest[at + 1 + name.len()..];
     }
     out.push_str(rest);
     out
+}
+
+/// No runs of blank lines (from variables with nothing to say right now).
+fn tidy(text: &str) -> String {
+    let mut out = text.to_string();
+    while out.contains("\n\n\n") {
+        out = out.replace("\n\n\n", "\n\n");
+    }
+    out.trim().to_string()
 }
 
 /// Whether the template names `@name` (so that section goes there).
@@ -105,6 +125,19 @@ fn interruption_section(v: &ContextView<'_>) -> Option<String> {
 fn non_empty(s: String) -> Option<String> {
     let t = s.trim();
     (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Where the call's conversation state stands.
+pub struct ConversationState;
+
+#[async_trait]
+impl ContextSource for ConversationState {
+    fn name(&self) -> &str {
+        "conversation_state"
+    }
+    async fn render(&self, v: &ContextView<'_>) -> Option<String> {
+        v.config.conversation.as_ref().map(|c| c.section())
+    }
 }
 
 /// The immutable charter plus the spoken-output contract.
@@ -146,11 +179,11 @@ impl ContextSource for SystemPrompt {
                 "recall" => or_empty(recall_section(v)),
                 "interruption" => or_empty(interruption_section(v)),
                 "context" => Some([summary_section(v), recall_section(v), interruption_section(v)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")),
-                _ => None,
+                other => v.config.variables.iter().find(|x| x.name == other).map(|x| x.value.trim().to_string()),
             }
         });
         let guide = if named(v, "tts_guide") { "" } else { v.config.tts_guide.trim() };
-        non_empty(format!("{}\n\n{guide}", prompt.trim()))
+        non_empty(tidy(&format!("{}\n\n{guide}", prompt.trim())))
     }
 }
 
@@ -246,5 +279,12 @@ mod tests {
         let got = SystemPrompt.render(&v).await.unwrap();
         assert_eq!(got, "GUIDE\nBe kind.\nSummary of the earlier conversation: they like tea");
         assert!(RollingSummary.render(&v).await.is_none(), "named: not added again");
+
+        let mut own = config.clone();
+        own.tts_guide = String::new();
+        own.variables = vec![crate::context::config::PromptVariable { name: "shop".into(), value: "Bean Street Coffee".into() }];
+        own.system_instruction = "You work at @shop.\n\n@session\n\n\n@interruption\n\nBe kind.".into();
+        let v = ContextView { config: &own, ..v };
+        assert_eq!(SystemPrompt.render(&v).await.unwrap(), "You work at Bean Street Coffee.\n\nBe kind.", "the user's own, and empty ones leave no gaps");
     }
 }

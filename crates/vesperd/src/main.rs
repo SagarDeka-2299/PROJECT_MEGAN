@@ -15,6 +15,7 @@
 
 mod audio;
 mod backbone;
+mod check;
 mod event_log;
 mod factory;
 mod fillers;

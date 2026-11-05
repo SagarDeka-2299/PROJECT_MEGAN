@@ -18,9 +18,10 @@
 //! is captured, so a streaming backend transcribes while the user talks and a
 //! segment only finalizes it; audio dropped from a segment is discarded.
 //!
-//! Segments are **padded**: speech starts with `speech_pad_before_ms` of the
-//! audio before it (plus the VAD's reporting lag), and a pause flush waits for
-//! at least `speech_pad_after_ms` of audio after it.
+//! Segments are **padded**: speech starts with as much of the audio before it
+//! as the silence timeout, and a pause flush waits for at least
+//! `speech_pad_after_ms` of audio after it. The silence timeout is held at no
+//! less than [`REPORTS_PER_SILENCE`] of the VAD's reports.
 //!
 //! Pulse works on what the VAD's [`filter`](crate::traits::VoiceActivation::filter)
 //! returns, a piece at a time with its verdict (the voice gate's come a hop
@@ -41,10 +42,13 @@ use crate::audio::wave::voiced_ms;
 use crate::events::{Phase, SessionEvent};
 use crate::resilience::{Stt, Vad};
 use crate::stages::{Ctx, Heartbeat, Shared};
-use crate::traits::{FillerBank, FillerMatch, SplitAudio};
+use crate::traits::{FillerBank, FillerMatch, TrackAudio};
 
 /// Consecutive VAD failures (~3 s at 30 ms frames) before the session gives up
 /// rather than sit deaf.
+/// The silence timeout is at least this many of the VAD's reports: they arrive
+/// later than they should when the machine is busy.
+const REPORTS_PER_SILENCE: u64 = 2;
 const MAX_VAD_FAILURES: u32 = 100;
 
 /// Margin over the longest filler before a sound over the agent counts as
@@ -75,18 +79,22 @@ pub struct PulseIo {
     pub fillers: Option<Arc<dyn FillerBank>>,
     /// Each hop the mic was split into voices: where it starts (samples of
     /// mic audio heard) and each voice's audio — for the call's recording.
-    pub splits: mpsc::UnboundedSender<SplitAudio>,
+    pub tracks: mpsc::UnboundedSender<TrackAudio>,
 }
 
 pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>, stt: Arc<Stt>) {
     let spec = ctx.spec.clone();
     let mut vad_rx = io.vad_rx.lock().await;
-    let silence = Duration::from_millis(spec.silence_timeout_ms);
+    let silence_ms = spec.silence_timeout_ms.max(REPORTS_PER_SILENCE * u64::from(vad.report_ms()));
+    if silence_ms > spec.silence_timeout_ms {
+        warn!(target: "pulse", set = spec.silence_timeout_ms, used = silence_ms, "silence timeout raised: it must outlast the VAD's reports");
+    }
+    let silence = Duration::from_millis(silence_ms);
     // A pause flush also waits for the trailing pad.
     let pause = Duration::from_millis(spec.pause_flush_ms.max(spec.speech_pad_after_ms));
     let max_samples = spec.asr_chunk_samples();
-    // Audio from before speech starts, sent with it: the pad plus the VAD's lag.
-    let preroll_max = ((spec.speech_pad_before_ms + vad.lag_ms() as u64) * spec.input_sample_rate_hz as u64 / 1000) as usize;
+    // Audio from before speech starts, sent with it: as much as the silence timeout.
+    let preroll_max = (silence_ms * spec.input_sample_rate_hz as u64 / 1000) as usize;
     let mut preroll: std::collections::VecDeque<f32> = std::collections::VecDeque::with_capacity(preroll_max + 1024);
 
     let mut speech: Vec<f32> = Vec::with_capacity(max_samples);
@@ -157,18 +165,15 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                             ctx.fatal(&format!("VAD failing continuously: {e:#}"));
                             break;
                         }
-                        // Silence, not this chunk: it could still reach STT, unsplit, as pre-roll.
+                        // Silence, not this chunk: it could still reach STT, not isolated, as pre-roll.
                         vec![(vec![0.0; chunk.len()], false)]
                     }
                 };
-                while let Some(split) = vad.take_split() {
-                    ctx.events.emit(SessionEvent::VoicesSplit { levels: split.levels, user: split.user, audio_ms: ms_of(split.at), hop_ms: ms_of(split.hop as u64) });
-                    let _ = io.splits.send(SplitAudio::Voices(split.at, split.voices)); // nobody records: dropped
-                }
                 let other = vad.heard_other();
                 for (chunk, is_speech) in pieces {
                     ctx.events.emit(SessionEvent::VadFrame { is_speech, other: other && !is_speech, rms: rms(&chunk), audio_ms: ms_of(heard) });
                     heard += chunk.len() as u64;
+                    let _ = io.tracks.send(TrackAudio::Heard(heard - chunk.len() as u64, chunk.clone())); // nobody records: dropped
 
                     if is_speech {
                         if !talking {
@@ -196,7 +201,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                             let pre = &pre[pre.len().saturating_sub(room)..];
                             speech.extend_from_slice(pre);
                             stt.feed(pre);
-                            let _ = io.splits.send(SplitAudio::Sent(heard - (chunk.len() + pre.len()) as u64, pre.to_vec()));
+                            let _ = io.tracks.send(TrackAudio::Sent(heard - (chunk.len() + pre.len()) as u64, pre.to_vec()));
                         }
                         talking = true;
                         io.unsent.send_if_modified(|u| !std::mem::replace(u, true));
@@ -206,7 +211,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         let take = &chunk[..chunk.len().min(room)];
                         speech.extend_from_slice(take);
                         stt.feed(take);
-                        let _ = io.splits.send(SplitAudio::Sent(heard - chunk.len() as u64, take.to_vec()));
+                        let _ = io.tracks.send(TrackAudio::Sent(heard - chunk.len() as u64, take.to_vec()));
                         // Longer than any filler: no filler, pause at once.
                         if let (Some(from), Some(longest)) = (probe, io.fillers.as_ref().and_then(|b| b.longest_ms())) {
                             let ms = voiced_ms(&speech[from.min(speech.len())..], spec.input_sample_rate_hz);
@@ -270,7 +275,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         let take = &chunk[..chunk.len().min(room)];
                         speech.extend_from_slice(take);
                         stt.feed(take);
-                        let _ = io.splits.send(SplitAudio::Sent(heard - chunk.len() as u64, take.to_vec()));
+                        let _ = io.tracks.send(TrackAudio::Sent(heard - chunk.len() as u64, take.to_vec()));
                         let since = *pause_since.get_or_insert_with(Instant::now);
                         if *io.unsent.borrow() && since.elapsed() >= pause {
                             debug!(target: "pulse", "pause flush to ASR");
@@ -339,7 +344,7 @@ mod tests {
         let ctx = Ctx::new(spec.clone(), Arc::new(Halt::new()), events);
         let (vad_tx, vad_rx) = mpsc::unbounded_channel();
         let (seg_tx, seg_rx) = mpsc::unbounded_channel();
-        let io = PulseIo { vad_rx: shared(vad_rx), seg_tx, unsent: Arc::new(watch::channel(false).0), fillers: None, splits: mpsc::unbounded_channel().0 };
+        let io = PulseIo { vad_rx: shared(vad_rx), seg_tx, unsent: Arc::new(watch::channel(false).0), fillers: None, tracks: mpsc::unbounded_channel().0 };
         let vad = Arc::new(Vad::new(Arc::new(EnergyVad::default())));
         (ctx, vad_tx, seg_rx, io, vad)
     }
@@ -559,7 +564,7 @@ mod tests {
     #[tokio::test]
     async fn speech_goes_to_stt_with_the_audio_just_before_it() {
         // 60 ms of pre-roll = two 30 ms frames at 16 kHz.
-        let spec = Spec { speech_pad_before_ms: 60, speech_pad_after_ms: 0, pause_flush_ms: 40, silence_timeout_ms: 2_000, ..Spec::default() };
+        let spec = Spec { speech_pad_after_ms: 0, pause_flush_ms: 40, silence_timeout_ms: 60, ..Spec::default() };
         let (ctx, vad_tx, mut seg_rx, io, vad) = rig(spec);
         let heard = Arc::new(Heard::default());
         let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, heard.clone())));
@@ -576,6 +581,40 @@ mod tests {
         assert_eq!(&seg.pcm[480..960], &[0.003; 480][..]);
         assert_eq!(seg.pcm[960], 0.3, "then the speech");
         assert_eq!(heard.0.lock().unwrap()[..960], seg.pcm[..960], "STT was fed the pad too");
+        ctx.halt.decommission();
+        h.await.unwrap();
+    }
+
+    /// A VAD whose reports can be 100 ms apart.
+    struct Slow;
+
+    #[async_trait::async_trait]
+    impl crate::traits::VoiceActivation for Slow {
+        async fn is_speech(&self, chunk: &[f32]) -> anyhow::Result<bool> {
+            Ok(chunk[0] > 0.1)
+        }
+        fn report_ms(&self) -> u32 {
+            100
+        }
+    }
+
+    /// A silence timeout set under the VAD's reports: raised, or speech
+    /// reported every 120 ms would end the turn each time. The pre-roll follows.
+    #[tokio::test]
+    async fn the_silence_timeout_outlasts_the_reports_and_the_preroll_matches_it() {
+        let spec = Spec { speech_pad_after_ms: 0, pause_flush_ms: 40, silence_timeout_ms: 60, ..Spec::default() };
+        let (ctx, vad_tx, mut seg_rx, io, _) = rig(spec);
+        let vad = Arc::new(Vad::new(Arc::new(Slow)));
+        let h = tokio::spawn(pulse_loop(ctx.clone(), Arc::default(), io, vad, stt(&ctx, Arc::new(Heard::default()))));
+        for _ in 0..10 {
+            vad_tx.send(vec![0.001; 480]).unwrap();
+        }
+        for _ in 0..3 {
+            vad_tx.send(vec![0.3; 480]).unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        let seg = next(&mut seg_rx).await;
+        assert_eq!(seg.pcm.len(), 3_200 + 3 * 480, "200 ms of pre-roll, then all the speech in one segment");
         ctx.halt.decommission();
         h.await.unwrap();
     }

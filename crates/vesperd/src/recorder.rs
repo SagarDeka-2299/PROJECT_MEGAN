@@ -1,6 +1,6 @@
 //! The whole call as one WAV, written as it happens: channel 1 the user's
-//! mic, 2 VESPER as heard and — with the voice splitter on — 3 to 5 the
-//! voices it split the mic into, 6 what went to STT; 16-bit at the input rate, on one timeline
+//! mic, 2 VESPER as heard and — with voice isolation on — 3 the voice isolated
+//! from the mic, 4 what went to STT; 16-bit at the input rate, on one timeline
 //! from the start of the call (`trace-audio/<call>/call.wav`, so the remote
 //! door serves it at `/audio/<call>/call.wav`).
 //!
@@ -24,8 +24,8 @@ use vesper::audio::{i16_bytes_to_f32, Resampler};
 /// audio can no longer land (it is placed at most `lead + latency` ahead).
 const KEEP: Duration = Duration::from_secs(3);
 
-/// Channels at most: the mic, VESPER, the splitter's three voices and what went to STT.
-const MAX_CHANNELS: usize = 6;
+/// Channels at most: the mic, VESPER, the isolated voice and what went to STT.
+const MAX_CHANNELS: usize = 4;
 type Frame = [i16; MAX_CHANNELS];
 
 pub struct Recorder(Mutex<Rec>);
@@ -36,7 +36,7 @@ struct Rec {
     t0: Instant,
     /// How long after leaving the session VESPER's audio is heard.
     heard_after: Duration,
-    /// Channels in the file (2, or 6 with the voices).
+    /// Channels in the file (2, or 4 with voice isolation).
     channels: usize,
     /// Frames from `written` on.
     pending: VecDeque<Frame>,
@@ -55,13 +55,13 @@ struct Rec {
 impl Recorder {
     /// A new recording at `path` whose time 0 is `t0`: the mic at `rate`,
     /// VESPER at `reply_rate`, heard `heard_after` after it leaves the session;
-    /// `voices`: room for the splitter's voices and what went to STT too.
-    pub fn create(path: &Path, rate: u32, reply_rate: u32, heard_after: Duration, t0: Instant, voices: bool) -> anyhow::Result<Arc<Self>> {
+    /// `isolated`: room for the isolated voice and what went to STT too.
+    pub fn create(path: &Path, rate: u32, reply_rate: u32, heard_after: Duration, t0: Instant, isolated: bool) -> anyhow::Result<Arc<Self>> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let mut out = BufWriter::new(File::create(path)?);
-        let channels = if voices { MAX_CHANNELS } else { 2 };
+        let channels = if isolated { MAX_CHANNELS } else { 2 };
         out.write_all(&header(rate, channels, 0))?;
         let resampler = (reply_rate != rate).then(|| Resampler::new(reply_rate, rate)).transpose()?;
         let rec = Rec { out, rate, t0, heard_after, channels, pending: VecDeque::new(), written: 0, left: 0, right: 0, resampler, mic_started: false, mic_at: 0, done: false };
@@ -109,12 +109,10 @@ impl Recorder {
         r.place(at, &samples, 1);
     }
 
-    /// Part of the mic split into voices, from mic sample `at` (the voices
-    /// line up with the mic they came from). Without room for voices: ignored.
-    pub fn voices(&self, at: u64, voices: &[Vec<f32>]) {
-        for (k, v) in voices.iter().take(MAX_CHANNELS - 3).enumerate() {
-            self.track(at, v, 2 + k);
-        }
+    /// The voice isolated from the mic, from mic sample `at` (it lines up with
+    /// the mic it came from). Without room for it: ignored.
+    pub fn heard(&self, at: u64, voice: &[f32]) {
+        self.track(at, voice, 2);
     }
 
     /// What went to STT, from mic sample `at`.
@@ -280,21 +278,21 @@ mod tests {
     }
 
     #[test]
-    fn the_split_voices_line_up_with_the_mic_they_came_from() {
+    fn the_isolated_voice_lines_up_with_the_mic_it_came_from() {
         let path = std::env::temp_dir().join(format!("vesper-voices-{}.wav", std::process::id()));
         let rec = Recorder::create(&path, 1_000, 1_000, Duration::ZERO, Instant::now(), true).unwrap();
         rec.mic(&[100i16; 500].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
-        rec.voices(200, &[vec![0.25; 100], vec![0.5; 100], vec![-0.25; 100]]); // mic samples 200..300
+        rec.heard(200, &[0.25; 100]); // mic samples 200..300
         rec.sent(250, &[0.125; 50]);
         rec.finish();
         let b = std::fs::read(&path).unwrap();
-        assert_eq!(u16::from_le_bytes([b[22], b[23]]), 6, "six channels");
-        let frames: Vec<Vec<i16>> = b[44..].chunks_exact(12).map(|f| f.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect()).collect();
+        assert_eq!(u16::from_le_bytes([b[22], b[23]]), 4, "four channels");
+        let frames: Vec<Vec<i16>> = b[44..].chunks_exact(8).map(|f| f.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect()).collect();
         assert_eq!(frames.len(), 500);
         let start = frames.iter().position(|f| f[0] == 100).unwrap();
-        assert!(frames[start + 200..start + 300].iter().all(|f| f[2] == 8192 && f[3] == 16384 && f[4] == -8192), "each voice in its channel, where its mic audio is");
-        assert!(frames[start + 250..start + 300].iter().all(|f| f[5] == 4096), "what went to STT, in its own channel");
-        assert!(frames[start..start + 200].iter().all(|f| f[2..] == [0, 0, 0, 0]), "nothing before");
+        assert!(frames[start + 200..start + 300].iter().all(|f| f[2] == 8192), "the voice in its channel, at its place");
+        assert!(frames[start + 250..start + 300].iter().all(|f| f[3] == 4096), "what went to STT, in its own channel");
+        assert!(frames[start..start + 200].iter().all(|f| f[2..] == [0, 0]), "nothing before");
         let _ = std::fs::remove_file(path);
     }
 

@@ -73,17 +73,34 @@ pub(crate) fn gate(cfg: &AppConfig) -> Option<vad_gate::GateConfig> {
         threshold: v.gate_threshold,
         threshold_over_assistant: v.gate_threshold_over_assistant,
         num_threads: v.num_threads.max(2),
-        split: v.split_voices,
-        hush: v.hush,
     })
 }
 
 fn build_vad(cfg: &AppConfig) -> anyhow::Result<Arc<dyn VoiceActivation>> {
     let v = &cfg.vad;
-    if let Some(g) = gate(cfg) {
+    let vad: Arc<dyn VoiceActivation> = if let Some(g) = gate(cfg) {
         // An enrolled user: only their voice (CAM++) counts as speech.
-        return Ok(Arc::new(vad_gate::VoiceGate::new(&g)?));
+        Arc::new(vad_gate::VoiceGate::new(&g)?)
+    } else {
+        plain_vad(cfg)?
+    };
+    if !v.isolate_voice {
+        return Ok(vad);
     }
+    // The enrolled recording tells it whose voice; without one it finds the caller.
+    let path = vesper::model_path::expand_tilde(v.voiceprint.trim());
+    let voice = (!v.voiceprint.trim().is_empty()).then(|| vad_gate::voiceprint::recording(&path)).flatten();
+    Ok(match vad_gate::Isolated::new(vad.clone(), voice.as_deref(), v.hush) {
+        Ok(isolated) => Arc::new(isolated),
+        Err(e) => {
+            tracing::warn!(target: "vesperd", "no voice isolation this call: {e:#}");
+            vad
+        }
+    })
+}
+
+fn plain_vad(cfg: &AppConfig) -> anyhow::Result<Arc<dyn VoiceActivation>> {
+    let v = &cfg.vad;
     Ok(match v.backend.as_str() {
         "energy" => Arc::new(EnergyVad { threshold: v.energy_threshold }),
         _ => Arc::new(vad_silero::SileroVad::new(&vad_silero::SileroBackendConfig {
@@ -106,13 +123,13 @@ pub(crate) fn build_stt(http: &Http, cfg: &AppConfig, provider: &str, model: &st
     Ok(Arc::new(OpenAiStt::new(&c, cfg.blueprint.input_sample_rate_hz, http.clone())?))
 }
 
-fn build_llm(http: &Http, cfg: &AppConfig, provider: &str, model: &str) -> anyhow::Result<Arc<dyn ThinkingEngine>> {
+pub(crate) fn build_llm(http: &Http, cfg: &AppConfig, provider: &str, model: &str) -> anyhow::Result<Arc<dyn ThinkingEngine>> {
     let p = cfg.provider(provider)?;
     let c = LlmConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: model.into(), temperature: cfg.llm.temperature, extra: p.extra.clone(), tools: cfg.tools.iter().filter(|t| t.enabled).cloned().collect() };
     Ok(Arc::new(OpenAiLlm::new(&c, http.clone())?))
 }
 
-fn build_tts(http: &Http, cfg: &AppConfig, provider: &str, model: &str, voice: &str) -> anyhow::Result<Arc<dyn SpeechSynth>> {
+pub(crate) fn build_tts(http: &Http, cfg: &AppConfig, provider: &str, model: &str, voice: &str) -> anyhow::Result<Arc<dyn SpeechSynth>> {
     let p = cfg.provider(provider)?;
     let t = &cfg.tts;
     let voice = if voice.is_empty() { t.voice.clone() } else { voice.into() };
@@ -144,15 +161,25 @@ fn build_tts(http: &Http, cfg: &AppConfig, provider: &str, model: &str, voice: &
     Ok(Arc::new(OpenAiTts::new(&c, http.clone())?))
 }
 
-/// The guide the configured voice gives for writing for it (what `@tts_guide`
-/// is unless `tts.guide` replaces it).
-pub(crate) fn tts_guide(cfg: &AppConfig) -> anyhow::Result<String> {
-    let tts = build_tts(&Http::untraced()?, cfg, &cfg.tts.provider, &cfg.tts.model, "")?;
-    Ok(tts.guide().trim().to_string())
+/// The guide each model's voice gives for writing for it: `(model, guide)`, for
+/// the configured model and any others its provider documents.
+pub(crate) fn tts_guides(cfg: &AppConfig) -> Vec<(String, String)> {
+    let mut cfg = cfg.clone();
+    let Some(p) = cfg.providers.get_mut(&cfg.tts.provider) else { return Vec::new() };
+    let fish = p.api() == "fish";
+    if p.api_key.trim().is_empty() {
+        p.api_key = "none".into(); // only the guide is wanted: nothing is called
+    }
+    let mut models = vec![cfg.tts.model.clone()];
+    if fish {
+        models.extend(fish_audio::MODELS.iter().filter(|m| **m != "s1" && **m != cfg.tts.model).map(|m| m.to_string()));
+    }
+    let Ok(http) = Http::untraced() else { return Vec::new() };
+    models.into_iter().filter_map(|m| Some((m.clone(), build_tts(&http, &cfg, &cfg.tts.provider, &m, "").ok()?.guide().trim().to_string()))).collect()
 }
 
 /// System 1: one backend serving as both turn judge and answer check.
-fn build_judge(http: &Http, cfg: &AppConfig) -> anyhow::Result<(Arc<dyn TurnJudge>, Arc<dyn AnswerCheck>)> {
+pub(crate) fn build_judge(http: &Http, cfg: &AppConfig) -> anyhow::Result<(Arc<dyn TurnJudge>, Arc<dyn AnswerCheck>)> {
     let j = &cfg.judge;
     let p = cfg.provider(&j.provider)?;
     let c = JudgeConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: j.model.clone(), fillers: j.fillers.clone(), nudges: j.nudges.clone(), repairs: j.repairs.clone(), prompts: j.prompts.clone(), extra: p.extra.clone() };

@@ -130,7 +130,8 @@ pub fn cut_point(buffer: &str, min_len: usize, max_len: usize) -> Option<(usize,
     if buffer.len() < min_len {
         return None;
     }
-    buffer.match_indices(SENTENCE_ENDS).map(|(pos, _)| pos).find(|&pos| !in_markup(&buffer[..pos])).map(|pos| (pos + 1, 0))
+    // A part is never shorter than `min_len`: this voice can run on, babbling for most of a minute, given fragments.
+    buffer.match_indices(SENTENCE_ENDS).map(|(pos, _)| pos).find(|&pos| pos + 1 >= min_len && !in_markup(&buffer[..pos])).map(|pos| (pos + 1, 0))
 }
 
 /// Whether `text` ends inside voice markup it opened.
@@ -239,6 +240,11 @@ impl Chunker {
         let mut sent = self.buffer.len(); // bytes of the buffer already handed out
         self.buffer.push_str(text);
         while let Some((end, skip)) = cut_point(&self.buffer, self.min_len, self.max_len) {
+            // A cut ends all that has gone out, however far past `end`: never
+            // inside a cue, or the voice reads half of it aloud and can run on.
+            if in_markup(&self.buffer[..sent]) {
+                break;
+            }
             if sent < end {
                 out.push(Piece::Text(self.buffer[sent..end].to_string()));
             }
@@ -271,6 +277,32 @@ impl Chunker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stream as the voice gets it: what each cut ends.
+    fn flushed(tokens: &[&str]) -> Vec<String> {
+        let mut c = Chunker::new(20, 150);
+        let (mut all, mut part) = (Vec::new(), String::new());
+        let mut pieces: Vec<Piece> = tokens.iter().flat_map(|t| c.push(t)).collect();
+        pieces.extend(c.finish());
+        for piece in pieces {
+            match piece {
+                Piece::Text(t) => part.push_str(&t),
+                Piece::Cut => all.push(std::mem::take(&mut part)),
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn a_short_sentence_before_a_cue_never_cuts_the_cue() {
+        let got = flushed(&["Give me a moment.", " [", "chuck", "ling] Ha", ", ha", ", no problem, fifty it", " is. [w", "arm] So", " what day and time works", " for your demo?"]);
+        println!("{got:#?}");
+        for part in &got {
+            assert_eq!(part.matches('[').count(), part.matches(']').count(), "cut inside a cue: {part:?} in {got:?}");
+        }
+        assert!(got[..got.len() - 1].iter().all(|part| part.trim().len() >= 20), "no fragments: {got:?}");
+        assert_eq!(got.concat(), "Give me a moment. [chuckling] Ha, ha, no problem, fifty it is. [warm] So what day and time works for your demo?");
+    }
 
     #[test]
     fn no_cut_inside_voice_markup() {

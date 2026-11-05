@@ -84,6 +84,8 @@ enum Frame<'a> {
     Voice { voice: &'a serde_json::Value },
     /// What the web app may see and change (only with `control` on).
     Settings { settings: &'a serde_json::Value },
+    /// What checking a model found.
+    Checked { check: &'a serde_json::Value },
     Ack { op: &'a str },
     Error { message: String },
 }
@@ -104,7 +106,8 @@ enum Command {
 pub enum Request {
     /// Start a call on this client's audio. Keep `audio` for the call's
     /// lifetime; dropping it tells the client the call is not its own.
-    StartCall { audio: AudioLink },
+    /// `flow`: the call flow it follows (none: an open conversation).
+    StartCall { audio: AudioLink, flow: Option<String> },
     EndCall,
     /// Enroll the user's voice from this recording (mono, 16 kHz).
     Enroll { pcm: Vec<f32> },
@@ -114,12 +117,18 @@ pub enum Request {
     RemoveFiller { id: u64 },
     /// Change the config (for the next call).
     SaveSettings { settings: serde_json::Value },
+    /// Try this model with these unsaved settings (`preview`: only speak a
+    /// sample in its voice); [`Server::checked`] answers.
+    CheckModel { id: String, provider: String, model: serde_json::Value, settings: serde_json::Value, preview: bool },
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum HostOp {
-    StartCall,
+    StartCall {
+        #[serde(default)]
+        flow: Option<String>,
+    },
     EndCall,
     /// `pcm`: base64 of i16 LE mono at 16 kHz.
     Enroll { pcm: String },
@@ -127,6 +136,14 @@ enum HostOp {
     AddFiller { text: String },
     RemoveFiller { id: u64 },
     SaveSettings { settings: serde_json::Value },
+    CheckModel {
+        id: String,
+        provider: String,
+        model: serde_json::Value,
+        settings: serde_json::Value,
+        #[serde(default)]
+        preview: bool,
+    },
 }
 
 /// The browser's side of a call: its mic in (unbounded — never dropped or
@@ -166,7 +183,7 @@ struct Call {
 /// every client.
 pub struct Server {
     call: watch::Sender<Option<Call>>,
-    notices: broadcast::Sender<String>,
+    notices: broadcast::Sender<Notice>,
     usage: watch::Sender<Option<serde_json::Value>>,
     voice: watch::Sender<Option<serde_json::Value>>,
     settings: watch::Sender<Option<serde_json::Value>>,
@@ -267,7 +284,12 @@ impl Server {
     /// Tell every client something the host did not ack (e.g. why a
     /// requested call could not start); sent as an `error` frame.
     pub fn notice(&self, message: impl Into<String>) {
-        let _ = self.notices.send(message.into());
+        let _ = self.notices.send(Notice::Error(message.into()));
+    }
+
+    /// Tell the clients what checking a model found.
+    pub fn checked(&self, check: serde_json::Value) {
+        let _ = self.notices.send(Notice::Checked(check));
     }
 }
 
@@ -280,7 +302,7 @@ impl Drop for Server {
 /// One connection's view of the server.
 struct Client {
     calls: watch::Receiver<Option<Call>>,
-    notices: broadcast::Receiver<String>,
+    notices: broadcast::Receiver<Notice>,
     usage: watch::Receiver<Option<serde_json::Value>>,
     voice: watch::Receiver<Option<serde_json::Value>>,
     settings: watch::Receiver<Option<serde_json::Value>>,
@@ -297,11 +319,11 @@ impl Client {
             return Some(text(Frame::Error { message: CONTROL_OFF.into() }));
         }
         let (op, req) = match op {
-            HostOp::StartCall => {
+            HostOp::StartCall { flow } => {
                 let (mic_tx, mic) = mpsc::unbounded_channel();
                 let (speaker, speaker_rx) = mpsc::channel(AUDIO_QUEUE);
                 *pipe = Some(Pipe { mic: mic_tx, speaker: speaker_rx });
-                ("start_call", Request::StartCall { audio: AudioLink { mic, speaker } })
+                ("start_call", Request::StartCall { audio: AudioLink { mic, speaker }, flow })
             }
             HostOp::EndCall => ("end_call", Request::EndCall),
             HostOp::Enroll { pcm } => {
@@ -315,6 +337,7 @@ impl Client {
             HostOp::AddFiller { text } => ("add_filler", Request::AddFiller { text }),
             HostOp::RemoveFiller { id } => ("remove_filler", Request::RemoveFiller { id }),
             HostOp::SaveSettings { settings } => ("save_settings", Request::SaveSettings { settings }),
+            HostOp::CheckModel { id, provider, model, settings, preview } => ("check_model", Request::CheckModel { id, provider, model, settings, preview }),
         };
         Some(match self.requests.send(req) {
             Ok(()) => text(Frame::Ack { op }),
@@ -331,10 +354,24 @@ async fn speaker(pipe: Option<&mut Pipe>) -> Option<Vec<u8>> {
     }
 }
 
+/// Sent to every client, whatever it is doing.
+#[derive(Clone)]
+enum Notice {
+    Error(String),
+    Checked(serde_json::Value),
+}
+
+fn noted(note: Notice) -> Message {
+    match note {
+        Notice::Error(message) => text(Frame::Error { message }),
+        Notice::Checked(check) => text(Frame::Checked { check: &check }),
+    }
+}
+
 const CONTROL_OFF: &str = "control is off ([observe] control = true enables it)";
 
 /// A notice, or pending forever once the host is gone.
-async fn notice(rx: &mut broadcast::Receiver<String>) -> String {
+async fn notice(rx: &mut broadcast::Receiver<Notice>) -> Notice {
     loop {
         match rx.recv().await {
             Ok(message) => return message,
@@ -446,7 +483,7 @@ async fn serve(stream: TcpStream, mut client: Client) -> anyhow::Result<()> {
             loop {
                 tokio::select! {
                     r = client.calls.changed() => { if r.is_err() { return Ok(()) } break }
-                    message = notice(&mut client.notices) => tx.send(text(Frame::Error { message })).await?,
+                    note = notice(&mut client.notices) => tx.send(noted(note)).await?,
                     Ok(()) = client.usage.changed() => {
                         let usage = client.usage.borrow_and_update().clone().unwrap_or_default();
                         tx.send(text(Frame::Usage { usage: &usage })).await?
@@ -501,7 +538,7 @@ async fn serve(stream: TcpStream, mut client: Client) -> anyhow::Result<()> {
                     let snap = snapshot.borrow_and_update().clone();
                     tx.send(text(Frame::Snapshot { snapshot: &snap })).await?;
                 },
-                message = notice(&mut client.notices) => tx.send(text(Frame::Error { message })).await?,
+                note = notice(&mut client.notices) => tx.send(noted(note)).await?,
                 Ok(()) = client.usage.changed() => {
                     let usage = client.usage.borrow_and_update().clone().unwrap_or_default();
                     tx.send(text(Frame::Usage { usage: &usage })).await?

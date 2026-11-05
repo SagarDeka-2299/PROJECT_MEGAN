@@ -5,6 +5,7 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use vesper::conversation::{Questions, Verdict};
 use vesper::error::transient;
 use vesper::traits::{AnswerCheck, ChatPrompt, Resume, TurnJudge, TurnVerdict};
 
@@ -156,12 +157,12 @@ answers) | \"answer\" (no filler: answer anew)}.";
 
 impl OpenAiJudge {
     /// One small, deterministic chat call; the reply's text.
-    async fn ask(&self, task: &str, system: &str, user: &str) -> anyhow::Result<String> {
+    async fn ask(&self, task: &str, system: &str, user: &str, max_tokens: u32) -> anyhow::Result<String> {
         let body = Request {
             model: &self.endpoint.model,
             messages: [Msg { role: "system", content: system }, Msg { role: "user", content: user }],
             temperature: 0.0,
-            max_tokens: 60,
+            max_tokens,
             extra: &self.extra,
         };
         let raw = self.endpoint.call(vesper::trace::Task::Judge, task, "chat/completions").json(&body)?.send().await?;
@@ -175,11 +176,32 @@ fn conversation(history: &ChatPrompt) -> String {
     if convo.is_empty() { "(none)".into() } else { convo }
 }
 
+/// The conversation state's questions, answered in the turn judge's reply.
+const STATE_INSTRUCTIONS: &str = " Also add these keys, reading the user's latest words: \
+\"mentioned\": [names of the variables those words speak about directly: state, change, refuse to give or say they do not know; none if they speak about anything else], \
+\"off_topic\": true only if they clearly change the subject to something that has nothing to do with this call (not greetings, small talk, acknowledgements, thanks, goodbyes, hesitation or questions about the call; false when unsure), \
+\"until\": true if the given condition holds going by the conversation so far, \
+\"choices\": {each branch's name: the number of the one option that holds, or 0 if none}, \
+\"confirmed\": true if something is waiting for a yes and they clearly said yes to it, with nothing to change. Do not extract values.";
+
 #[async_trait]
 impl TurnJudge for OpenAiJudge {
     async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict> {
-        let ask = format!("Conversation so far:\n{}\n\nThe user's words up to the pause: \"{user_said}\"", conversation(history));
-        parse(&self.ask("turn judge", &self.instructions, &ask).await?, &self.fillers, &self.nudges, &self.repairs)
+        self.judge_with(history, user_said, &Questions::default()).await
+    }
+
+    async fn judge_with(&self, history: &ChatPrompt, user_said: &str, q: &Questions) -> anyhow::Result<TurnVerdict> {
+        let mut ask = format!("Conversation so far:\n{}\n\nThe user's words up to the pause: \"{user_said}\"", conversation(history));
+        if q.is_empty() {
+            return parse(&self.ask("turn judge", &self.instructions, &ask, 60).await?, &self.fillers, &self.nudges, &self.repairs);
+        }
+        let vars: String = q.variables.iter().map(|(n, d)| format!("- {n}: {d}\n")).collect();
+        let branches: String = q.branches.iter().map(|(n, paths)| format!("- {n}: {}\n", paths.iter().enumerate().map(|(i, p)| format!("{}. {p}", i + 1)).collect::<Vec<_>>().join(" "))).collect();
+        ask.push_str(&format!("\nSaid just before, over the assistant: \"{}\"\nThe assistant is doing: {}\nVariables:\n{vars}Condition: {}\nBranches:\n{branches}Waiting for a yes: {}", q.earlier, q.purpose, q.until, q.confirm));
+        let text = self.ask("turn judge", &format!("{}{STATE_INSTRUCTIONS}", self.instructions), &ask, 300).await?;
+        let mut ruling = parse(&text, &self.fillers, &self.nudges, &self.repairs)?;
+        ruling.state = Some(state_answers(&text, q));
+        Ok(ruling)
     }
 
     fn fillers(&self) -> Vec<String> {
@@ -195,7 +217,7 @@ impl AnswerCheck for OpenAiJudge {
             "Conversation so far:\n{}\n\nThe user asked: \"{user_said}\"\nPrepared for: \"{question}\"\nPrepared answer: \"{answer}\"",
             conversation(history)
         );
-        let text = self.ask("answer check", CHECK_INSTRUCTIONS, &ask).await?;
+        let text = self.ask("answer check", CHECK_INSTRUCTIONS, &ask, 60).await?;
         let json = json_object(&text).ok_or_else(|| anyhow::anyhow!("answer check returned no JSON: {text:?}"))?;
         #[derive(Deserialize)]
         struct Use {
@@ -212,7 +234,7 @@ impl AnswerCheck for OpenAiJudge {
             conversation(history),
             if list.is_empty() { "(none yet)\n".into() } else { list }
         );
-        let text = self.ask("resume check", RESUME_INSTRUCTIONS, &ask).await?;
+        let text = self.ask("resume check", RESUME_INSTRUCTIONS, &ask, 60).await?;
         let json = json_object(&text).ok_or_else(|| anyhow::anyhow!("resume check returned no JSON: {text:?}"))?;
         #[derive(Deserialize)]
         struct Said {
@@ -242,12 +264,41 @@ fn parse(text: &str, allowed: &[String], nudges: &[String], repairs: &[String]) 
     let repair = pick(r.repair, repairs);
     let filler = pick(r.filler.filter(|_| !r.complete && repair.is_none()), allowed);
     let nudge = pick(r.nudge.filter(|_| !r.complete), nudges);
-    Ok(TurnVerdict { complete: r.complete, filler, repair, nudge })
+    Ok(TurnVerdict { complete: r.complete, filler, repair, nudge, state: None })
+}
+
+/// The conversation state's keys of the judge's reply.
+fn state_answers(text: &str, q: &Questions) -> Verdict {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Answer {
+        mentioned: Vec<String>,
+        off_topic: bool,
+        until: bool,
+        choices: std::collections::BTreeMap<String, usize>,
+        confirmed: bool,
+    }
+    let a: Answer = json_object(text).and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
+    let choices = q.branches.iter().map(|(name, paths)| (name.clone(), a.choices.get(name).and_then(|i| i.checked_sub(1)).filter(|i| *i < paths.len()))).collect();
+    Verdict { mentioned: a.mentioned, off_topic: a.off_topic, until: a.until, choices, confirmed: a.confirmed, failed: false }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{parse, state_answers};
+    use vesper::conversation::Questions;
+
+    #[test]
+    fn the_conversation_state_comes_back_with_the_ruling() {
+        let q = Questions { branches: vec![("mood".into(), vec!["hurry".into(), "details".into()]), ("other".into(), vec!["a".into()])], ..Default::default() };
+        let text = r#"{"complete": true, "mentioned": ["city"], "until": true, "choices": {"mood": 2, "other": 0}, "confirmed": true}"#;
+        assert!(parse(text, &[], &[], &[]).unwrap().complete);
+        let v = state_answers(text, &q);
+        assert_eq!(v.mentioned, ["city"]);
+        assert!(v.until && v.confirmed && !v.off_topic);
+        assert_eq!((v.choices["mood"], v.choices["other"]), (Some(1), None));
+        assert_eq!(state_answers("no json", &q).mentioned, Vec::<String>::new());
+    }
 
     #[test]
     fn parses_fenced_json_and_keeps_only_listed_fillers_for_incomplete_turns() {

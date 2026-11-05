@@ -40,6 +40,12 @@ pub fn save(dir: &Path, pcm: &[f32], vector: &[f32]) -> anyhow::Result<PathBuf> 
     Ok(path)
 }
 
+/// The recording the voiceprint at `path` was made from, if it is still there.
+pub fn recording(path: &Path) -> Option<Vec<f32>> {
+    let bytes = std::fs::read(path.with_file_name("enroll.wav")).ok()?;
+    Some(vesper::audio::i16_bytes_to_f32(bytes.get(44..)?))
+}
+
 /// The voiceprint at `path`. One made by another model is remade from the
 /// `enroll.wav` saved next to it.
 pub fn load(path: &Path, model: &mut CamPlus) -> anyhow::Result<Vec<f32>> {

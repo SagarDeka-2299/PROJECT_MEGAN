@@ -65,6 +65,9 @@ pub struct CallRecord {
     /// Each answered turn's latency (ms), in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub latencies: Vec<vesper::observe::Latency>,
+    /// The call flow it followed (none: an open conversation), as it was then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<serde_json::Value>,
     /// The call as the web app sees it, for [`Self::latencies`].
     #[serde(skip)]
     seen: vesper::Snapshot,
@@ -91,6 +94,7 @@ impl CallRecord {
             vad_backend: vad,
             transcript: Vec::new(),
             latencies: Vec::new(),
+            flow: None,
             seen: vesper::Snapshot::default(),
             hearing_from: None,
         }
@@ -215,7 +219,15 @@ impl CallRecord {
                 }
             }
             SessionEvent::UserTranscript(t) => self.push_user_segment(t, t_ms),
-            SessionEvent::AssistantSentence(s) => self.push_assistant_sentence(s),
+            SessionEvent::AssistantSentence(s) => {
+                self.push_assistant_sentence(s);
+                // Started over audio already playing: no Speaking event will time it.
+                if !matches!(self.seen.phase, Phase::Thinking) {
+                    if let Some(r) = self.reply().filter(|r| r.from_ms.is_none()) {
+                        r.from_ms = Some(t_ms);
+                    }
+                }
+            }
             SessionEvent::BargeIn => {
                 if let Some(r) = self.reply().filter(|r| r.from_ms.is_some() && r.to_ms.is_none()) {
                     r.to_ms = Some(t_ms);

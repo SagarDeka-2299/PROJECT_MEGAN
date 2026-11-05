@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc};
 use vesper::context::ContextEngine;
-use vesper::traits::{tools_guide, SplitAudio};
+use vesper::traits::{tools_guide, TrackAudio};
 use vesper::{Director, NexusSession, Observer, SessionEvent, Stamped};
 use vesper_link::AppConfig;
 
@@ -96,15 +96,17 @@ impl SessionHandle {
 /// Validate, load every backend, start the session and connect its audio.
 /// `tracer`: where this call's provider calls are recorded.
 /// `vectors`: the store every call shares. `recording`: where the whole call
-/// is recorded (`None`: nowhere).
-pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper::trace::Tracer, vectors: Option<Arc<vesper_store::Store>>, recording: Option<std::path::PathBuf>) -> anyhow::Result<SessionHandle> {
+/// is recorded (`None`: nowhere). `flow`: the call flow it follows (`None`: an
+/// open conversation).
+pub async fn build_session(cfg: &AppConfig, source: AudioSource, flow: Option<vesper::conversation::ConversationDef>, tracer: vesper::trace::Tracer, vectors: Option<Arc<vesper_store::Store>>, recording: Option<std::path::PathBuf>) -> anyhow::Result<SessionHandle> {
     let built = factory::build(cfg, &vesper_http::Http::new(tracer)?, vectors.as_ref())?;
     let judge_armed = built.backends.turn_judge.is_some();
     // Tell the LLM which audio tags the (primary) voice performs.
     let mut context_cfg = cfg.context.clone();
     let tts = &built.backends.tts[0];
-    context_cfg.tts_guide = if cfg.tts.guide.trim().is_empty() { tts.guide() } else { cfg.tts.guide.clone() };
+    context_cfg.tts_guide = cfg.tts.guides.get(&cfg.tts.model).filter(|g| !g.trim().is_empty()).cloned().unwrap_or_else(|| tts.guide());
     context_cfg.tools_guide = tools_guide(&cfg.tools);
+    context_cfg.conversation = flow.map(|def| Arc::new(vesper::conversation::Conversation::new(def)));
     let context = ContextEngine::spawn(context_cfg, built.summarizer)?;
     let mut spec = cfg.blueprint.clone();
     // The configured value is extra device delay; add our own playback
@@ -120,19 +122,18 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
     let (session, io) = NexusSession::awaken(spec, built.backends, context)?;
     // One time 0 for the events and the recording, so they line up exactly.
     let t0 = std::time::Instant::now();
-    let observer = Observer::spawn_at(io.events_rx, t0);
+    let (observer, events) = Observer::spawn_listening(io.events_rx, t0);
     let recorder = recording.and_then(|path| {
-        let voices = factory::gate(cfg).is_some_and(|g| g.split); // room for the splitter's voices
-        Recorder::create(&path, rates.0, rates.1, heard_after, t0, voices).map_err(|e| tracing::warn!(target: "vesperd", "call not recorded: {e:#}")).ok()
+        Recorder::create(&path, rates.0, rates.1, heard_after, t0, cfg.vad.isolate_voice).map_err(|e| tracing::warn!(target: "vesperd", "call not recorded: {e:#}")).ok()
     });
     let (input_tx, output_rx) = match &recorder {
         Some(r) => {
-            let (rec, mut splits) = (r.clone(), io.splits_rx);
+            let (rec, mut tracks) = (r.clone(), io.tracks_rx);
             tokio::spawn(async move {
-                while let Some(split) = splits.recv().await {
-                    match split {
-                        SplitAudio::Voices(at, voices) => rec.voices(at, &voices),
-                        SplitAudio::Sent(at, voice) => rec.sent(at, &voice),
+                while let Some(track) = tracks.recv().await {
+                    match track {
+                        TrackAudio::Heard(at, voice) => rec.heard(at, &voice),
+                        TrackAudio::Sent(at, voice) => rec.sent(at, &voice),
                     }
                 }
             });
@@ -147,7 +148,7 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, tracer: vesper:
             _ => Audio::Devices(Duplex::start(rates.0, rates.1, input_tx, output_rx)?),
         },
     };
-    Ok(SessionHandle { events: observer.events(), observer, director: io.director, judge_armed, rates, session: Some(session), audio, recorder })
+    Ok(SessionHandle { events, observer, director: io.director, judge_armed, rates, session: Some(session), audio, recorder })
 }
 
 async fn next_event(events: &mut broadcast::Receiver<Stamped>) -> SessionEvent {

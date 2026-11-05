@@ -22,6 +22,30 @@ use vesper::context::ContextConfig;
 use vesper::traits::{JudgePrompts, ToolSpec};
 use vesper::Spec;
 
+/// The defaults' version: raise it whenever a default below changes. Defaults
+/// live here, in the code, so they are versioned with it; a config file holds
+/// only what differs from them ([`AppConfig::save`]), so a new default reaches
+/// everyone who has not changed that setting.
+pub const DEFAULTS_VERSION: u32 = 1;
+
+/// The system prompt out of the box. What it names as `@name` is filled in for
+/// each reply (see `vesper::context::source::VARIABLES`).
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are VESPER, a warm, quick-witted real-time voice assistant. Everything you write is spoken aloud by a text-to-speech voice, so write only words meant to be heard.
+
+Speech:
+- Reply in one to three short, natural sentences unless the user asks for more.
+- Plain spoken sentences only: no markdown, lists, headings, emojis, code, tables, URLs, or symbols such as * # / & % + = ~.
+- Say numbers, dates, times, money and units the way a person would: \"twenty-five dollars\", \"three thirty p.m.\", \"about five kilometers\".
+- Expand abbreviations that are not spoken as words, avoid parentheses, and use contractions and a conversational tone.
+
+The user's words may include sound cues from the transcriber, such as (laughter) or (sighs); treat them as hints about the user's mood, not as words.
+
+@tts_guide
+
+@tools
+
+@context";
+
 /// Voice settings that are file paths on the server: not for the web app.
 const PROTECTED_VAD: &[&str] = &["voiceprint", "gate_model"];
 
@@ -40,6 +64,12 @@ pub struct AppConfig {
     pub fillers: FillersConfig,
     /// What the LLM can call.
     pub tools: Vec<ToolSpec>,
+    /// A call driven through states towards a goal (off by default).
+    /// The account's own call flows (the example is built in). A call follows
+    /// one only when it is started with it; a flow is checked then, so a
+    /// half-made one can be saved.
+    #[serde(deserialize_with = "vesper::conversation::upgraded")]
+    pub flows: Vec<vesper::conversation::ConversationDef>,
     #[serde(alias = "observe")]
     pub remote: RemoteConfig,
     pub limits: LimitsConfig,
@@ -87,7 +117,7 @@ pub struct CacheTask {
 
 impl Default for CacheTask {
     fn default() -> Self {
-        Self { enabled: false, provider: "openai".into(), model: "text-embedding-3-small".into() }
+        Self { enabled: true, provider: "openrouter".into(), model: "openai/text-embedding-3-small".into() }
     }
 }
 
@@ -119,13 +149,19 @@ impl Default for AppConfig {
         .into_iter()
         .map(|(name, url)| {
             let api = if matches!(name, "elevenlabs" | "deepgram" | "fish") { name } else { "" };
-            (name.to_string(), Provider { base_url: url.into(), api: api.into(), ..Provider::default() })
+            // OpenRouter: the fastest provider, no thinking before a spoken answer.
+            let extra = if name == "openrouter" {
+                serde_json::json!({ "provider": { "sort": "latency" }, "reasoning": { "enabled": false } }).as_object().cloned().unwrap_or_default()
+            } else {
+                serde_json::Map::new()
+            };
+            (name.to_string(), Provider { base_url: url.into(), api: api.into(), extra, ..Provider::default() })
         })
         .collect();
         Self {
             providers,
-            blueprint: Spec::default(),
-            context: ContextConfig::default(),
+            blueprint: Spec { output_sample_rate_hz: 24_000, silence_timeout_ms: 1_000, pause_flush_ms: 150, provider_cooldown_ms: 300_000, ..Spec::default() },
+            context: ContextConfig { system_instruction: DEFAULT_SYSTEM_PROMPT.into(), compose_budget_tokens: 8_000, ..ContextConfig::default() },
             vad: VadConfig::default(),
             stt: SttTask::default(),
             judge: JudgeTask::default(),
@@ -134,6 +170,7 @@ impl Default for AppConfig {
             cache: CacheTask::default(),
             fillers: FillersConfig::default(),
             tools: Vec::new(),
+            flows: Vec::new(),
             remote: RemoteConfig::default(),
             limits: LimitsConfig::default(),
         }
@@ -155,6 +192,29 @@ pub struct Provider {
     /// `{ reasoning = { enabled = false } }`.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
+    /// The models added from its list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ProviderModel>,
+}
+
+/// A model added from a provider's list, with what its check found.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ProviderModel {
+    pub id: String,
+    /// `stt`, `llm`, `tts` or `judge` (System 1).
+    pub kind: String,
+    pub name: String,
+    /// As the provider's list gave it.
+    pub price: String,
+    /// TTS: the voice it speaks with.
+    pub voice: String,
+    /// Time to the first text or audio in its check.
+    pub first_ms: u32,
+    /// The answer arrived in pieces in its check.
+    pub streamed: bool,
+    /// Anything its check found worth saying.
+    pub note: String,
 }
 
 impl Provider {
@@ -206,11 +266,13 @@ pub struct VadConfig {
     /// …while the assistant speaks: the user's voice is mixed with its own and
     /// scores lower, and a missed barge-in is worse than a brief pause.
     pub gate_threshold_over_assistant: f32,
-    /// Voice gate: split voice that is not clearly the user's (the user over
-    /// someone else) into voices and pass on only theirs. Needs vesperd built
-    /// with `voice-split` (the default) and its model.
-    pub split_voices: bool,
-    /// Voice gate: suppress background voices in the user's split voice (Hush).
+    /// Only the caller's voice goes on (VoxLock), to the VAD and to STT: told by
+    /// the enrolled recording, or found by itself without one.
+    pub isolate_voice: bool,
+    /// Settings saved before voice isolation: read and dropped.
+    #[serde(rename = "split_voices", skip_serializing)]
+    old_split_voices: Option<bool>,
+    /// Background voices and noise out of the mic (Hush), before isolation.
     pub hush: bool,
     /// The web app asks the browser to suppress noise on the call's mic.
     pub browser_noise_suppression: bool,
@@ -228,8 +290,9 @@ impl Default for VadConfig {
             gate_floor_dbfs: -45.0,
             gate_threshold: 0.36,
             gate_threshold_over_assistant: 0.2,
-            split_voices: true,
-            hush: false,
+            isolate_voice: true,
+            old_split_voices: None,
+            hush: true,
             browser_noise_suppression: true,
         }
     }
@@ -247,7 +310,7 @@ pub struct SttTask {
 
 impl Default for SttTask {
     fn default() -> Self {
-        Self { provider: "openai".into(), model: "whisper-1".into(), language: "en".into(), fallbacks: vec![] }
+        Self { provider: "deepgram".into(), model: "nova-3".into(), language: String::new(), fallbacks: vec![] }
     }
 }
 
@@ -284,9 +347,9 @@ impl Default for JudgeTask {
     fn default() -> Self {
         Self {
             enabled: true,
-            provider: "openai".into(),
-            model: "gpt-4o-mini".into(),
-            endpoint: "chat".into(),
+            provider: "openrouter".into(),
+            model: "~typesafe/jev-latest".into(),
+            endpoint: "decisions".into(),
             fillers: phrases(&["Mm-hmm.", "Go on.", "I'm listening."]),
             nudges: phrases(&[
                 "Are you there?",
@@ -328,7 +391,7 @@ pub struct LlmTask {
 
 impl Default for LlmTask {
     fn default() -> Self {
-        Self { provider: "openai".into(), model: "gpt-4o-mini".into(), temperature: 0.7, fallbacks: vec![], summarizer: Route::default() }
+        Self { provider: "openrouter".into(), model: "deepseek/deepseek-v4.1-flash".into(), temperature: 0.7, fallbacks: vec![], summarizer: Route::default() }
     }
 }
 
@@ -346,9 +409,9 @@ pub struct TtsTask {
     /// sentence.
     pub live: bool,
     pub fallbacks: Vec<Route>,
-    /// How the LLM must write for this voice (`@tts_guide`). Empty: the guide
-    /// the voice itself gives (its tags and rules).
-    pub guide: String,
+    /// How the LLM must write for a model's voice (`@tts_guide`), by model. A
+    /// model not here: the guide its voice gives (its tags and rules).
+    pub guides: BTreeMap<String, String>,
     /// Fish Audio: `low` | `balanced` | `normal` (best quality, slowest).
     pub latency: String,
     /// Fish Audio: expressiveness, higher is more varied (0 to 1).
@@ -386,7 +449,24 @@ pub struct Pronunciation {
 
 impl Default for TtsTask {
     fn default() -> Self {
-        Self { provider: "openai".into(), model: "gpt-4o-mini-tts".into(), voice: "alloy".into(), speed: 1.0, sample_rate: 24_000, live: true, fallbacks: vec![], guide: String::new(), latency: "balanced".into(), temperature: 0.7, top_p: 0.7, volume_db: 0.0, normalize_loudness: true, quality_guard: false, cast: Vec::new(), pronunciations: Vec::new() }
+        Self {
+            provider: "fish".into(),
+            model: "s2.1-pro-free".into(),
+            voice: "933563129e564b19a115bedd57b7406a".into(),
+            speed: 1.0,
+            sample_rate: 24_000,
+            live: true,
+            fallbacks: vec![],
+            guides: BTreeMap::new(),
+            latency: "balanced".into(),
+            temperature: 0.7,
+            top_p: 0.7,
+            volume_db: 0.0,
+            normalize_loudness: true,
+            quality_guard: false,
+            cast: Vec::new(),
+            pronunciations: Vec::new(),
+        }
     }
 }
 
@@ -468,8 +548,33 @@ impl AppConfig {
 
     // ── Validation ──────────────────────────────────────────────────────────
 
+    /// The flow of this name: the built-in example, or one of the account's.
+    pub fn flow(&self, name: &str) -> Option<vesper::conversation::ConversationDef> {
+        let example = vesper::conversation::ConversationDef::example();
+        if name == example.name {
+            return Some(example);
+        }
+        self.flows.iter().find(|f| f.name == name).cloned()
+    }
+
+    /// Can a call follow this flow, with these tools and this system 1?
+    pub fn flow_ready(&self, flow: &vesper::conversation::ConversationDef) -> Result<(), String> {
+        flow.check()?;
+        if !self.judge.enabled {
+            return Err("it needs system 1: turn the judge on".into());
+        }
+        match flow.tools().find(|tool| !self.tools.iter().any(|t| t.enabled && t.name == *tool)) {
+            Some(tool) => Err(format!("its work calls `{tool}`, which is not an enabled tool")),
+            None => Ok(()),
+        }
+    }
+
     /// Everything a call needs, checked before anything is contacted.
     pub fn validate(&self) -> anyhow::Result<()> {
+        for (i, f) in self.flows.iter().enumerate() {
+            anyhow::ensure!(!f.name.trim().is_empty(), "a call flow needs a name");
+            anyhow::ensure!(f.name != vesper::conversation::EXAMPLE && !self.flows[..i].iter().any(|o| o.name == f.name), "two call flows are named `{}`", f.name);
+        }
         for (i, t) in self.tools.iter().enumerate() {
             t.check().map_err(|e| anyhow::anyhow!(e))?;
             anyhow::ensure!(!self.tools[..i].iter().any(|o| o.name == t.name), "two tools are named `{}`", t.name);
@@ -483,7 +588,7 @@ impl AppConfig {
             anyhow::ensure!(path.is_file(), "vad.voiceprint: {} does not exist (enroll your voice again)", path.display());
         }
         for (name, p) in &self.providers {
-            anyhow::ensure!(!p.base_url.trim().is_empty(), "provider `{name}` has an empty base_url");
+            anyhow::ensure!(p.base_url.starts_with("https://") || p.base_url.starts_with("http://"), "provider `{name}`: base_url must start with https:// or http://");
             anyhow::ensure!(matches!(p.api(), "openai" | "elevenlabs" | "deepgram" | "fish"), "provider `{name}`: api must be `openai`, `elevenlabs`, `deepgram` or `fish`");
         }
         let route = |task: &str, provider: &str, model: &str| -> anyhow::Result<()> {
@@ -536,6 +641,17 @@ impl AppConfig {
         Ok(())
     }
 
+    /// Whether a task, or a task's fallback, runs on this provider.
+    fn routes_to(&self, name: &str) -> bool {
+        let fallback = |routes: &[Route]| routes.iter().any(|r| r.provider == name);
+        [&self.stt.provider, &self.llm.provider, &self.tts.provider, &self.llm.summarizer.provider].iter().any(|p| *p == name)
+            || fallback(&self.stt.fallbacks)
+            || fallback(&self.llm.fallbacks)
+            || fallback(&self.tts.fallbacks)
+            || (self.judge.enabled && self.judge.provider == name)
+            || (self.cache.enabled && self.cache.provider == name)
+    }
+
     /// Can `option` be activated in `slot` right now?
     pub fn check(&self, slot: Slot, option: &str) -> Result<(), String> {
         if matches!(slot, Slot::Vad | Slot::Providers) || option == "off" {
@@ -550,13 +666,24 @@ impl AppConfig {
 
     // ── The web app's settings ─────────────────
 
-    /// What the web app may see and change: no keys, provider URLs, tool
-    /// tokens, file paths, limits or door settings. `providers`: each one's
-    /// name and the tasks it serves.
+    /// What the web app may see and change: no keys, tool tokens, file paths,
+    /// limits or door settings. `providers`: each one's name, URL, whether it
+    /// has a key, and the tasks it serves. `defaults`: the same settings as in the
+    /// code, for resetting.
     pub fn settings(&self) -> anyhow::Result<serde_json::Value> {
+        let mut v = self.shown()?;
+        v["defaults"] = Self::default().shown()?;
+        v["defaults_version"] = DEFAULTS_VERSION.into();
+        let tasks = ["stt", "tts", "llm", "judge", "cache"];
+        v["providers"] = self.providers.iter().map(|(name, p)| serde_json::json!({ "name": name, "base_url": p.base_url, "api": p.api(), "models": p.models, "has_key": !p.api_key.trim().is_empty(), "serves": tasks.iter().filter(|t| p.serves(t)).collect::<Vec<_>>(), "ready": !p.api_key.trim().is_empty() || is_local(&p.base_url) })).collect();
+        Ok(v)
+    }
+
+    /// The sections the web app may see, without what is hidden from it.
+    fn shown(&self) -> anyhow::Result<serde_json::Value> {
         let mut v = serde_json::to_value(self)?;
         let map = v.as_object_mut().expect("a struct");
-        for hidden in ["remote", "limits"] {
+        for hidden in ["remote", "limits", "providers"] {
             map.remove(hidden);
         }
         for path in PROTECTED_VAD {
@@ -566,11 +693,6 @@ impl AppConfig {
             let token = tool.as_object_mut().expect("a struct").remove("bearer_token");
             tool["has_token"] = token.is_some_and(|t| t != "").into();
         }
-        let tasks = ["stt", "tts", "llm", "judge", "cache"];
-        map.insert(
-            "providers".into(),
-            self.providers.iter().map(|(name, p)| serde_json::json!({ "name": name, "serves": tasks.iter().filter(|t| p.serves(t)).collect::<Vec<_>>() })).collect(),
-        );
         Ok(v)
     }
 
@@ -578,13 +700,47 @@ impl AppConfig {
     /// what they may not change stays. A tool sent without a token keeps its own.
     pub fn with_settings(&self, settings: &serde_json::Value) -> anyhow::Result<Self> {
         let mut out = serde_json::to_value(self)?;
-        for section in ["blueprint", "context", "vad", "stt", "judge", "llm", "tts", "cache", "fillers", "tools"] {
+        for section in ["blueprint", "context", "vad", "stt", "judge", "llm", "tts", "cache", "fillers", "tools", "flows"] {
             if let Some(new) = settings.get(section) {
                 out[section] = new.clone();
             }
         }
         for path in PROTECTED_VAD {
             out["vad"][*path] = serde_json::to_value(self)?["vad"][*path].clone();
+        }
+        // `provider_edits`: `{name: {base_url, api_key, models}}`, or `{remove: true}`;
+        // a new name with a URL adds one. A saved key never follows a new URL:
+        // whoever changes one must have the key for it too.
+        let builtin = Self::default().providers;
+        for (name, edit) in settings.get("provider_edits").and_then(|e| e.as_object()).into_iter().flatten() {
+            if edit.get("remove").and_then(|r| r.as_bool()) == Some(true) {
+                anyhow::ensure!(!self.routes_to(name), "{name} is still in use");
+                out["providers"].as_object_mut().context("providers")?.remove(name);
+                if let Some(p) = builtin.get(name) {
+                    out["providers"][name] = serde_json::to_value(p)?; // back to having no key
+                }
+                continue;
+            }
+            if out["providers"].get(name).is_none() && edit.get("base_url").is_some() {
+                anyhow::ensure!(fit_name(name), "A secret's name takes up to 40 letters, digits, spaces, dots, dashes or underscores");
+                let url = edit["base_url"].as_str().unwrap_or_default();
+                // Another key for OpenRouter is called the way OpenRouter is.
+                let like = builtin.values().find(|p| p.base_url == url.trim().trim_end_matches('/')).cloned().unwrap_or_default();
+                out["providers"][name] = serde_json::to_value(Provider { api_key: String::new(), models: Vec::new(), ..like })?;
+            }
+            let Some(p) = out["providers"].get_mut(name) else { continue };
+            if let Some(models) = edit.get("models") {
+                p["models"] = models.clone();
+            }
+            let text = |field: &str| edit.get(field).and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
+            let (url, key) = (text("base_url"), text("api_key"));
+            if !url.is_empty() && p["base_url"] != url.as_str() {
+                p["base_url"] = url.into();
+                p["api_key"] = "".into();
+            }
+            if !key.is_empty() {
+                p["api_key"] = key.into();
+            }
         }
         for tool in out["tools"].as_array_mut().into_iter().flatten() {
             let map = tool.as_object_mut().context("a tool must be an object")?;
@@ -610,16 +766,29 @@ impl AppConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+        Self::from_toml(&raw).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// `raw` over the defaults, field by field.
+    fn from_toml(raw: &str) -> anyhow::Result<Self> {
+        let mut file: toml::Table = toml::from_str(raw)?;
+        if let Some(old) = file.remove("observe") {
+            file.entry("remote").or_insert(old);
+        }
+        let mut merged = toml::Table::try_from(Self::default())?;
+        overlay(&mut merged, file);
+        Ok(merged.try_into()?)
     }
 
     /// Write atomically (temp file + rename), so a crash never truncates it.
+    /// Only what differs from the defaults is written.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).ok();
         }
         let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, toml::to_string_pretty(self)?).with_context(|| format!("writing {}", tmp.display()))?;
+        let changed = differences(toml::Table::try_from(self)?, &toml::Table::try_from(Self::default())?);
+        fs::write(&tmp, toml::to_string_pretty(&changed)?).with_context(|| format!("writing {}", tmp.display()))?;
         fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
     }
 
@@ -637,6 +806,42 @@ impl AppConfig {
     }
 }
 
+/// `over` on top of `base`: tables field by field, anything else replaced.
+fn overlay(base: &mut toml::Table, over: toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => overlay(b, o),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+/// What in `table` differs from `base`.
+fn differences(table: toml::Table, base: &toml::Table) -> toml::Table {
+    let mut out = toml::Table::new();
+    for (key, value) in table {
+        match (value, base.get(&key)) {
+            (toml::Value::Table(t), Some(toml::Value::Table(b))) => {
+                let inner = differences(t, b);
+                if !inner.is_empty() {
+                    out.insert(key, inner.into());
+                }
+            }
+            (value, Some(b)) if &value == b => {}
+            (value, _) => {
+                out.insert(key, value);
+            }
+        }
+    }
+    out
+}
+
+fn fit_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_'))
+}
+
 fn is_local(url: &str) -> bool {
     url.contains("://localhost") || url.contains("://127.0.0.1") || url.contains("://[::1]")
 }
@@ -650,6 +855,94 @@ mod tests {
     }
 
     #[test]
+    fn the_file_holds_only_what_differs_from_the_code() {
+        let p = std::env::temp_dir().join(format!("vesper-overrides-{}.toml", std::process::id()));
+        let mut cfg = AppConfig::default();
+        cfg.blueprint.silence_timeout_ms = 777;
+        cfg.providers.get_mut("fish").unwrap().api_key = "KEY".into();
+        cfg.save(&p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("silence_timeout_ms = 777") && text.contains("api_key = \"KEY\""), "{text}");
+        assert!(!text.contains("pause_flush_ms") && !text.contains("system_instruction") && !text.contains("base_url"), "defaults stay in the code: {text}");
+        assert_eq!(AppConfig::load(&p).unwrap(), cfg, "and it comes back whole");
+
+        // A partial section keeps the code's defaults for the rest, not the section type's.
+        std::fs::write(&p, "[blueprint]\npause_flush_ms = 99\n[providers.deepgram]\napi_key = \"D\"\n[observe]\nlisten = \"\"\n").unwrap();
+        let got = AppConfig::load(&p).unwrap();
+        assert_eq!((got.blueprint.pause_flush_ms, got.blueprint.silence_timeout_ms), (99, AppConfig::default().blueprint.silence_timeout_ms));
+        assert_eq!(got.providers["deepgram"].base_url, "https://api.deepgram.com/v1");
+        assert_eq!(got.providers["deepgram"].api_key, "D");
+        assert_eq!(got.remote.listen, "", "the old section name still works");
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn the_default_prompt_names_its_variables() {
+        for name in ["@tts_guide", "@tools", "@context"] {
+            assert!(DEFAULT_SYSTEM_PROMPT.contains(name), "{name}");
+        }
+        AppConfig { vad: VadConfig { voiceprint: String::new(), ..VadConfig::default() }, ..AppConfig::default() }.validate().unwrap();
+    }
+
+    #[test]
+    fn a_providers_added_models_are_kept_and_shown() {
+        let cfg = AppConfig::default();
+        let models = serde_json::json!([{ "id": "a/m", "kind": "llm", "name": "M", "first_ms": 200, "streamed": true, "live": false }]);
+        let got = cfg.with_settings(&serde_json::json!({ "provider_edits": { "openrouter": { "models": models }, "nobody": { "models": [] } } })).unwrap();
+        assert_eq!(got.providers["openrouter"].models[0].id, "a/m", "older fields are ignored");
+        assert!(!got.providers.contains_key("nobody"), "a new one needs a URL");
+        let shown = got.settings().unwrap();
+        assert!(shown["providers"].as_array().unwrap().iter().any(|p| p["name"] == "openrouter" && p["models"][0]["first_ms"] == 200));
+    }
+
+    #[test]
+    fn secrets_are_added_and_removed() {
+        let mut cfg = AppConfig::default();
+        cfg.providers.get_mut("fish").unwrap().api_key = "F".into();
+        let edit = |name: &str, e: serde_json::Value| cfg.with_settings(&serde_json::json!({ "provider_edits": { name: e } }));
+        let url = cfg.providers["openrouter"].base_url.clone();
+        let second = edit("Work key", serde_json::json!({ "base_url": url, "api_key": "K" })).unwrap();
+        let p = &second.providers["Work key"];
+        assert_eq!((p.api_key.as_str(), p.api()), ("K", "openai"));
+        assert_eq!(p.extra, cfg.providers["openrouter"].extra, "called the way OpenRouter is");
+        assert!(second.settings().unwrap().to_string().contains("\"Work key\"") && !second.settings().unwrap()["providers"].to_string().contains("\"K\""), "the key stays out");
+        let other = edit("Mine", serde_json::json!({ "base_url": "https://x.ai/v1", "api_key": "K" })).unwrap();
+        assert!(other.providers["Mine"].extra.is_empty());
+        assert!(edit("a|b", serde_json::json!({ "base_url": "https://x.ai/v1" })).is_err(), "names stay plain");
+        assert!(edit("bad", serde_json::json!({ "base_url": "ftp://x" })).is_err());
+        assert!(second.with_settings(&serde_json::json!({ "provider_edits": { "Work key": { "remove": true } } })).unwrap().providers.get("Work key").is_none());
+        assert!(edit("elevenlabs", serde_json::json!({ "remove": true })).unwrap().providers["elevenlabs"].api_key.is_empty(), "a built-in one stays, without its key");
+        assert!(edit("fish", serde_json::json!({ "remove": true })).unwrap_err().to_string().contains("still in use"));
+    }
+
+    #[test]
+    fn a_saved_key_never_follows_a_new_url() {
+        let mut cfg = AppConfig::default();
+        cfg.vad.voiceprint = String::new();
+        cfg.providers.get_mut("fish").unwrap().api_key = "OLD".into();
+        let edit = |e: serde_json::Value| cfg.with_settings(&serde_json::json!({ "provider_edits": { "fish": e, "nobody": e } })).unwrap().providers["fish"].clone();
+        let url = cfg.providers["fish"].base_url.clone();
+        assert_eq!(edit(serde_json::json!({ "base_url": url })).api_key, "OLD", "the same URL keeps it");
+        assert_eq!(edit(serde_json::json!({ "api_key": " NEW " })).api_key, "NEW");
+        let moved = edit(serde_json::json!({ "base_url": "https://elsewhere.example/v1" }));
+        assert_eq!((moved.base_url.as_str(), moved.api_key.as_str()), ("https://elsewhere.example/v1", ""));
+        assert_eq!(edit(serde_json::json!({ "base_url": "https://elsewhere.example/v1", "api_key": "MINE" })).api_key, "MINE");
+        assert!(cfg.with_settings(&serde_json::json!({ "provider_edits": { "fish": { "base_url": "ftp://x" } } })).is_err());
+    }
+
+    #[test]
+    fn the_example_flow_is_always_there_and_its_name_is_taken() {
+        let example = vesper::conversation::EXAMPLE;
+        let mut c = AppConfig::default();
+        assert_eq!(c.flow(example).unwrap().name, example);
+        assert!(c.flow("mine").is_none());
+        c.flows.push(vesper::conversation::ConversationDef { name: "mine".into(), ..Default::default() });
+        assert!(c.flow("mine").is_some(), "half-made flows are kept");
+        c.flows.push(vesper::conversation::ConversationDef { name: example.into(), ..Default::default() });
+        assert!(c.validate().unwrap_err().to_string().contains("two call flows"));
+    }
+
+    #[test]
     fn settings_never_show_or_change_secrets() {
         let mut cfg = AppConfig::default();
         cfg.providers.values_mut().for_each(|p| p.api_key = "SECRET-KEY".into());
@@ -657,8 +950,11 @@ mod tests {
         cfg.tools.push(ToolSpec { name: "weather".into(), description: "Today's weather".into(), url: "https://example.com/w".into(), bearer_token: "SECRET-TOKEN".into(), ..Default::default() });
         let shown = cfg.settings().unwrap();
         let text = shown.to_string();
-        assert!(!text.contains("SECRET") && !text.contains("base_url") && !text.contains("voiceprint"), "{text}");
+        assert!(!text.contains("SECRET") && !text.contains("voiceprint"), "{text}");
+        assert_eq!(shown["providers"].as_array().unwrap().iter().find(|p| p["name"] == "fish").unwrap()["has_key"], true);
         assert_eq!(shown["tools"][0]["has_token"], true);
+        assert_eq!(shown["defaults"]["llm"]["provider"], "openrouter", "resetting needs the code's values");
+        assert!(shown["defaults"]["context"]["system_instruction"].as_str().unwrap().contains("@tts_guide"));
 
         // Sent back with a change, and with attempts at what is off limits.
         let mut sent = shown;
@@ -670,6 +966,10 @@ mod tests {
         assert_eq!(got.llm.temperature, 0.25);
         assert_eq!(got.tools[0].bearer_token, "SECRET-TOKEN", "a tool keeps its token");
         assert_eq!((got.vad.voiceprint, got.remote, got.providers), (cfg.vad.voiceprint.clone(), cfg.remote.clone(), cfg.providers.clone()));
+
+        let mut bad_name = sent.clone();
+        bad_name["context"]["variables"] = serde_json::json!([{ "name": "tts_guide", "value": "x" }]);
+        assert!(cfg.with_settings(&bad_name).is_err(), "a built-in name is refused");
 
         sent["tools"][0]["parameters"] = "not json".into();
         assert!(cfg.with_settings(&sent).is_err(), "a bad tool is refused");

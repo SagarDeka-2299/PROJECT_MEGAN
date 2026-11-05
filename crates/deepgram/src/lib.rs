@@ -11,6 +11,11 @@
 //! utterance is never lost; the connection is re-established in the
 //! background. Errors follow the other backends: network, 408/429/5xx are
 //! transient.
+//!
+//! Flux (`flux-…`) streams on `/v2/listen`. VESPER decides when a turn ends, so
+//! Flux's own detection is off and `ForceEndTurn` takes the place of `Finalize`.
+//! It has no pre-recorded API (the fallback is [`FLUX_FALLBACK`]) and refuses
+//! `KeepAlive`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -30,6 +35,11 @@ use vesper_http::{Http, Session};
 use vesper::traits::SpeechDecoder;
 
 pub const BASE_URL: &str = "https://api.deepgram.com/v1";
+const FLUX_FALLBACK: &str = "nova-3";
+
+/// How long a Finalize may take before the pre-recorded API hears the segment
+/// instead: Deepgram sometimes never answers one, and the turn would wait forever.
+const FINALIZE_WITHIN: Duration = Duration::from_secs(2);
 
 /// Deepgram closes an idle stream after ~10 s without audio or a KeepAlive.
 const KEEPALIVE: Duration = Duration::from_secs(4);
@@ -78,6 +88,8 @@ enum Cmd {
     /// Send Finalize; the finals up to it (and every raw message received for
     /// them) go to `Some(reply)`, or are dropped.
     Finalize(Option<oneshot::Sender<(String, Vec<String>)>>),
+    /// A Finalize went unanswered: stop waiting for it, and for any before it.
+    Forget,
 }
 
 impl DeepgramStt {
@@ -90,20 +102,22 @@ impl DeepgramStt {
         let base = if base_url.trim().is_empty() { BASE_URL } else { base_url.trim_end_matches('/') };
         let (model, language) = (model.trim(), language.trim());
         let lang = if language.is_empty() { "detect_language=true".to_string() } else { format!("language={language}") };
-        let batch_url = format!("{base}/listen?model={model}&{lang}&smart_format=true");
-        let live_url = {
+        let flux = model.starts_with("flux");
+        let batch_url = format!("{base}/listen?model={}&{lang}&smart_format=true", if flux { FLUX_FALLBACK } else { model });
+        let socket = base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
+        let live_url = if flux {
+            let hint = if language.is_empty() || !model.ends_with("multi") { String::new() } else { format!("&language_hint={language}") };
+            format!("{}/listen?model={model}{hint}&eot_threshold=1.0&eot_timeout_ms=60000&encoding=linear16&sample_rate={sample_rate}", socket.replacen("/v1", "/v2", 1))
+        } else {
             let lang = if language.is_empty() { "language=multi".to_string() } else { format!("language={language}") };
-            format!(
-                "{}/listen?model={model}&{lang}&smart_format=true&interim_results=true&encoding=linear16&sample_rate={sample_rate}&channels=1",
-                base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1)
-            )
+            format!("{socket}/listen?model={model}&{lang}&smart_format=true&interim_results=true&encoding=linear16&sample_rate={sample_rate}&channels=1")
         };
         let live = tokio::runtime::Handle::try_current().ok().map(|rt| {
             let url = live_url.clone();
             let (cmd, rx) = mpsc::unbounded_channel();
             let (conn, attempt) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(1)));
             let (heard, hearing) = watch::channel(String::new());
-            rt.spawn(live_task(url, api_key.trim().to_string(), rx, conn.clone(), attempt.clone(), heard));
+            rt.spawn(live_task(flux, url, api_key.trim().to_string(), rx, conn.clone(), attempt.clone(), heard));
             Live { cmd, conn, attempt, seg_conn: AtomicU64::new(0), finalizing: tokio::sync::Mutex::new(()), fed: Default::default(), hearing }
         });
         Ok(Self { base: base.to_string(), model: model.to_string(), batch_url, live_url, api_key: api_key.trim().into(), sample_rate, live, http })
@@ -151,9 +165,14 @@ impl DeepgramStt {
         let session = self.session(std::mem::take(&mut *live.fed.lock().unwrap_or_else(|p| p.into_inner())));
         let (tx, rx) = oneshot::channel();
         live.cmd.send(Cmd::Finalize(Some(tx))).ok()?;
-        // No deadline: the finals come, or the stream breaks (and drops `tx`).
-        match rx.await {
-            Ok((text, raw)) => {
+        match tokio::time::timeout(FINALIZE_WITHIN, rx).await {
+            Err(_) => {
+                warn!(target: "deepgram", "no answer to a Finalize — using the pre-recorded API");
+                let _ = live.cmd.send(Cmd::Forget);
+                session.finish(Err(&anyhow::anyhow!("no answer to a Finalize")));
+                None
+            }
+            Ok(Ok((text, raw))) => {
                 let mut session = session;
                 for msg in &raw {
                     session.message(msg.as_bytes());
@@ -161,7 +180,7 @@ impl DeepgramStt {
                 session.finish(Ok(text.as_bytes()));
                 Some(text)
             }
-            _ => {
+            Ok(Err(_)) => {
                 warn!(target: "deepgram", "live stream broke before it finalized — using the pre-recorded API");
                 session.finish(Err(&anyhow::anyhow!("live stream broke before it finalized")));
                 None
@@ -221,7 +240,7 @@ impl SpeechDecoder for DeepgramStt {
 
 /// Own the live socket for the call: connect (and reconnect), stream audio,
 /// finalize on request, keep it alive. Ends when the backend is dropped.
-async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd>, conn: Arc<AtomicU64>, attempt: Arc<AtomicU64>, heard: watch::Sender<String>) {
+async fn live_task(flux: bool, url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd>, conn: Arc<AtomicU64>, attempt: Arc<AtomicU64>, heard: watch::Sender<String>) {
     let mut first = true;
     loop {
         // Commands queue in the channel while this connects.
@@ -257,7 +276,12 @@ async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd
                     Some(Cmd::Finalize(reply)) => {
                         tracing::debug!(target: "deepgram", discard = reply.is_none(), pending = waiting.len(), "→ Finalize");
                         waiting.push_back(reply);
-                        if tx.send(Message::text(r#"{"type":"Finalize"}"#)).await.is_err() { break false }
+                        if tx.send(Message::text(if flux { r#"{"type":"ForceEndTurn"}"# } else { r#"{"type":"Finalize"}"# })).await.is_err() { break false }
+                    }
+                    Some(Cmd::Forget) => {
+                        waiting.clear();
+                        finals.clear();
+                        raw.clear();
                     }
                     None => {
                         let _ = tx.send(Message::text(r#"{"type":"CloseStream"}"#)).await;
@@ -267,6 +291,30 @@ async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd
                 msg = incoming.next() => match msg {
                     Some(Ok(Message::Text(t))) => {
                         raw.push(t.to_string());
+                        if flux {
+                            let show = |finals: &[String], words: &str| {
+                                let shown = finals.iter().map(String::as_str).chain([words]).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+                                heard.send_if_modified(|h| (*h != shown).then(|| *h = shown).is_some());
+                            };
+                            match flux_said(&t) {
+                                FluxSaid::Hearing(words) => show(&finals, &words),
+                                FluxSaid::TurnEnded { words, forced } => {
+                                    if !words.is_empty() {
+                                        finals.push(words);
+                                    }
+                                    show(&finals, "");
+                                    if forced {
+                                        answer(&mut finals, &mut raw, &mut waiting, &heard);
+                                    }
+                                }
+                                // Flux had not started a turn yet (a short word): nothing to answer with,
+                                // so the pre-recorded API hears it.
+                                FluxSaid::NoTurn if finals.is_empty() => drop(waiting.pop_front()),
+                                FluxSaid::NoTurn => answer(&mut finals, &mut raw, &mut waiting, &heard),
+                                FluxSaid::Other => {}
+                            }
+                            continue;
+                        }
                         let Ok(r) = serde_json::from_str::<LiveResult>(&t) else { continue };
                         let words = r.channel.and_then(|c| c.alternatives.into_iter().next()).map(|a| a.transcript.trim().to_string()).unwrap_or_default();
                         if r.is_final && !words.is_empty() {
@@ -277,17 +325,7 @@ async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd
                         let shown = finals.iter().map(String::as_str).chain([interim]).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
                         heard.send_if_modified(|h| (*h != shown).then(|| *h = shown).is_some());
                         if r.from_finalize {
-                            heard.send_if_modified(|h| !std::mem::take(h).is_empty());
-                            let text = std::mem::take(&mut finals).join(" ");
-                            tracing::debug!(target: "deepgram", %text, pending = waiting.len(), "← finalized");
-                            let messages = std::mem::take(&mut raw);
-                            match waiting.pop_front() {
-                                Some(Some(reply)) => {
-                                    let _ = reply.send((text, messages));
-                                }
-                                Some(None) => {}
-                                None => warn!(target: "deepgram", %text, "a Finalize answer nobody asked for"),
-                            }
+                            answer(&mut finals, &mut raw, &mut waiting, &heard);
                         }
                     }
                     Some(Ok(_)) => {}
@@ -297,7 +335,7 @@ async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd
                     }
                     None => break false,
                 },
-                _ = keepalive.tick() => if tx.send(Message::text(r#"{"type":"KeepAlive"}"#)).await.is_err() { break false },
+                _ = keepalive.tick(), if !flux => if tx.send(Message::text(r#"{"type":"KeepAlive"}"#)).await.is_err() { break false },
             }
         };
         conn.store(0, Ordering::Relaxed); // pending finalizes fall back to the pre-recorded API
@@ -305,6 +343,58 @@ async fn live_task(url: String, key: String, mut rx: mpsc::UnboundedReceiver<Cmd
         if closed {
             return;
         }
+    }
+}
+
+/// The finals so far go to whoever waits for the oldest finalize.
+fn answer(finals: &mut Vec<String>, raw: &mut Vec<String>, waiting: &mut std::collections::VecDeque<Option<oneshot::Sender<(String, Vec<String>)>>>, heard: &watch::Sender<String>) {
+    heard.send_if_modified(|h| !std::mem::take(h).is_empty());
+    let text = std::mem::take(finals).join(" ");
+    tracing::debug!(target: "deepgram", %text, pending = waiting.len(), "← finalized");
+    let messages = std::mem::take(raw);
+    match waiting.pop_front() {
+        Some(Some(reply)) => {
+            let _ = reply.send((text, messages));
+        }
+        Some(None) => {}
+        None => warn!(target: "deepgram", %text, "a Finalize answer nobody asked for"),
+    }
+}
+
+/// What a Flux message means here.
+#[derive(Debug, PartialEq)]
+enum FluxSaid {
+    Hearing(String),
+    /// `forced`: the answer to `ForceEndTurn`.
+    TurnEnded { words: String, forced: bool },
+    /// `ForceEndTurn` with no turn in progress.
+    NoTurn,
+    Other,
+}
+
+fn flux_said(message: &str) -> FluxSaid {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Message {
+        #[serde(rename = "type")]
+        kind: String,
+        event: String,
+        transcript: String,
+        trigger: String,
+        code: String,
+        description: String,
+    }
+    let m: Message = serde_json::from_str(message).unwrap_or_default();
+    let words = m.transcript.trim().to_string();
+    match (m.kind.as_str(), m.event.as_str()) {
+        ("TurnInfo", "EndOfTurn") => FluxSaid::TurnEnded { words, forced: m.trigger == "manual" },
+        ("TurnInfo", _) => FluxSaid::Hearing(words),
+        ("Warning", _) if m.code == "FORCE_END_TURN_NO_ACTIVE_TURN" => FluxSaid::NoTurn,
+        ("Error", _) => {
+            warn!(target: "deepgram", code = %m.code, "Flux: {}", m.description);
+            FluxSaid::Other
+        }
+        _ => FluxSaid::Other,
     }
 }
 
@@ -366,6 +456,25 @@ fn transcript(r: Response) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A stream that stays open and never answers: the segment goes on to the
+    /// pre-recorded API (here, silence: nothing to send) instead of waiting forever.
+    #[tokio::test]
+    async fn an_unanswered_finalize_does_not_hang_the_turn() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (socket, _) = server.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while ws.next().await.is_some() {}
+        });
+        let stt = DeepgramStt::new(&url, "key", "nova-3", "", 16_000, Http::new(vesper::trace::Tracer::off()).unwrap()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await; // connected
+        let pcm = vec![0.0; 1_600];
+        stt.feed(&pcm);
+        let said = tokio::time::timeout(FINALIZE_WITHIN + Duration::from_secs(1), stt.transcribe(&pcm)).await;
+        assert!(matches!(said, Ok(Ok(None))), "{said:?}");
+    }
+
     #[test]
     fn the_first_alternative_is_the_transcript() {
         let r: Response = serde_json::from_str(r#"{"metadata":{},"results":{"channels":[{"alternatives":[{"transcript":" Hey. Tell me a fact. ","confidence":0.99}]}]}}"#).unwrap();
@@ -380,5 +489,28 @@ mod tests {
         assert!(r.is_final && r.from_finalize);
         let r: LiveResult = serde_json::from_str(r#"{"type":"Metadata","request_id":"x"}"#).unwrap();
         assert!(!r.is_final && r.channel.is_none());
+    }
+}
+
+#[cfg(test)]
+mod flux_tests {
+    use super::*;
+
+    #[test]
+    fn flux_streams_on_v2_and_falls_back_to_nova() {
+        let f = DeepgramStt::new("", "k", "flux-general-multi", "hi", 16000, Http::untraced().unwrap()).unwrap();
+        assert!(f.live_url.starts_with("wss://api.deepgram.com/v2/listen?model=flux-general-multi&language_hint=hi&eot_threshold=1.0"), "{}", f.live_url);
+        assert!(f.batch_url.contains("/v1/listen?model=nova-3"), "{}", f.batch_url);
+        let n = DeepgramStt::new("", "k", "nova-3", "", 16000, Http::untraced().unwrap()).unwrap();
+        assert!(n.live_url.starts_with("wss://api.deepgram.com/v1/listen?model=nova-3&language=multi"), "{}", n.live_url);
+    }
+
+    #[test]
+    fn flux_messages_are_understood() {
+        assert_eq!(flux_said(r#"{"type":"TurnInfo","event":"Update","transcript":" hello "}"#), FluxSaid::Hearing("hello".into()));
+        assert_eq!(flux_said(r#"{"type":"TurnInfo","event":"EndOfTurn","transcript":"hi","trigger":"manual"}"#), FluxSaid::TurnEnded { words: "hi".into(), forced: true });
+        assert_eq!(flux_said(r#"{"type":"TurnInfo","event":"EndOfTurn","transcript":"hi","trigger":"timeout"}"#), FluxSaid::TurnEnded { words: "hi".into(), forced: false });
+        assert_eq!(flux_said(r#"{"type":"Warning","code":"FORCE_END_TURN_NO_ACTIVE_TURN"}"#), FluxSaid::NoTurn);
+        assert_eq!(flux_said(r#"{"type":"Connected"}"#), FluxSaid::Other);
     }
 }

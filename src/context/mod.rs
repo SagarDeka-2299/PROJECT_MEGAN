@@ -22,7 +22,7 @@ pub mod semantic;
 pub mod source;
 pub mod summary;
 
-pub use config::ContextConfig;
+pub use config::{ContextConfig, PromptVariable};
 pub use engine::{ContextEngine, TurnRecord};
 pub use semantic::{Hit, SemanticCache};
 pub use source::{ContextSource, ContextView};

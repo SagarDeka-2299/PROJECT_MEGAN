@@ -112,12 +112,15 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
     // (the STT may simply keep mishearing them).
     let mut asked_again = false;
     let pending = || io.slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    // A conversation state needs every answer judged, however short ("Yes.").
+    let judged_at = if context.conversation().is_some() { 0 } else { spec.judge_min_chars };
     let judge_now = |judging: &mut JoinSet<_>, query: String| {
         ctx.events.emit(SessionEvent::TurnJudging);
         let (judge, context) = (judge.clone(), context.clone());
         judging.spawn(async move {
             let history = context.history().await;
-            let verdict = judge.judge(&history, &query).await;
+            let questions = context.conversation().map(|c| c.questions()).unwrap_or_default();
+            let verdict = judge.judge(&history, &query, &questions).await;
             (query, verdict)
         });
     };
@@ -168,13 +171,16 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
                         // false start's query came back): judged again if the silence
                         // timer has already run out for it (else at its end).
                         if judging.is_empty() && ended {
-                            if let Some(q) = pending().filter(|q| q.chars().count() >= spec.judge_min_chars) {
+                            if let Some(q) = pending().filter(|q| q.chars().count() >= judged_at) {
                                 judge_now(&mut judging, q);
                             }
                         }
                         continue;
                     }
                     ctx.events.emit(SessionEvent::TurnJudged { complete: verdict.complete, filler: verdict.filler.clone(), garbled: verdict.repair.is_some() });
+                    if let (Some(c), Some(state)) = (context.conversation(), verdict.state.clone()) {
+                        c.prepare(&query, state);
+                    }
                     let verdict = once(verdict, asked_again);
                     ruled = Some((query.clone(), verdict.clone()));
                     // Words still on their way to ASR: whatever arrives next acts on the ruling.
@@ -204,7 +210,15 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
                         fire(GatePath::Slow); // no ruling: the silence decides
                     }
                 }
-                Err(e) if e.is_cancelled() => {}
+                // Cancelled by new words: if the silence already ran out for them, they
+                // are judged now (nothing else would, and the call would sit in silence).
+                Err(e) if e.is_cancelled() => {
+                    if judging.is_empty() && ended {
+                        if let Some(q) = pending().filter(|q| q.chars().count() >= judged_at) {
+                            judge_now(&mut judging, q);
+                        }
+                    }
+                }
                 Err(e) => warn!(target: "scribe", "turn judge task failed: {e}"),
             },
 
@@ -294,6 +308,7 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
                         Ok(_) => {
                             let ms = pcm.len() as u64 * 1000 / spec.input_sample_rate_hz.max(1) as u64;
                             info!(target: "scribe", ms, "🤷 STT heard nothing in this segment");
+                            ctx.events.emit(SessionEvent::TranscriptEmpty);
                             if ctx.halt.release() {
                                 info!(target: "scribe", "no words in the sound over the agent — it goes on");
                             } else if !end_of_turn {
@@ -310,7 +325,7 @@ pub async fn scribe_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: ScribeIo, stt: Arc<St
                 if end_of_turn {
                     match pending() {
                         // Too short to judge, or no judge: the silence decides.
-                        Some(query) if judge.armed() && query.chars().count() >= spec.judge_min_chars => {
+                        Some(query) if judge.armed() && query.chars().count() >= judged_at => {
                             ended = true;
                             match &ruled {
                                 Some((q, v)) if *q == query && v.repair.is_some() => {
@@ -497,6 +512,7 @@ mod tests {
         async fn judge(&self, _: &ChatPrompt, said: &str) -> anyhow::Result<TurnVerdict> {
             let (complete, garbled) = (said.contains("done"), said.contains("blah"));
             Ok(TurnVerdict {
+                state: None,
                 complete,
                 filler: (!complete && !garbled).then(|| "Mm-hmm.".into()),
                 repair: garbled.then(|| "Sorry?".into()),
@@ -611,6 +627,13 @@ mod tests {
         let r = run(Once(Some("I am done").into()), &[false, true], Some(Arc::new(SlowDone))).await;
         assert!(r.fired);
         assert_eq!(r.filler, None);
+    }
+
+    #[tokio::test]
+    async fn more_words_after_the_silence_are_judged_when_the_earlier_ruling_is_cancelled() {
+        // "Yes." and its ruling on the way, then "Now is fine.", which cancels that ruling.
+        let r = run(Fixed(Some("I am done")), &[true, true], Some(Arc::new(SlowDone))).await;
+        assert!(r.fired, "no dead air: judged again");
     }
 
     #[tokio::test]
