@@ -31,6 +31,8 @@ pub enum Origin {
     Local,
     /// The web app, on the browser's mic + speaker.
     Remote,
+    /// A phone call (in or out), through the telephony provider.
+    Phone,
 }
 
 /// TUI → daemon.

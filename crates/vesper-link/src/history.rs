@@ -68,6 +68,18 @@ pub struct CallRecord {
     /// The call flow it followed (none: an open conversation), as it was then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<serde_json::Value>,
+    /// How its audio travelled: `local`, `browser`, `webrtc` or `phone`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub channel: String,
+    /// A phone call's direction: `inbound` or `outbound`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub direction: String,
+    /// The other party, when there is one to name (a phone number).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// Who asked for it, when not a person at the web app (e.g. `mcp:claude-code`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
     /// The call as the web app sees it, for [`Self::latencies`].
     #[serde(skip)]
     seen: vesper::Snapshot,
@@ -95,6 +107,10 @@ impl CallRecord {
             transcript: Vec::new(),
             latencies: Vec::new(),
             flow: None,
+            channel: String::new(),
+            direction: String::new(),
+            peer: None,
+            requested_by: None,
             seen: vesper::Snapshot::default(),
             hearing_from: None,
         }

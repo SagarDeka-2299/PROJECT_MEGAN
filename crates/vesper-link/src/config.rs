@@ -22,6 +22,8 @@ use vesper::context::ContextConfig;
 use vesper::traits::{JudgePrompts, ToolSpec};
 use vesper::Spec;
 
+pub use crate::sections::{AgentPeer, AgentsConfig, InsightConfig, TelephonyConfig, TwilioConfig, WebRtcConfig};
+
 /// The defaults' version: raise it whenever a default below changes. Defaults
 /// live here, in the code, so they are versioned with it; a config file holds
 /// only what differs from them ([`AppConfig::save`]), so a new default reaches
@@ -73,6 +75,14 @@ pub struct AppConfig {
     #[serde(alias = "observe")]
     pub remote: RemoteConfig,
     pub limits: LimitsConfig,
+    /// What VESPER learns from its calls.
+    pub insight: InsightConfig,
+    /// Browser calls over WebRTC.
+    pub webrtc: WebRtcConfig,
+    /// Other agents using VESPER (MCP, A2A), and agents it may ask.
+    pub agents: AgentsConfig,
+    /// Phone calls in and out.
+    pub telephony: TelephonyConfig,
 }
 
 /// How much calling is allowed.
@@ -173,6 +183,10 @@ impl Default for AppConfig {
             flows: Vec::new(),
             remote: RemoteConfig::default(),
             limits: LimitsConfig::default(),
+            insight: InsightConfig::default(),
+            webrtc: WebRtcConfig::default(),
+            agents: AgentsConfig::default(),
+            telephony: TelephonyConfig::default(),
         }
     }
 }
@@ -571,6 +585,10 @@ impl AppConfig {
 
     /// Everything a call needs, checked before anything is contacted.
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.insight.check()?;
+        self.webrtc.check()?;
+        self.agents.check()?;
+        self.telephony.check()?;
         for (i, f) in self.flows.iter().enumerate() {
             anyhow::ensure!(!f.name.trim().is_empty(), "a call flow needs a name");
             anyhow::ensure!(f.name != vesper::conversation::EXAMPLE && !self.flows[..i].iter().any(|o| o.name == f.name), "two call flows are named `{}`", f.name);
@@ -683,8 +701,17 @@ impl AppConfig {
     fn shown(&self) -> anyhow::Result<serde_json::Value> {
         let mut v = serde_json::to_value(self)?;
         let map = v.as_object_mut().expect("a struct");
-        for hidden in ["remote", "limits", "providers"] {
+        for hidden in ["remote", "limits", "providers", "webrtc"] {
             map.remove(hidden);
+        }
+        // Secrets never leave: the web app learns only whether one is set.
+        let twilio = map["telephony"]["twilio"].as_object_mut().expect("a struct");
+        let token = twilio.remove("auth_token");
+        twilio.insert("has_token".into(), token.is_some_and(|t| t != "").into());
+        map["agents"].as_object_mut().expect("a struct").remove("allow_loopback");
+        for peer in map["agents"]["peers"].as_array_mut().expect("a list") {
+            let token = peer.as_object_mut().expect("a struct").remove("bearer_token");
+            peer["has_token"] = token.is_some_and(|t| t != "").into();
         }
         for path in PROTECTED_VAD {
             map["vad"].as_object_mut().expect("a struct").remove(*path);
@@ -700,7 +727,7 @@ impl AppConfig {
     /// what they may not change stays. A tool sent without a token keeps its own.
     pub fn with_settings(&self, settings: &serde_json::Value) -> anyhow::Result<Self> {
         let mut out = serde_json::to_value(self)?;
-        for section in ["blueprint", "context", "vad", "stt", "judge", "llm", "tts", "cache", "fillers", "tools", "flows"] {
+        for section in ["blueprint", "context", "vad", "stt", "judge", "llm", "tts", "cache", "fillers", "tools", "flows", "insight", "agents", "telephony"] {
             if let Some(new) = settings.get(section) {
                 out[section] = new.clone();
             }
@@ -748,6 +775,21 @@ impl AppConfig {
             let token = map.get("bearer_token").and_then(|t| t.as_str()).unwrap_or_default().trim().to_string();
             let name = map.get("name").and_then(|n| n.as_str()).unwrap_or_default();
             let kept = self.tools.iter().find(|t| t.name == name).map(|t| t.bearer_token.clone()).unwrap_or_default();
+            map.insert("bearer_token".into(), if token.is_empty() { kept } else { token }.into());
+        }
+        // What the web app may not change, or cannot see, stays as it was.
+        out["agents"]["allow_loopback"] = self.agents.allow_loopback.into();
+        if let Some(t) = out["telephony"]["twilio"].as_object_mut() {
+            t.remove("has_token");
+            let token = t.get("auth_token").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
+            t.insert("auth_token".into(), if token.is_empty() { self.telephony.twilio.auth_token.clone() } else { token }.into());
+        }
+        for peer in out["agents"]["peers"].as_array_mut().into_iter().flatten() {
+            let map = peer.as_object_mut().context("an agent must be an object")?;
+            map.remove("has_token");
+            let token = map.get("bearer_token").and_then(|t| t.as_str()).unwrap_or_default().trim().to_string();
+            let name = map.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+            let kept = self.agents.peers.iter().find(|p| p.name == name).map(|p| p.bearer_token.clone()).unwrap_or_default();
             map.insert("bearer_token".into(), if token.is_empty() { kept } else { token }.into());
         }
         let config: Self = serde_json::from_value(out).context("settings")?;

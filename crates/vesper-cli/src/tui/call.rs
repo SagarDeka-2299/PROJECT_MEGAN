@@ -42,6 +42,7 @@ impl App {
         self.loading_label = match origin {
             Origin::Local => "Starting call".into(),
             Origin::Remote => "Starting a call from the web app".into(),
+            Origin::Phone => "Starting a phone call".into(),
         };
         self.loading_stack = format!("{}  ·  {}  ·  {}", route(&c.stt.provider, &c.stt.model), route(&c.llm.provider, &c.llm.model), route(&c.tts.provider, &c.tts.model));
         self.loading_tick = 0;

@@ -115,13 +115,14 @@ pub async fn open(backbone: &Backbone, cfg: &RemoteConfig, traces: Option<Arc<St
                 Ok(()) = fillers.changed() => publish(&server, &voice, &fillers.borrow_and_update()),
                 Some(check) = checks.recv() => server.checked(check),
                 Some(req) = requests.recv() => match req {
-                    Request::StartCall { audio, flow } => backbone.send(Cmd::StartCall(Origin::Remote, AudioSource::Browser { mic: audio.mic, speaker: audio.speaker }, flow)),
+                    Request::StartCall { audio, flow, .. } => backbone.send(Cmd::StartCall(Origin::Remote, AudioSource::Browser { mic: audio.mic, speaker: audio.speaker }, flow)),
                     Request::EndCall => backbone.send(Cmd::EndCall),
                     Request::Enroll { pcm } => enroll(&backbone, |tx| Cmd::Enroll(pcm, tx)),
                     Request::ForgetVoice => enroll(&backbone, Cmd::ForgetVoice),
                     Request::AddFiller { text } => backbone.send(Cmd::AddFiller(text)),
                     Request::RemoveFiller { id } => backbone.send(Cmd::RemoveFiller(id)),
                     Request::SaveSettings { settings } => backbone.send(Cmd::SaveSettings(settings)),
+                    Request::Op { op, reply, .. } => drop(reply.send(Err(format!("unknown op `{op}`")))),
                     Request::CheckModel { id, provider, model, settings, preview } => {
                         let (config, checked) = (current.read().unwrap_or_else(|p| p.into_inner()).clone(), checked.clone());
                         tokio::spawn(async move {

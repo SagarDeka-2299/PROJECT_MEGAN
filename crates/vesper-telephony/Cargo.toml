@@ -1,0 +1,23 @@
+[package]
+name        = "vesper-telephony"
+version     = "0.1.0"
+edition     = "2021"
+rust-version.workspace = true
+description = "VESPER's phone calls: one interface for telephony providers (dial, answer, hang up, verify webhooks, media), and Twilio behind it"
+license     = "MIT"
+
+[dependencies]
+vesper      = { path = "../.." }
+anyhow      = { workspace = true }
+async-trait = { workspace = true }
+base64      = "0.22"
+hmac        = "0.12"
+sha1        = "0.10"
+reqwest     = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+tracing     = { workspace = true }
+uuid        = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }

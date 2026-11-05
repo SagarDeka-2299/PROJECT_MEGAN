@@ -10,6 +10,7 @@
 pub mod config;
 pub mod history;
 pub mod local;
+pub mod sections;
 
 pub use config::AppConfig;
 pub use history::{CallRecord, HistoryStore, Speaker};

@@ -370,6 +370,7 @@ impl Actor {
         tracer.call_started(match origin {
             Origin::Local => "local",
             Origin::Remote => "remote",
+            Origin::Phone => "phone",
         });
         let (tx, rx) = oneshot::channel();
         let followed = flow.clone();

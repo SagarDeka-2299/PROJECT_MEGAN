@@ -15,6 +15,7 @@ members = [
     "crates/vesper-observe",
     "crates/vesper-portal",
     "crates/vesper-store",
+    "crates/vesper-telephony",
     "crates/vesper-trace",
     "crates/vesperd",
 ]
