@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use openai_compat::{DecisionJudge, EmbedConfig, JudgeConfig, LlmConfig, OpenAiEmbedder, OpenAiJudge, OpenAiLlm, OpenAiStt, OpenAiTts, SttConfig, TtsConfig};
 use vesper::session::Backends;
-use vesper::traits::{AnswerCheck, Embedder, EnergyVad, SpeechDecoder, SpeechSynth, ThinkingEngine, TurnJudge, VoiceActivation};
+use vesper::traits::{AnswerCheck, Embedder, EnergyVad, SpeechDecoder, SpeechSynth, ThinkingEngine, ToolSpec, TurnJudge, VoiceActivation};
 
 use vesper_http::Http;
 use vesper_link::config::{AppConfig, Route};
@@ -125,8 +125,30 @@ pub(crate) fn build_stt(http: &Http, cfg: &AppConfig, provider: &str, model: &st
 
 pub(crate) fn build_llm(http: &Http, cfg: &AppConfig, provider: &str, model: &str) -> anyhow::Result<Arc<dyn ThinkingEngine>> {
     let p = cfg.provider(provider)?;
-    let c = LlmConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: model.into(), temperature: cfg.llm.temperature, extra: p.extra.clone(), tools: cfg.tools.iter().filter(|t| t.enabled).cloned().collect() };
+    let c = LlmConfig { base_url: p.base_url.clone(), api_key: p.api_key.clone(), model: model.into(), temperature: cfg.llm.temperature, extra: p.extra.clone(), tools: all_tools(cfg) };
     Ok(Arc::new(OpenAiLlm::new(&c, http.clone())?))
+}
+
+/// An agent's one argument.
+const QUESTION: &str = r#"{"type":"object","properties":{"question":{"type":"string","description":"What to ask the agent, or what to ask it to do, in full sentences"}},"required":["question"]}"#;
+
+/// What the LLM may call: the enabled tools, then `ask_<name>` for each
+/// enabled A2A agent VESPER may ask (`[agents] peers`).
+pub(crate) fn all_tools(cfg: &AppConfig) -> Vec<ToolSpec> {
+    let agents = cfg.agents.peers.iter().filter(|p| p.enabled).map(|p| ToolSpec {
+        enabled: true,
+        kind: "a2a".into(),
+        name: p.tool_name(),
+        description: match p.description.trim() {
+            "" => format!("Ask the {} agent a question, or ask it to do something; returns its answer.", p.name),
+            said => said.to_string(),
+        },
+        parameters: QUESTION.into(),
+        url: p.url.clone(),
+        method: "POST".into(),
+        bearer_token: p.bearer_token.clone(),
+    });
+    cfg.tools.iter().filter(|t| t.enabled).cloned().chain(agents).collect()
 }
 
 pub(crate) fn build_tts(http: &Http, cfg: &AppConfig, provider: &str, model: &str, voice: &str) -> anyhow::Result<Arc<dyn SpeechSynth>> {
@@ -200,7 +222,38 @@ fn build_embedder(http: &Http, cfg: &AppConfig) -> anyhow::Result<Arc<dyn Embedd
 
 #[cfg(test)]
 mod tests {
-    use vesper::traits::{ChatPrompt, Resume};
+    use vesper::traits::{tools_guide, ChatPrompt, Resume, ToolSpec};
+    use vesper_link::config::{AgentPeer, AgentsConfig};
+
+    #[test]
+    fn the_agents_vesper_may_ask_are_tools_too() {
+        let tools = vec![
+            ToolSpec { name: "weather".into(), description: "The weather".into(), url: "https://example.com/w".into(), ..Default::default() },
+            ToolSpec { enabled: false, name: "off".into(), description: "Not offered".into(), url: "https://example.com/o".into(), ..Default::default() },
+        ];
+        let peers = vec![
+            AgentPeer { enabled: true, name: "travel".into(), url: "https://travel.example/a2a".into(), bearer_token: "T".into(), description: " Books flights and hotels. ".into() },
+            AgentPeer { enabled: true, name: "quiet".into(), url: "https://quiet.example/a2a".into(), ..Default::default() },
+            AgentPeer { enabled: false, name: "away".into(), url: "https://away.example/a2a".into(), ..Default::default() },
+        ];
+        let cfg = vesper_link::AppConfig { tools, agents: AgentsConfig { peers, ..Default::default() }, ..Default::default() };
+        let tools = super::all_tools(&cfg);
+        assert_eq!(tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["weather", "ask_travel", "ask_quiet"], "enabled ones only, tools first");
+        assert_eq!(tools[0], cfg.tools[0], "a tool goes as it is");
+        let travel = &tools[1];
+        assert_eq!((travel.kind.as_str(), travel.method.as_str(), travel.url.as_str(), travel.bearer_token.as_str()), ("a2a", "POST", "https://travel.example/a2a", "T"));
+        assert!(travel.is_agent() && travel.enabled);
+        assert_eq!(travel.description, "Books flights and hotels.");
+        assert!(tools[2].description.contains("quiet"), "a default that names the agent: {}", tools[2].description);
+        let parameters: serde_json::Value = serde_json::from_str(&travel.parameters).unwrap();
+        assert_eq!(parameters["required"], serde_json::json!(["question"]));
+        assert_eq!(parameters["properties"]["question"]["type"], "string");
+        for t in &tools {
+            t.check().unwrap();
+        }
+        let guide = tools_guide(&tools);
+        assert!(guide.contains("- weather: The weather") && guide.contains("- ask_travel: Books flights and hotels.") && !guide.contains("away"), "{guide}");
+    }
 
     /// The live LLM (config.toml) calls a real tool and answers from it.
     /// `cargo test -p vesperd -- --ignored the_live_llm_calls_a_tool --nocapture`

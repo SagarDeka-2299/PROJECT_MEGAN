@@ -95,6 +95,8 @@ async fn stt(http: &Http, cfg: &AppConfig, provider: &str, m: &ProviderModel) ->
 /// passes, and says so.
 async fn llm(http: &Http, mut cfg: AppConfig, provider: &str, m: &ProviderModel) -> anyhow::Result<Found> {
     cfg.tools = vec![ToolSpec { name: "not_used".into(), description: "Never call this.".into(), url: "http://127.0.0.1:9/".into(), method: "GET".into(), ..Default::default() }];
+    // The agents VESPER may ask are tools too: none here.
+    cfg.agents.peers.clear();
     match reply(http, &cfg, provider, m).await {
         Ok(found) => Ok(found),
         Err(e) => {

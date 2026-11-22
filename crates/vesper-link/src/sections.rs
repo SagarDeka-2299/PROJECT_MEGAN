@@ -106,6 +106,13 @@ pub struct AgentPeer {
     pub description: String,
 }
 
+impl AgentPeer {
+    /// The tool the LLM asks it with: `ask_<name>`.
+    pub fn tool_name(&self) -> String {
+        format!("ask_{}", self.name)
+    }
+}
+
 /// Phone calls, in and out, through a telephony provider.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
