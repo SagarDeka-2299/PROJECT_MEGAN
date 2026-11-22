@@ -411,3 +411,7 @@ async fn next_event(rx: Option<&mut tokio::sync::broadcast::Receiver<vesper::Sta
         }
     }
 }
+
+#[cfg(test)]
+#[path = "phone_tests.rs"]
+mod tests;

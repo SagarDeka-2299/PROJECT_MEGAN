@@ -110,6 +110,10 @@ fn json_reply(body: Value) -> Response {
 }
 
 async fn rpc(State(a): State<Arc<A2a>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
+    // As for /mcp: a page elsewhere must not place calls through a visitor's browser.
+    if !super::mcp::origin_ok(&headers) {
+        return (StatusCode::FORBIDDEN, "wrong origin").into_response();
+    }
     let caller = match a.hub.caller(&headers, peer) {
         Ok(c) => c,
         Err(r) => return r,
@@ -178,8 +182,14 @@ fn stream(a: Arc<A2a>, id: Value, first: Option<Value>, task_id: String) -> Sse<
             done = is_final_task(&f);
             let _ = tx.send(rpc_ok(&id, f)).await;
         }
-        // Already over (an old task): nothing more will come.
-        if done || a.tasks.get(&task_id).is_some_and(|t| is_final_task(&t)) {
+        // Already over (an old task, or one that ended before we listened):
+        // its final state, and nothing more will come (nor its channel be closed).
+        let over = if done { None } else { a.tasks.get(&task_id).filter(is_final_task) };
+        if done || over.is_some() {
+            a.tasks.live.lock().unwrap_or_else(|p| p.into_inner()).remove(&task_id);
+            if let Some(t) = over {
+                let _ = tx.send(rpc_ok(&id, t)).await;
+            }
             return;
         }
         loop {
@@ -371,6 +381,8 @@ playbook (`add`: a lesson to add, or null to read it). Answer JSON only: {\"skil
         let started = tokio::time::Instant::now();
         let call_id = loop {
             if self.tasks.get(task_id).is_some_and(|t| t["status"]["state"] == "canceled") {
+                // Cancelled while it was being placed, the line would ring on for nobody.
+                let _ = self.hub.phone.hang_up(Some(&dialed.token)).await;
                 return;
             }
             if let Some(id) = self.hub.wait_live(&dialed.token, Duration::from_millis(500)).await {
@@ -503,8 +515,9 @@ fn rules(said: &str) -> Intent {
         }
     }
     for (prefix, action) in [("say:", "say"), ("say ", "say"), ("tell the caller", "tell"), ("tell:", "tell")] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            let words = said[said.len() - rest.len()..].trim().trim_start_matches(':').trim().to_string();
+        // Compared on `said` itself: lower case may change its length (`K` → `k`).
+        if said.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
+            let words = said[prefix.len()..].trim().trim_start_matches(':').trim().to_string();
             return Intent::Live { action: action.into(), text: words };
         }
     }

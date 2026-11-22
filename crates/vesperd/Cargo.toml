@@ -92,3 +92,5 @@ webrtc-audio-processing = { version = "2.1", features = ["bundled"], optional = 
 coreaudio-rs = "0.11"
 
 [dev-dependencies]
+# The phone tests play Twilio's side of a media stream.
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }

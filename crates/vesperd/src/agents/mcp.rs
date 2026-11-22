@@ -42,7 +42,7 @@ async fn end_session() -> Response {
 
 /// A page elsewhere must not drive VESPER through a visitor's browser:
 /// an `Origin`, when sent, must be this host.
-fn origin_ok(headers: &HeaderMap) -> bool {
+pub(super) fn origin_ok(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else { return true };
     let host = headers.get("x-forwarded-host").or_else(|| headers.get(header::HOST)).and_then(|v| v.to_str().ok()).unwrap_or("");
     origin.split_once("://").is_some_and(|(_, o)| o.eq_ignore_ascii_case(host))
