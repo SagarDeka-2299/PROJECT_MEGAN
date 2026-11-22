@@ -183,6 +183,14 @@ impl Auth {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Every account's name.
+    pub fn names(&self) -> anyhow::Result<Vec<String>> {
+        let db = self.db();
+        let mut q = db.prepare("SELECT name FROM users")?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Check `password`; a new session token on success. Every attempt is
     /// kept, with `ip`.
     pub fn sign_in(&self, name: &str, password: &str, ip: &str) -> Result<String, Refused> {
@@ -287,6 +295,7 @@ mod tests {
         auth.add_capped("bob.jones@gmail.com", PW, 2).unwrap();
         auth.remove(ANN).unwrap();
         assert_eq!(auth.list().unwrap().len(), 1);
+        assert_eq!(auth.names().unwrap(), ["bobjones@gmail.com"]);
         let _ = std::fs::remove_file(path);
     }
 
