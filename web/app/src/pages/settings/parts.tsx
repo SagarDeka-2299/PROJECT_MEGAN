@@ -228,9 +228,9 @@ export function Snippet({ label, text, hint, mono = true }: { label?: ReactNode;
 }
 
 /** Advanced fields, tucked away until asked for. */
-export function Disclosure({ title, children, defaultOpen }: { title: string; children: ReactNode; defaultOpen?: boolean }) {
+export function Disclosure({ title, children, defaultOpen, className }: { title: string; children: ReactNode; defaultOpen?: boolean; className?: string }) {
   return (
-    <details className="group rounded-xl border border-hairline" open={defaultOpen}>
+    <details className={cn('group rounded-xl border border-hairline', className)} open={defaultOpen}>
       <summary className="flex list-none items-center gap-2 px-3 py-2.5 text-[13px] font-medium text-ink-2 [&::-webkit-details-marker]:hidden">
         <CaretRight size={12} className="transition-transform group-open:rotate-90" aria-hidden />
         {title}
