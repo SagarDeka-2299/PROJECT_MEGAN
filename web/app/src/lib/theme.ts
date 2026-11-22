@@ -40,11 +40,19 @@ export function useTheme(): { choice: ThemeChoice; dark: boolean; set: (c: Theme
   const [choice, setChoice] = useState<ThemeChoice>(readTheme);
   const [dark, setDark] = useState(isDark);
   useEffect(() => {
-    if (typeof matchMedia !== 'function') return;
-    const mq = matchMedia('(prefers-color-scheme: dark)');
-    const on = () => setDark(isDark());
-    mq.addEventListener('change', on);
-    return () => mq.removeEventListener('change', on);
+    // Follow every change: the system's, and a toggle anywhere on the page.
+    const on = () => {
+      setDark(isDark());
+      setChoice(readTheme());
+    };
+    const mq = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
+    mq?.addEventListener('change', on);
+    const watch = typeof MutationObserver === 'function' ? new MutationObserver(on) : null;
+    watch?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => {
+      mq?.removeEventListener('change', on);
+      watch?.disconnect();
+    };
   }, []);
   const set = (c: ThemeChoice) => {
     applyTheme(c);

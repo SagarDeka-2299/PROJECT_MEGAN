@@ -25,7 +25,7 @@ export function Segmented<T extends string>({ options, value, onChange, label, s
           }}
           tabIndex={o.value === value ? 0 : -1}
           className={cn(
-            'rounded-full font-medium transition-colors duration-150',
+            'whitespace-nowrap rounded-full font-medium transition-colors duration-150',
             size === 'sm' ? 'h-7 px-3 text-xs' : 'h-8 px-3.5 text-[13px]',
             o.value === value ? 'bg-surface text-ink shadow-[0_0_0_1px_var(--hairline)]' : 'text-muted hover:text-ink',
           )}
