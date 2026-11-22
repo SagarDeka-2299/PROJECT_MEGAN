@@ -2,7 +2,7 @@
 // sides say (side by side), and VESPER's own voice.
 
 import { Microphone, Pause, Play, Plus, SpeakerHigh, Sparkle, Stop, Trash, UploadSimple, UserSound, X } from '@phosphor-icons/react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Badge, Button, Card, CardBody, CardHeader, Field, IconButton, Input, Select, Switch, cn } from '../../../components/ui';
 import { url } from '../../../lib/api';
 import { connection, useConnection } from '../../../lib/connection';
@@ -91,7 +91,7 @@ function YourVoice() {
       offVoice();
       offError();
     };
-  }, [busy]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [busy]);
 
   useEffect(() => () => (wav ? URL.revokeObjectURL(wav) : undefined), [wav]);
 
@@ -273,7 +273,7 @@ function Fillers() {
   const voice = useConnection((s) => s.voice);
   const control = useConnection((s) => s.control);
   const live = useConnection((s) => s.status === 'connected');
-  const items: any[] = voice?.fillers ?? [];
+  const items: any[] = useMemo(() => voice?.fillers ?? [], [voice]);
   const clones = (voice?.agent?.provider ?? cfg.tts.provider) === 'fish';
   const enrolled = !!voice?.enrolled;
   const [text, setText] = useState('');
