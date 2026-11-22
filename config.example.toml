@@ -187,3 +187,46 @@ call_minutes_per_hour = 0           # call time allowed in any 60 minutes (0: no
 [remote]
 listen = ""                         # "127.0.0.1:7878" (this machine) or "0.0.0.0:7878" (trusted LAN only)
 control = false                     # true: clients may start calls (browser audio), interrupt, insert, cache
+
+# ── What VESPER learns from its calls (background jobs, see README) ──────────
+[insight]
+enabled = true                      # analyse every call when it ends: numbers, the caller's mood per line, a summary
+reflect = "auto"                    # auto: new lessons are followed from the next call · review: they wait for you · off
+reflect_always = false              # reflect on every call, not only those System 1 picks
+playbook = true                     # put the active lessons into every call's prompt
+max_notes = 12                      # most lessons kept before they are consolidated (3–50)
+system1 = { provider = "", model = "" }   # moods and triage; empty: the judge's model
+system2 = { provider = "", model = "" }   # analysis and reflection; empty: the LLM's model
+
+# ── Browser calls over WebRTC (vesperd built with --features webrtc-calls) ──
+[webrtc]
+enabled = true                      # the WebSocket stays as the fallback
+public_ip = ""                      # this machine's public IP behind 1:1 NAT (a cloud VM); empty: its own addresses
+bind_ip = "0.0.0.0"
+port_min = 0                        # UDP ports for media, e.g. 40000–40100 (open them in the firewall); 0: any
+port_max = 0
+
+# ── Other agents using VESPER: MCP at /mcp, A2A at /a2a ──────────────────────
+# Tokens are made in the web app (Settings → Agents); only their hashes are kept.
+[agents]
+enabled = true
+allow_loopback = true               # a client on this machine (no proxy in between) needs no token
+public_url = ""                     # the URL agents reach this vesperd at (for the agent card); empty: from each request
+name = "VESPER"
+# A2A agents the LLM may ask during a call (each becomes a tool `ask_<name>`):
+# peers = [{ enabled = true, name = "research", url = "https://agent.example.com/a2a", bearer_token = "", description = "Looks things up" }]
+
+# ── Phone calls (inbound and outbound) ───────────────────────────────────────
+[telephony]
+provider = ""                       # "" (off) or "twilio"
+public_url = ""                     # the public https:// URL of this vesperd (behind the portal: the /u/<route> URL the web app shows)
+inbound = "answer"                  # answer | reject
+inbound_flow = ""                   # a call flow incoming calls follow
+greeting = ""                       # said as soon as a call connects
+allow_from = []                     # only these numbers may call in (E.164); empty: anyone
+max_minutes = 0                     # longest phone call (0: no limit beyond [limits])
+
+[telephony.twilio]
+account_sid = ""                    # AC…
+auth_token = ""
+from_number = ""                    # +14155550123
