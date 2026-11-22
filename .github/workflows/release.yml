@@ -1,0 +1,173 @@
+# Release: on a v* tag, build the web app, then Linux binaries for x86_64 and
+# aarch64 (each tarball: vesperd, vesper-portal, vesper, models/, the example
+# config, README and deploy/), plus the web app as one HTML file and SHA256SUMS,
+# published as a GitHub release with generated notes.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build the release for, e.g. v1.2.3"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTC_WRAPPER: ""
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  web:
+    name: Web app
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      built: ${{ steps.app.outputs.built }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Is there a web app?
+        id: app
+        run: |
+          if [ -f web/app/package.json ]; then echo "built=true" >> "$GITHUB_OUTPUT"; else
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Web app::web/app not found: the binaries embed the classic web/index.html"
+          fi
+
+      - uses: actions/setup-node@v5
+        if: steps.app.outputs.built == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/app/package-lock.json
+
+      - name: Build
+        if: steps.app.outputs.built == 'true'
+        working-directory: web/app
+        run: |
+          npm ci
+          npm run build
+          test -s ../dist/index.html
+
+      - uses: actions/upload-artifact@v4
+        if: steps.app.outputs.built == 'true'
+        with:
+          name: web-dist
+          path: web/dist/index.html
+          if-no-files-found: error
+
+  binaries:
+    name: Linux ${{ matrix.arch }}
+    needs: web
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: System packages
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            build-essential pkg-config libasound2-dev cmake
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.arch }}
+
+      # vesper-web embeds web/dist/index.html when it exists: before cargo.
+      - uses: actions/download-artifact@v4
+        if: needs.web.outputs.built == 'true'
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Build
+        env:
+          # A fresh models dir: exactly the pinned files go into the tarball.
+          VESPER_MODEL_CACHE_DIR: ${{ runner.temp }}/vesper-models
+        run: |
+          cargo build --release --locked -p vesperd --features webrtc-calls
+          cargo build --release --locked -p vesper-portal -p vesper-cli
+
+      - name: Package
+        id: pkg
+        env:
+          MODELS: ${{ runner.temp }}/vesper-models
+        run: |
+          name="vesper-${TAG}-linux-${{ matrix.arch }}"
+          dir="dist/$name"
+          mkdir -p "$dir"
+          install -m 755 target/release/vesperd target/release/vesper-portal target/release/vesper "$dir/"
+          cp -a "$MODELS" "$dir/models"
+          find "$dir/models" -name '*.partial' -delete
+          test -n "$(find "$dir/models/onnxruntime" -name 'libonnxruntime.so*' -print -quit)"
+          cp config.example.toml README.md "$dir/"
+          cp -a deploy "$dir/deploy"
+          # The binary starts (its libraries load) and accepts the example config.
+          (cd "$dir" && VESPER_CONFIG=config.example.toml ./vesperd --check-config)
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          echo "tarball=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: ${{ steps.pkg.outputs.tarball }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [web, binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: out
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        if: needs.web.outputs.built == 'true'
+        with:
+          name: web-dist
+          path: web
+
+      - name: Web app and checksums
+        run: |
+          if [ -f web/index.html ]; then cp web/index.html out/vesper-web.html; fi
+          cd out
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          generate_release_notes: true
+          prerelease: ${{ contains(env.TAG, '-') }}
+          fail_on_unmatched_files: true
+          files: out/*

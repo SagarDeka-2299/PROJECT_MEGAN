@@ -75,6 +75,7 @@ impl Hub {
     }
 
     /// Who this request is from, or the 401 to answer with.
+    #[allow(clippy::result_large_err)] // the error is the response itself, returned at once
     pub fn caller(&self, headers: &HeaderMap, peer: SocketAddr) -> Result<Caller, Response> {
         let cfg = self.config();
         if !cfg.agents.enabled {

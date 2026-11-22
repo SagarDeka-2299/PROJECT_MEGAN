@@ -683,7 +683,7 @@ async fn think(brain: Brain, query: String, note: Option<String>, user_turn: boo
             if c.uninterruptible_here() {
                 ctx.halt.seal();
             }
-            if let Some(say) = Some(c).filter(|_| user_turn).and_then(|c| c.take_reply()) {
+            if let Some(say) = if user_turn { c.take_reply() } else { None } {
                 return speak(ctx.clone(), say, sentence_tx, ledger).await;
             }
         }

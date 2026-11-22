@@ -83,11 +83,15 @@ impl Live {
     }
 }
 
+/// Who gets a Finalize's answer (the finals and every raw message received
+/// for them); `None`: dropped.
+type FinalizeReply = Option<oneshot::Sender<(String, Vec<String>)>>;
+
 enum Cmd {
     Audio(Vec<u8>),
     /// Send Finalize; the finals up to it (and every raw message received for
     /// them) go to `Some(reply)`, or are dropped.
-    Finalize(Option<oneshot::Sender<(String, Vec<String>)>>),
+    Finalize(FinalizeReply),
     /// A Finalize went unanswered: stop waiting for it, and for any before it.
     Forget,
 }
@@ -267,7 +271,7 @@ async fn live_task(flux: bool, url: String, key: String, mut rx: mpsc::Unbounded
         let mut finals: Vec<String> = Vec::new();
         // Every raw message since the last Finalize answer (for the trace).
         let mut raw: Vec<String> = Vec::new();
-        let mut waiting: std::collections::VecDeque<Option<oneshot::Sender<(String, Vec<String>)>>> = Default::default();
+        let mut waiting: std::collections::VecDeque<FinalizeReply> = Default::default();
         let mut keepalive = tokio::time::interval(KEEPALIVE);
         let closed = loop {
             tokio::select! {
@@ -347,7 +351,7 @@ async fn live_task(flux: bool, url: String, key: String, mut rx: mpsc::Unbounded
 }
 
 /// The finals so far go to whoever waits for the oldest finalize.
-fn answer(finals: &mut Vec<String>, raw: &mut Vec<String>, waiting: &mut std::collections::VecDeque<Option<oneshot::Sender<(String, Vec<String>)>>>, heard: &watch::Sender<String>) {
+fn answer(finals: &mut Vec<String>, raw: &mut Vec<String>, waiting: &mut std::collections::VecDeque<FinalizeReply>, heard: &watch::Sender<String>) {
     heard.send_if_modified(|h| !std::mem::take(h).is_empty());
     let text = std::mem::take(finals).join(" ");
     tracing::debug!(target: "deepgram", %text, pending = waiting.len(), "← finalized");

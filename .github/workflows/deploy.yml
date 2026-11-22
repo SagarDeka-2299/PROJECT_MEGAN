@@ -1,0 +1,195 @@
+# Deploy: after CI published an image from main (or by hand, any tag), SSH to
+# the server, sync docker-compose.yml + deploy/Caddyfile into DEPLOY_PATH, pull
+# the image and restart, then wait for it to be healthy.
+#
+# Repository (or `production` environment) settings:
+#   secrets  DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY (private key, no passphrase)   required
+#            DEPLOY_KNOWN_HOSTS   the server's host key line(s) (ssh-keyscan -H <host>); without
+#                                 it the key is trusted on first sight (a warning is printed)
+#   secrets or variables
+#            DEPLOY_PATH          compose project folder on the server (default ~/vesper)
+#            DEPLOY_PORT          SSH port (default 22)
+#            DEPLOY_HEALTH_URL    e.g. https://vesper.example.com/healthz, polled after the restart
+# Without DEPLOY_HOST / DEPLOY_USER / DEPLOY_SSH_KEY the job skips with a notice.
+#
+# The server needs Docker with the compose plugin, and the SSH user in the docker group.
+# Customise the stack there with .env and docker-compose.override.yml (never overwritten);
+# COMPOSE_PROFILES=https in .env keeps Caddy in the stack.
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag: latest, a release (1.2.3 or v1.2.3) or a commit (sha-abc1234)"
+        required: true
+        default: latest
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to the server
+    # Only a CI run for a push to main that passed (so its image was published).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+      DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || vars.DEPLOY_PATH || '~/vesper' }}
+      DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || vars.DEPLOY_PORT || '22' }}
+      DEPLOY_HEALTH_URL: ${{ secrets.DEPLOY_HEALTH_URL || vars.DEPLOY_HEALTH_URL }}
+    steps:
+      - name: Settings
+        id: cfg
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "::notice title=Deploy skipped::Set the DEPLOY_HOST, DEPLOY_USER and DEPLOY_SSH_KEY secrets to deploy."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+            tag="sha-${HEAD_SHA:0:7}"      # the immutable tag CI just published
+            ref="$HEAD_SHA"
+          else
+            tag="$INPUT_TAG"
+            ref="$GITHUB_SHA"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+ ]] && tag="${tag#v}"   # images are tagged 1.2.3, not v1.2.3
+          fi
+          [[ "$tag" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid image tag: $tag"; exit 1; }
+          {
+            echo "skip=false"
+            echo "tag=$tag"
+            echo "ref=$ref"
+            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vesper"
+          } >> "$GITHUB_OUTPUT"
+          echo "Deploying $tag to $DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH"
+
+      - uses: actions/checkout@v5
+        if: steps.cfg.outputs.skip == 'false'
+        with:
+          ref: ${{ steps.cfg.outputs.ref }}
+
+      - name: SSH key
+        if: steps.cfg.outputs.skip == 'false'
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [ -n "$DEPLOY_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            echo "::warning title=Host key not pinned::Set DEPLOY_KNOWN_HOSTS (ssh-keyscan -H $DEPLOY_HOST) to pin the server's key."
+            ssh-keyscan -p "$DEPLOY_PORT" -H "$DEPLOY_HOST" > ~/.ssh/known_hosts 2>/dev/null
+          fi
+          chmod 600 ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host deploy
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            Port $DEPLOY_PORT
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ServerAliveInterval 15
+            ConnectTimeout 20
+          EOF
+
+      - name: Sync the compose files
+        if: steps.cfg.outputs.skip == 'false'
+        run: |
+          # The path is expanded on purpose here (quoted with %q); the rest remotely.
+          # shellcheck disable=SC2029
+          tar -cz docker-compose.yml deploy/Caddyfile deploy/.env.example \
+            | ssh deploy "set -e; p=$(printf '%q' "$DEPLOY_PATH"); case \$p in '~') p=\$HOME;; '~/'*) p=\$HOME/\${p#\~/};; esac; mkdir -p \"\$p\" && tar -xz -C \"\$p\""
+
+      - name: Pull and restart
+        if: steps.cfg.outputs.skip == 'false'
+        env:
+          TAG: ${{ steps.cfg.outputs.tag }}
+          IMAGE: ${{ steps.cfg.outputs.image }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The registry token goes over stdin (read by the script's first line),
+          # never on a command line. The rest is one function, parsed whole before it runs.
+          # shellcheck disable=SC2029
+          {
+            echo 'IFS= read -r GHCR_TOKEN'
+            printf '%s\n' "$GHCR_TOKEN"
+            cat <<'EOF'
+          main() {
+          set -euo pipefail
+          case "$DEPLOY_PATH" in "~") DEPLOY_PATH=$HOME ;; "~/"*) DEPLOY_PATH="$HOME/${DEPLOY_PATH#\~/}" ;; esac
+          cd "$DEPLOY_PATH"
+          export VESPER_IMAGE="$IMAGE" VESPER_TAG="$TAG"
+          # Pull with a throwaway Docker config so the server's own logins stay untouched.
+          real="${DOCKER_CONFIG:-$HOME/.docker}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          [ -d "$real/cli-plugins" ] && ln -s "$real/cli-plugins" "$tmp/cli-plugins"
+          if printf '%s' "$GHCR_TOKEN" | DOCKER_CONFIG="$tmp" docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null 2>&1; then
+            DOCKER_CONFIG="$tmp" docker compose pull vesper
+          else
+            echo "ghcr.io login failed; pulling with the server's own credentials"
+            docker compose pull vesper
+          fi
+          unset GHCR_TOKEN
+          docker compose up -d
+          # Wait for the container's own HEALTHCHECK (GET /healthz).
+          id="$(docker compose ps -q vesper)"
+          for _ in $(seq 1 40); do
+            status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id")"
+            case "$status" in
+              healthy) echo "✅ vesper is healthy ($VESPER_IMAGE:$VESPER_TAG)"; docker image prune -f >/dev/null || true; exit 0 ;;
+              unhealthy | exited | dead) break ;;
+            esac
+            sleep 5
+          done
+          echo "❌ vesper is not healthy (status: ${status:-unknown})"
+          docker compose ps
+          docker compose logs --tail 150 vesper
+          exit 1
+          }
+          main </dev/null
+          EOF
+          } | ssh deploy "DEPLOY_PATH=$(printf '%q' "$DEPLOY_PATH") IMAGE=$(printf '%q' "$IMAGE") TAG=$(printf '%q' "$TAG") GHCR_USER=$(printf '%q' "$GITHUB_ACTOR") bash -s"
+
+      - name: Health check (public URL)
+        if: steps.cfg.outputs.skip == 'false' && env.DEPLOY_HEALTH_URL != ''
+        run: |
+          for _ in $(seq 1 30); do
+            if curl -fsS -o /dev/null --max-time 10 "$DEPLOY_HEALTH_URL"; then
+              echo "✅ $DEPLOY_HEALTH_URL answers"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::$DEPLOY_HEALTH_URL did not answer 200 within 150 s"
+          exit 1
+
+      - name: Summary
+        if: steps.cfg.outputs.skip == 'false'
+        run: echo "Deployed \`${{ steps.cfg.outputs.image }}:${{ steps.cfg.outputs.tag }}\` to \`$DEPLOY_HOST\`." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

@@ -1,0 +1,10 @@
+# HTTPS in front of the VESPER portal (docker compose --profile https up -d).
+# Caddy gets and renews the certificate for {$DOMAIN} by itself: its DNS must
+# point at this server, with ports 80 and 443 open.
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy vesper:8080 {
+		# The portal marks its session cookie Secure behind HTTPS.
+		header_up X-Forwarded-Proto {scheme}
+	}
+}
