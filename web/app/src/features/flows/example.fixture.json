@@ -1,0 +1,253 @@
+{
+ "ais": [
+  {
+   "name": "write_pitch",
+   "next": "share_pitch",
+   "on_error": "ready_to_book",
+   "prompt": "Join these into one friendly spoken sentence: @draft",
+   "timeout_ms": 8000,
+   "tool": "",
+   "writes": "pitch"
+  }
+ ],
+ "branches": [
+  {
+   "else": "ready_to_book",
+   "name": "team_size_check",
+   "paths": [
+    {
+     "if": "@team_size >= 50",
+     "to": "prepare_pitch"
+    }
+   ],
+   "reads": [],
+   "type": "concrete"
+  }
+ ],
+ "call_turn_budget": 20,
+ "forks": [
+  {
+   "gather": "combine_pitch",
+   "name": "prepare_pitch",
+   "say": "Give me a moment.",
+   "work": [
+    {
+     "args": "",
+     "prompt": "In six words, say what a team of @team_size people gains from shared call notes.",
+     "tool": "",
+     "writes": "benefit"
+    },
+    {
+     "args": "",
+     "prompt": "In six words, say how a team of @team_size people could start with shared call notes.",
+     "tool": "",
+     "writes": "rollout"
+    }
+   ]
+  }
+ ],
+ "gathers": [
+  {
+   "calc": "",
+   "name": "combine_pitch",
+   "next": "write_pitch",
+   "template": "@benefit. @rollout.",
+   "timeout_ms": 8000,
+   "writes": "draft"
+  },
+  {
+   "calc": "",
+   "name": "ready_to_book",
+   "next": "book_slot",
+   "template": "",
+   "timeout_ms": 0,
+   "writes": ""
+  }
+ ],
+ "name": "Example: book a demo",
+ "nodes": [
+  {
+   "collects": [],
+   "confirm": false,
+   "confirm_say": "",
+   "instruction": "",
+   "name": "acknowledge",
+   "next": "get_details",
+   "say": "Hi, this is Maya from Acme. Do you have a minute to book your demo?",
+   "turn_budget": 0,
+   "uninterruptible": true,
+   "until": "",
+   "until_reads": []
+  },
+  {
+   "collects": [
+    "first_name",
+    "team_size"
+   ],
+   "confirm": false,
+   "confirm_say": "",
+   "instruction": "Find out the caller's first name and how many people are on their team. Ask for one thing at a time, in one short sentence.",
+   "name": "get_details",
+   "next": "team_size_check",
+   "say": "",
+   "turn_budget": 6,
+   "uninterruptible": false,
+   "until": "",
+   "until_reads": []
+  },
+  {
+   "collects": [],
+   "confirm": false,
+   "confirm_say": "",
+   "instruction": "Tell the caller this in one short sentence: @pitch",
+   "name": "share_pitch",
+   "next": "ready_to_book",
+   "say": "",
+   "turn_budget": 2,
+   "uninterruptible": false,
+   "until": "the caller has heard it and responded",
+   "until_reads": []
+  },
+  {
+   "collects": [
+    "slot"
+   ],
+   "confirm": true,
+   "confirm_say": "So that's @first_name, for a demo on @slot. Is that right?",
+   "instruction": "Find out which day and time suit @first_name for the demo, in one short sentence.",
+   "name": "book_slot",
+   "next": "on_success",
+   "say": "",
+   "turn_budget": 5,
+   "uninterruptible": false,
+   "until": "",
+   "until_reads": []
+  },
+  {
+   "collects": [],
+   "confirm": false,
+   "confirm_say": "",
+   "instruction": "Answer in a few words, then steer back to booking the demo. One short sentence.",
+   "name": "off_topic",
+   "next": "",
+   "say": "",
+   "turn_budget": 2,
+   "uninterruptible": false,
+   "until": "",
+   "until_reads": []
+  },
+  {
+   "collects": [],
+   "confirm": false,
+   "confirm_say": "",
+   "instruction": "",
+   "name": "on_failure",
+   "next": "",
+   "say": "No problem, we'll try another time. Goodbye!",
+   "turn_budget": 0,
+   "uninterruptible": false,
+   "until": "",
+   "until_reads": []
+  },
+  {
+   "collects": [],
+   "confirm": false,
+   "confirm_say": "",
+   "instruction": "",
+   "name": "on_success",
+   "next": "",
+   "say": "You're booked, @first_name, for @slot. Goodbye!",
+   "turn_budget": 0,
+   "uninterruptible": false,
+   "until": "",
+   "until_reads": []
+  }
+ ],
+ "schemas": [],
+ "variables": [
+  {
+   "description": "the caller's first name",
+   "item": "string",
+   "key": "string",
+   "kind": "string",
+   "labels": [],
+   "name": "first_name",
+   "nullable": true,
+   "required": true,
+   "schema": "",
+   "value": "string"
+  },
+  {
+   "description": "how many people are on the caller's team",
+   "item": "string",
+   "key": "string",
+   "kind": "number",
+   "labels": [],
+   "name": "team_size",
+   "nullable": true,
+   "required": true,
+   "schema": "",
+   "value": "string"
+  },
+  {
+   "description": "the day and time the caller wants for the demo",
+   "item": "string",
+   "key": "string",
+   "kind": "string",
+   "labels": [],
+   "name": "slot",
+   "nullable": true,
+   "required": true,
+   "schema": "",
+   "value": "string"
+  },
+  {
+   "description": "what a large team gains from the product",
+   "item": "string",
+   "key": "string",
+   "kind": "string",
+   "labels": [],
+   "name": "benefit",
+   "nullable": true,
+   "required": false,
+   "schema": "",
+   "value": "string"
+  },
+  {
+   "description": "how a large team would roll the product out",
+   "item": "string",
+   "key": "string",
+   "kind": "string",
+   "labels": [],
+   "name": "rollout",
+   "nullable": true,
+   "required": false,
+   "schema": "",
+   "value": "string"
+  },
+  {
+   "description": "the two points about a large team, side by side",
+   "item": "string",
+   "key": "string",
+   "kind": "string",
+   "labels": [],
+   "name": "draft",
+   "nullable": true,
+   "required": false,
+   "schema": "",
+   "value": "string"
+  },
+  {
+   "description": "one sentence to tell a large team",
+   "item": "string",
+   "key": "string",
+   "kind": "string",
+   "labels": [],
+   "name": "pitch",
+   "nullable": true,
+   "required": false,
+   "schema": "",
+   "value": "string"
+  }
+ ]
+}
