@@ -92,7 +92,7 @@ impl Default for AgentsConfig {
 }
 
 /// An A2A agent VESPER may ask during a call.
-#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentPeer {
     pub enabled: bool,
@@ -110,6 +110,13 @@ impl AgentPeer {
     /// The tool the LLM asks it with: `ask_<name>`.
     pub fn tool_name(&self) -> String {
         format!("ask_{}", self.name)
+    }
+}
+
+impl Default for AgentPeer {
+    /// On, like a tool: a peer written without `enabled` is offered.
+    fn default() -> Self {
+        Self { enabled: true, name: String::new(), url: String::new(), bearer_token: String::new(), description: String::new() }
     }
 }
 
