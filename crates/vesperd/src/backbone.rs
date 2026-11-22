@@ -90,7 +90,7 @@ pub enum Update {
     /// A call could not start (a live call, if any, is unaffected).
     Failed(String),
     /// The call ended, or its start was cancelled (`record: None`).
-    Ended { reason: Option<String>, record: Option<CallRecord> },
+    Ended { reason: Option<String>, record: Option<Box<CallRecord>> },
     /// The enrolled voice changed.
     Voice(Voice),
     /// The web app's settings were saved.
@@ -622,7 +622,7 @@ impl Actor {
             rec
         });
         info!(target: "vesperd", ?reason, "📴 call ended");
-        self.update(Update::Ended { reason, record: saved });
+        self.update(Update::Ended { reason, record: saved.map(Box::new) });
         Some(run)
     }
 
@@ -677,6 +677,20 @@ async fn until(deadline: Option<tokio::time::Instant>) {
     }
 }
 
+async fn starting(s: Option<&mut Starting>) -> anyhow::Result<SessionHandle> {
+    match s {
+        Some(s) => (&mut s.rx).await.unwrap_or_else(|_| Err(anyhow::anyhow!("session build task died"))),
+        None => std::future::pending().await,
+    }
+}
+
+async fn next(run: Option<&mut Running>) -> Option<SessionEvent> {
+    match run {
+        Some(run) => run.handle.next().await,
+        None => std::future::pending().await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,19 +709,5 @@ mod tests {
         let wait = free_in_ms(&full, now, 5 * min);
         assert!(wait > 0 && used_ms(&full, now + wait) + MIN_CALL_MS <= 5 * min);
         assert_eq!(free_in_ms(&calls, now, 5 * min), 0, "2 min left: a call fits now");
-    }
-}
-
-async fn starting(s: Option<&mut Starting>) -> anyhow::Result<SessionHandle> {
-    match s {
-        Some(s) => (&mut s.rx).await.unwrap_or_else(|_| Err(anyhow::anyhow!("session build task died"))),
-        None => std::future::pending().await,
-    }
-}
-
-async fn next(run: Option<&mut Running>) -> Option<SessionEvent> {
-    match run {
-        Some(run) => run.handle.next().await,
-        None => std::future::pending().await,
     }
 }

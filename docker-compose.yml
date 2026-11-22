@@ -1,0 +1,78 @@
+# VESPER with Docker Compose.
+#
+#   cp deploy/.env.example .env      # optional: first account, sign-up, image tag, domain
+#   docker compose up -d             # pulls ghcr.io/…/vesper (or builds it from this repo)
+#   docker compose logs -f vesper
+#
+# The first start makes /data/config.toml (in the vesper-data volume) from
+# config.example.toml. Put your API keys in it:
+#
+#   docker compose exec -T vesper cat /data/config.toml > config.toml
+#   $EDITOR config.toml
+#   docker compose exec -T vesper sh -c 'cat > /data/config.toml' < config.toml
+#   docker compose restart vesper
+#
+# Accounts: docker compose exec vesper vesper-portal user add|passwd|remove|list …
+#
+# HTTPS (browsers only give the mic to HTTPS pages): set DOMAIN in .env, point its
+# DNS here, open 80 + 443, then:  docker compose --profile https up -d
+#
+# Customise with docker-compose.override.yml (merged automatically; the deploy
+# workflow only replaces this file).
+name: vesper
+
+services:
+  vesper:
+    image: ${VESPER_IMAGE:-ghcr.io/sagardeka-2299/vesper}:${VESPER_TAG:-latest}
+    build: .
+    pull_policy: missing
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      VESPER_MODE: ${VESPER_MODE:-portal}
+    ports:
+      # The portal. With the https profile, set VESPER_BIND=127.0.0.1 in .env so
+      # only Caddy reaches it.
+      - "${VESPER_BIND:-0.0.0.0}:${VESPER_PORT:-8080}:8080"
+      # WebRTC media (UDP). Match it in /data/config.toml:
+      #   [webrtc]
+      #   public_ip = "<this server's public IP>"   # behind NAT / in Docker: required
+      #   port_min = 40000
+      #   port_max = 40100
+      # Publishing a big UDP range through Docker's proxy is slow; for many
+      # concurrent calls use `network_mode: host` (in an override file) instead
+      # of these port mappings.
+      - "40000-40100:40000-40100/udp"
+    volumes:
+      - vesper-data:/data
+    stop_grace_period: 30s   # every user's vesperd ends its call and saves it
+    healthcheck:
+      test: ["CMD", "/opt/vesper/docker-entrypoint.sh", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  caddy:
+    image: caddy:2
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on:
+      - vesper
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}   # set DOMAIN in .env
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"   # HTTP/3
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  vesper-data:
+  caddy-data:
+  caddy-config:

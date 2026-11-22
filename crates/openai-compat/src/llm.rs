@@ -402,11 +402,13 @@ mod tests {
         let prompt = ChatPrompt { system: String::new(), messages: vec![vesper::traits::ChatMessage::user("Weather?")] };
         let tokens: Vec<String> = llm.generate(&prompt).await.unwrap().map(|t| t.unwrap()).collect().await;
         assert_eq!(tokens.concat(), "Let me look. It is sunny.");
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 3, "LLM, tool, LLM");
-        assert!(seen[0].contains("\"tools\":[") && seen[0].contains("\"name\":\"weather\""), "the tool is offered");
-        assert!(seen[1].contains("\"city\":\"Pune\"") && seen[1].to_lowercase().contains("authorization: bearer tok"), "the arguments and token reach the tool: {}", seen[1]);
-        assert!(seen[2].contains("\"tool_call_id\":\"c1\"") && seen[2].contains("sunny") && seen[2].contains("\"tools\":["), "its result goes back");
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 3, "LLM, tool, LLM");
+            assert!(seen[0].contains("\"tools\":[") && seen[0].contains("\"name\":\"weather\""), "the tool is offered");
+            assert!(seen[1].contains("\"city\":\"Pune\"") && seen[1].to_lowercase().contains("authorization: bearer tok"), "the arguments and token reach the tool: {}", seen[1]);
+            assert!(seen[2].contains("\"tool_call_id\":\"c1\"") && seen[2].contains("sunny") && seen[2].contains("\"tools\":["), "its result goes back");
+        }
 
         // A private address is refused unless allowed (a tool in the user's settings).
         let reply = crate::tools::call(&llm.tools, "weather", "{}", false).await;

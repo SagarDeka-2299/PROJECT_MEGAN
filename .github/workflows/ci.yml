@@ -1,0 +1,260 @@
+# CI: lint + test the Rust workspace and the web app, audit dependencies, and
+# build the Docker image (smoke-tested on every run; published to GHCR only for
+# pushes to main and v* tags, once everything else passed).
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # .cargo/config.toml asks for sccache; CI builds without it.
+  RUSTC_WRAPPER: ""
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust:
+    name: Rust (clippy + tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: System packages
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            build-essential pkg-config libasound2-dev cmake
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # PR caches are only readable by that PR: save from main only, so
+          # every PR starts from main's cache and the 10 GB quota is not churned.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Clippy (workspace, default features)
+        env:
+          VESPER_SKIP_MODEL_FETCH: "1"
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (feature variants)
+        env:
+          VESPER_SKIP_MODEL_FETCH: "1"
+        run: |
+          cargo clippy -p vesperd --all-targets --locked --features webrtc-calls -- -D warnings
+          cargo clippy -p vesperd --all-targets --locked --no-default-features --features local -- -D warnings
+          cargo clippy -p vesperd --all-targets --locked --no-default-features --features remote -- -D warnings
+          cargo clippy -p vesper-observe --all-targets --locked --features webrtc -- -D warnings
+
+      # The build scripts fetch ONNX Runtime and the models (size + SHA-256
+      # checked) into ~/.cache/vesper-models; the pins live in these files.
+      - name: Model cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/vesper-models
+          key: vesper-models-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/vesper-build/**', 'crates/*/build.rs') }}
+
+      - name: Build tests (fetches models + ONNX Runtime)
+        run: cargo test --workspace --locked --no-run
+
+      # Tests load ONNX Runtime with `load-dynamic`; outside vesperd's main()
+      # nothing points `ort` at the fetched library, so do it here.
+      - name: Locate ONNX Runtime
+        run: |
+          lib="$(find ~/.cache/vesper-models/onnxruntime -type f -name 'libonnxruntime.so*' | sort -V | tail -n 1)"
+          if [ -z "$lib" ]; then echo "::error::ONNX Runtime was not fetched into ~/.cache/vesper-models"; exit 1; fi
+          echo "ORT_DYLIB_PATH=$lib" >> "$GITHUB_ENV"
+          echo "ONNX Runtime: $lib"
+
+      - name: Test (workspace)
+        run: cargo test --workspace --locked
+
+      - name: Test (WebRTC end to end)
+        run: cargo test -p vesper-observe --features webrtc --locked
+
+  web:
+    name: Web app
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: No web app yet
+        if: hashFiles('web/app/package.json') == ''
+        run: echo "::notice title=Web app::web/app/package.json not found; web steps skipped (the classic web/index.html is embedded)."
+
+      - uses: actions/setup-node@v5
+        if: hashFiles('web/app/package.json') != ''
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/app/package-lock.json
+
+      - name: Install
+        if: hashFiles('web/app/package.json') != ''
+        working-directory: web/app
+        run: npm ci
+
+      - name: Lint
+        if: hashFiles('web/app/package.json') != ''
+        working-directory: web/app
+        run: npm run lint
+
+      - name: Typecheck
+        if: hashFiles('web/app/package.json') != ''
+        working-directory: web/app
+        run: npm run typecheck
+
+      - name: Test
+        if: hashFiles('web/app/package.json') != ''
+        working-directory: web/app
+        run: npm run test
+
+      - name: Build
+        if: hashFiles('web/app/package.json') != ''
+        working-directory: web/app
+        run: |
+          npm run build
+          test -s ../dist/index.html || { echo "::error::npm run build did not write web/dist/index.html"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('web/app/package.json') != ''
+        with:
+          name: vesper-web
+          path: web/dist/index.html
+          if-no-files-found: error
+          retention-days: 14
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Advisories are reported (check run + log) but never block a merge.
+    continue-on-error: true
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: RustSec advisories (cargo audit)
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-node@v5
+        if: ${{ !cancelled() && hashFiles('web/app/package-lock.json') != '' }}
+        with:
+          node-version: 22
+
+      - name: npm audit (web/app)
+        if: ${{ !cancelled() && hashFiles('web/app/package-lock.json') != '' }}
+        working-directory: web/app
+        run: npm audit --audit-level=high
+
+  docker:
+    name: Docker image (build + smoke test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      IMAGE: vesper:ci
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha,scope=vesper
+          cache-to: type=gha,scope=vesper,mode=max
+
+      - name: vesperd runs and accepts the example config
+        run: docker run --rm -e VESPER_CONFIG=/opt/vesper/config.example.toml "$IMAGE" vesperd --check-config
+
+      - name: Portal starts, makes the first account and answers /healthz
+        run: |
+          docker run -d --name vesper-smoke -p 127.0.0.1:8080:8080 \
+            -e ADMIN_USER=ci.smoke@gmail.com -e 'ADMIN_PASSWORD=Ci-Smoke-Passw0rd!' "$IMAGE"
+          ok=""
+          for _ in $(seq 1 60); do
+            if curl -fsS -o /dev/null http://127.0.0.1:8080/healthz; then ok=1; break; fi
+            sleep 1
+          done
+          docker logs vesper-smoke
+          [ -n "$ok" ] || { echo "::error::the portal did not answer GET /healthz within 60 s"; exit 1; }
+          docker exec vesper-smoke vesper-portal user list | grep -q 'cismoke@gmail.com\|ci.smoke@gmail.com' \
+            || { echo "::error::the first account was not created"; exit 1; }
+          docker exec vesper-smoke /opt/vesper/docker-entrypoint.sh healthcheck
+
+      - name: Clean up
+        if: always()
+        run: docker rm -f vesper-smoke >/dev/null 2>&1 || true
+
+  publish:
+    name: Publish image (GHCR)
+    needs: [rust, web, docker]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # metadata-action's `type=sha` tag: sha-<7 chars> (deploy.yml relies on it).
+      DOCKER_METADATA_SHORT_SHA_LENGTH: "7"
+    steps:
+      - uses: actions/checkout@v5
+
+      # GHCR names must be lower case; owners may not be (SagarDeka-2299).
+      - name: Image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vesper" >> "$GITHUB_OUTPUT"
+
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=sha
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Same commit as the `docker` job: every layer comes from its GHA cache.
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          cache-from: type=gha,scope=vesper

@@ -699,9 +699,10 @@ mod tests {
         let h = tokio::spawn(scribe_loop(ctx.clone(), Arc::default(), io, stt, Judge::new(Some(Arc::new(SlowDone))), context));
         seg_tx.send(Speech { pcm: vec![0.1; 160], end_of_turn: true, filler: None, checked: None }).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await; // transcribed, the ruling on its way
-        let mut q = slot.lock().unwrap();
-        *q = Some(format!("I am your maker. {}", q.take().unwrap())); // the Oracle restores the false start
-        drop(q);
+        {
+            let mut q = slot.lock().unwrap();
+            *q = Some(format!("I am your maker. {}", q.take().unwrap())); // the Oracle restores the false start
+        }
         assert!(tokio::time::timeout(Duration::from_millis(500), brain.notified()).await.is_ok(), "the merged query ends the turn");
         ctx.halt.decommission();
         h.await.unwrap();

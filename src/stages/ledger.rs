@@ -359,7 +359,8 @@ mod tests {
     fn playback_end_waits_for_every_queued_segment() {
         let l = Ledger::default();
         let t0 = Instant::now();
-        (l.queued(), l.queued());
+        l.queued();
+        l.queued();
         l.scheduled("first", t0, Duration::from_secs(2), vec![]);
         l.synth_finished(); // the second segment is still in Echo's queue
         assert!(l.playback_end().is_none(), "must not settle on the first segment's end");
@@ -374,7 +375,8 @@ mod tests {
         let t0 = Instant::now();
         l.generated("one two three four");
         l.generated("five six");
-        (l.queued(), l.queued());
+        l.queued();
+        l.queued();
         l.scheduled("one two three four", t0, Duration::from_secs(2), vec![]);
         l.scheduled("five six", t0 + Duration::from_secs(2), Duration::from_secs(1), vec![]);
         l.synth_finished();
@@ -391,7 +393,8 @@ mod tests {
         let l = Ledger::default();
         let t0 = Instant::now();
         l.generated("one two three four");
-        (l.queued(), l.queued());
+        l.queued();
+        l.queued();
         l.scheduled("one two three four", t0, Duration::from_secs(1), vec![]);
         l.synth_finished();
         assert!(l.playback_end().is_none(), "second piece not scheduled yet");
@@ -440,7 +443,8 @@ mod tests {
     fn a_sentence_still_streaming_counts_only_finished_words() {
         let l = Ledger::default();
         l.generated("one two three four");
-        (l.queued(), l.queued());
+        l.queued();
+        l.queued();
         let t0 = Instant::now();
         // The first piece (1 s) knows two words; playback catches up with the stream.
         l.scheduled("one two three four", t0, Duration::from_secs(1), vec![w("one", 0.0, 0.4), w("two", 0.4, 0.9)]);

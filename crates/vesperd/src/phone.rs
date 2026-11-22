@@ -243,7 +243,7 @@ async fn voice(State(phone): State<Arc<Phone>>, uri: axum::http::Uri, headers: H
     if t.inbound == "reject" {
         return xml(provider.reject(false));
     }
-    if !t.allow_from.is_empty() && !t.allow_from.iter().any(|n| *n == from) {
+    if !t.allow_from.is_empty() && !t.allow_from.contains(&from) {
         info!(target: "vesperd", %from, "📵 a call from a number not allowed was refused");
         return xml(provider.reject(false));
     }

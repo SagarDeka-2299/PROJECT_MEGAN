@@ -255,7 +255,9 @@ impl Store {
             "SELECT task, duration_ms, first_byte_ms, COALESCE(output_tokens,0), COALESCE(audio_ms,0), COALESCE(input_tokens,0)
              FROM v_request WHERE outcome = 'ok' AND (?1 IS NULL OR call_id = ?1)",
         )?;
-        let mut rows: std::collections::BTreeMap<String, Vec<(u64, Option<u64>, u64, u64, u64)>> = Default::default();
+        /// One call: duration, first byte, output tokens, audio ms, input tokens.
+        type Call = (u64, Option<u64>, u64, u64, u64);
+        let mut rows: std::collections::BTreeMap<String, Vec<Call>> = Default::default();
         for r in q.query_map(params![call_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, Option<i64>>(2)?.map(|v| v as u64), r.get::<_, i64>(3)? as u64, r.get::<_, i64>(4)? as u64, r.get::<_, i64>(5)? as u64))
         })? {

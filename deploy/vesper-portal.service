@@ -1,0 +1,32 @@
+# VESPER portal as a systemd service: a template, filled in and installed by
+# `SYSTEMD=1 ./deploy/setup-linux.sh` (the @…@ placeholders). Runs as the user
+# who ran the script; restarts whenever it stops.
+#
+#   systemctl status vesper-portal      sudo systemctl restart vesper-portal
+#   tail -f @VESPER_HOME@/portal.log
+[Unit]
+Description=VESPER portal (sign-in; one vesperd per signed-in user)
+Documentation=https://github.com/SagarDeka-2299/PROJECT_MEGAN#-server-setup-linux
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@VESPER_HOME@
+Environment=RUST_LOG=@RUST_LOG@
+ExecStart="@BIN@/vesper-portal" --listen "@LISTEN@" --home "@PORTAL_HOME@" --config "@CONFIG@" --vesperd "@BIN@/vesperd" @FLAGS@
+# Same log file as the tmux way of running it.
+StandardOutput=append:@VESPER_HOME@/portal.log
+StandardError=inherit
+Restart=always
+RestartSec=3
+# SIGTERM: the portal stops every user's vesperd, which ends and saves its call.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

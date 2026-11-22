@@ -957,7 +957,7 @@ mod tests {
         assert!(other.providers["Mine"].extra.is_empty());
         assert!(edit("a|b", serde_json::json!({ "base_url": "https://x.ai/v1" })).is_err(), "names stay plain");
         assert!(edit("bad", serde_json::json!({ "base_url": "ftp://x" })).is_err());
-        assert!(second.with_settings(&serde_json::json!({ "provider_edits": { "Work key": { "remove": true } } })).unwrap().providers.get("Work key").is_none());
+        assert!(!second.with_settings(&serde_json::json!({ "provider_edits": { "Work key": { "remove": true } } })).unwrap().providers.contains_key("Work key"));
         assert!(edit("elevenlabs", serde_json::json!({ "remove": true })).unwrap().providers["elevenlabs"].api_key.is_empty(), "a built-in one stays, without its key");
         assert!(edit("fish", serde_json::json!({ "remove": true })).unwrap_err().to_string().contains("still in use"));
     }

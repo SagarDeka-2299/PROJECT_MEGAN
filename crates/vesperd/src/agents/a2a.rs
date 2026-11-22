@@ -604,7 +604,9 @@ impl Tasks {
         let Some(t) = self.patch(id, |t| {
             if t["status"]["state"] != "canceled" {
                 if let Some(m) = status.get("message").cloned() {
-                    t["history"].as_array_mut().map(|h| h.push(m));
+                    if let Some(h) = t["history"].as_array_mut() {
+                        h.push(m);
+                    }
                 }
                 t["status"] = status.clone();
             }
@@ -619,7 +621,9 @@ impl Tasks {
 
     fn artifact(&self, id: &str, context: &str, artifact: Value) {
         self.patch(id, |t| {
-            t["artifacts"].as_array_mut().map(|a| a.push(artifact.clone()));
+            if let Some(a) = t["artifacts"].as_array_mut() {
+                a.push(artifact.clone());
+            }
         });
         self.emit(id, json!({ "kind": "artifact-update", "taskId": id, "contextId": context, "artifact": artifact, "lastChunk": true }));
     }

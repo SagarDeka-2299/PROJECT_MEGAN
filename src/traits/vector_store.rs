@@ -38,11 +38,14 @@ pub trait VectorStore: Send + Sync + 'static {
     async fn vectors(&self, collection: &str, ids: &[u64]) -> anyhow::Result<HashMap<u64, Vec<f32>>>;
 }
 
+/// One stored item: `(id, vector, payload)`.
+type Item = (u64, Vec<f32>, Value);
+
 /// Exact search over vectors held in memory.
 #[derive(Default)]
 pub struct MemoryStore {
     next: AtomicU64,
-    items: Mutex<HashMap<String, Vec<(u64, Vec<f32>, Value)>>>,
+    items: Mutex<HashMap<String, Vec<Item>>>,
 }
 
 #[async_trait]
