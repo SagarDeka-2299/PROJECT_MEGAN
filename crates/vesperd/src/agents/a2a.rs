@@ -474,8 +474,12 @@ playbook (`add`: a lesson to add, or null to read it). Answer JSON only: {\"skil
             return Err((-32004, "this token may not cancel calls".into()));
         }
         // In the call: end it. Still ringing: hang it up.
-        if task["metadata"]["call_id"].is_string() {
-            let _ = self.hub.end_call().await;
+        if let Some(id) = task["metadata"]["call_id"].as_str() {
+            // Only this task's own call, if it is still the live one.
+            let ours = self.hub.backbone.live.borrow().as_ref().is_some_and(|l| l.call_id.to_string() == id);
+            if ours {
+                let _ = self.hub.end_call().await;
+            }
         } else if let Some(token) = task["metadata"]["token"].as_str() {
             let _ = self.hub.phone.hang_up(Some(token)).await;
         }

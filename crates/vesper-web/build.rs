@@ -5,7 +5,8 @@
 use std::path::Path;
 
 fn main() {
-    let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web");
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let web = Path::new(&manifest).join("../../web");
     let built = web.join("dist/index.html");
     let classic = web.join("index.html");
     println!("cargo:rerun-if-changed={}", built.display());

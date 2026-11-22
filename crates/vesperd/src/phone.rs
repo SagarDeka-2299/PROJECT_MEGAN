@@ -345,6 +345,8 @@ async fn bridge(phone: Arc<Phone>, socket: WebSocket) -> anyhow::Result<()> {
     let tag = pending.options.tag.clone();
     phone.backbone.send(Cmd::StartCall(Origin::Phone, AudioSource::Stream { mic, speaker, latency_ms: PHONE_LATENCY_MS }, pending.options));
     let mut live = phone.backbone.live.clone();
+    // A start that fails closes the line at once instead of after the timeout.
+    let mut updates = phone.backbone.updates.subscribe();
     // Our call's events (once it is live), for barge-ins.
     let mut events: Option<tokio::sync::broadcast::Receiver<vesper::Stamped>> = None;
     let mut director: Option<vesper::Director> = None;
@@ -388,6 +390,9 @@ async fn bridge(phone: Arc<Phone>, socket: WebSocket) -> anyhow::Result<()> {
             }
             ev = next_event(events.as_mut()) => if matches!(ev.event, vesper::SessionEvent::BargeIn | vesper::SessionEvent::PlaybackHeld) {
                 tx.send(Message::text(twilio::clear(&stream_sid))).await?;
+            },
+            u = updates.recv(), if !seen_live => if let Ok(crate::backbone::Update::Failed(why)) = u {
+                break Err(anyhow::anyhow!("the call did not start: {why}"));
             },
             () = tokio::time::sleep(Duration::from_secs(1)), if !seen_live => {
                 if started.elapsed() > Duration::from_secs(20) {
