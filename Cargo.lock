@@ -4301,6 +4301,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vesper-web",
 ]
 
 [[package]]

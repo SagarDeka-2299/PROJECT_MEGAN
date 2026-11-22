@@ -2,25 +2,37 @@
 //! the portal has them. Signing in starts that user's own `vesperd` (its own
 //! config, history, voice, fillers, recordings and port; see [`fleet`]), and
 //! from then on everything the web app asks goes to that process only.
+//! Other agents (MCP, A2A) and the phone provider (Twilio) reach a user's
+//! vesperd without a cookie at `/u/<route>/…` (see [`public`]); vesperd
+//! checks their tokens and signatures itself. Whatever is forwarded is
+//! marked as such (see [`proxy`]), so vesperd never mistakes it for a
+//! client on its own machine.
 //!
 //! ```text
 //! browser ──► vesper-portal ──┬─► vesperd (ann)   127.0.0.1:<port>   users/ann/
 //!   /login, /logout, /        ├─► vesperd (bob)   127.0.0.1:<port>   users/bob/
 //!   everything else: proxied  └─► …
+//! agents, Twilio ──► /u/<route>/{mcp, a2a, healthz, .well-known/agent-card.json, telephony/…}
 //! ```
 //!
 //! Run: `vesper-portal [--listen 127.0.0.1:8080] [--home DIR] [--config FILE]
 //! [--vesperd FILE] [--signup] [--max-signups 5] [--call-minutes-per-hour 5]
-//! [--admin you@gmail.com,…]` (or the `VESPER_PORTAL_*`
+//! [--admin you@gmail.com,…] [--idle-minutes 30]` (or the `VESPER_PORTAL_*`
 //! variables). Accounts are Gmail addresses; see [`auth`] for the password rules.
+//! A user's vesperd stops at sign-out, or once they are signed in nowhere, no
+//! machine used it for `--idle-minutes` and no call runs.
+//! `GET /healthz` tells a monitor the portal is up and how many vesperds run.
 //! Accounts: `vesper-portal user add|passwd|remove <name>`, `vesper-portal user list`.
 
 mod auth;
 mod fleet;
 mod http;
+mod proxy;
+mod public;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -32,9 +44,6 @@ use tracing_subscriber::EnvFilter;
 use crate::auth::{Auth, Refused, COOKIE, SESSION_SECS};
 use crate::fleet::Fleet;
 use crate::http::{Request, Response};
-
-const INDEX: &str = include_str!("../../../web/index.html");
-const LOGIN: &str = include_str!("../../../web/login.html");
 
 /// `--name value`, else `$VESPER_PORTAL_<NAME>`.
 fn setting(name: &str) -> Option<String> {
@@ -57,6 +66,9 @@ struct Settings {
     call_minutes: u32,
     /// Accounts without the call limit (comma-separated Gmail addresses).
     admins: Vec<String>,
+    /// A signed-out user's vesperd stops after this many minutes without
+    /// machines (`/u/` requests), unless a call runs.
+    idle_minutes: u64,
 }
 
 impl Settings {
@@ -71,6 +83,7 @@ impl Settings {
             max_signups: setting("max-signups").map_or(Ok(5), |v| v.parse()).context("--max-signups is a number")?,
             call_minutes: setting("call-minutes-per-hour").map_or(Ok(5), |v| v.parse()).context("--call-minutes-per-hour is a number")?,
             admins: setting("admin").unwrap_or_default().split(',').map(auth::canonical).filter(|a| !a.is_empty()).collect(),
+            idle_minutes: setting("idle-minutes").map_or(Ok(30), |v| v.parse()).context("--idle-minutes is a number")?,
         })
     }
 }
@@ -80,8 +93,29 @@ struct Portal {
     fleet: Fleet,
     signup: bool,
     max_signups: usize,
-    index: String,
+    /// The web app, the classic page and the sign-in page, as served.
+    app: String,
+    classic: String,
     login: String,
+    /// How long machines must leave a signed-out user's vesperd alone before it stops.
+    idle: Duration,
+}
+
+/// `html` with `data-portal="1"` on its first `<html>` tag (put first, so it
+/// wins over one already there); a page without the tag gets one.
+fn mark_portal(html: &str) -> String {
+    const MARK: &str = " data-portal=\"1\"";
+    let lower = html.to_ascii_lowercase(); // same byte offsets
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("<html") {
+        let at = from + i + "<html".len();
+        if lower.as_bytes().get(at).is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/')) {
+            return format!("{}{MARK}{}", &html[..at], &html[at..]);
+        }
+        from = at;
+    }
+    let at = lower.find("<!doctype").and_then(|d| lower[d..].find('>').map(|e| d + e + 1)).unwrap_or(0);
+    format!("{}<html{MARK}>{}", &html[..at], &html[at..])
 }
 
 fn main() -> Result<()> {
@@ -108,27 +142,14 @@ async fn run(mut s: Settings) -> Result<()> {
         fleet: Fleet::new(&s.home, &s.config, &s.vesperd, s.call_minutes, s.admins.clone()),
         signup: s.signup,
         max_signups: s.max_signups,
-        index: INDEX.replacen("<html lang=\"en\">", "<html lang=\"en\" data-portal=\"1\">", 1),
-        login: LOGIN.replacen("data-signup=\"0\"", if s.signup { "data-signup=\"1\"" } else { "data-signup=\"0\"" }, 1),
+        app: mark_portal(vesper_web::APP),
+        classic: mark_portal(vesper_web::CLASSIC),
+        login: vesper_web::LOGIN.replacen("data-signup=\"0\"", if s.signup { "data-signup=\"1\"" } else { "data-signup=\"0\"" }, 1),
+        idle: Duration::from_secs(s.idle_minutes * 60),
     });
     let listener = TcpListener::bind(&s.listen).await.with_context(|| format!("listening on {}", s.listen))?;
-    info!(target: "portal", addr = %listener.local_addr()?, home = %s.home.display(), signup = s.signup, max_signups = s.max_signups, call_minutes_per_hour = s.call_minutes, admins = ?s.admins, "🚪 VESPER portal open");
-    // A user whose session ran out (never signed out) has their VESPER stopped too.
-    let reaper = {
-        let portal = portal.clone();
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
-            loop {
-                every.tick().await;
-                for user in portal.fleet.running().await {
-                    if !portal.auth.signed_in(&user) {
-                        info!(target: "portal", %user, "⌛ session over");
-                        portal.fleet.stop(&user).await;
-                    }
-                }
-            }
-        })
-    };
+    info!(target: "portal", addr = %listener.local_addr()?, home = %s.home.display(), signup = s.signup, max_signups = s.max_signups, call_minutes_per_hour = s.call_minutes, admins = ?s.admins, idle_minutes = s.idle_minutes, app_built = vesper_web::app_built(), "🚪 VESPER portal open");
+    let reaper = tokio::spawn(reap(portal.clone()));
     let accept = {
         let portal = portal.clone();
         tokio::spawn(async move {
@@ -150,10 +171,33 @@ async fn run(mut s: Settings) -> Result<()> {
     Ok(())
 }
 
-/// One request: the portal's own pages, or (signed in) forwarded to the
-/// user's vesperd for the rest of the connection.
+/// Every minute, stop each vesperd nobody needs any more: its user is signed
+/// in nowhere, no machine used it for `--idle-minutes`, and no call runs
+/// (a session that ran out, never signed out, ends here too).
+async fn reap(portal: Arc<Portal>) {
+    let mut every = tokio::time::interval(Duration::from_secs(60));
+    loop {
+        every.tick().await;
+        for (user, port) in portal.fleet.running().await {
+            let needed = portal.auth.signed_in(&user) || !portal.fleet.unused(&user, portal.idle) || fleet::in_call(port).await;
+            if !needed && portal.fleet.stop_if_unused(&user, portal.idle).await {
+                info!(target: "portal", %user, "⌛ signed out, no machine for a while, no call");
+            }
+        }
+    }
+}
+
+/// One request: the portal's own pages, a machine's at `/u/<route>/…`, or
+/// (signed in) forwarded to the user's vesperd.
 async fn serve(p: &Arc<Portal>, mut stream: TcpStream, peer: std::net::SocketAddr) -> Result<()> {
     let Some(req) = Request::read(&mut stream, peer).await? else { return Ok(()) };
+    // Machines: no cookie, and no Origin to check (vesperd checks their tokens and signatures).
+    if req.route().starts_with("/u/") {
+        return machine(p, stream, req).await;
+    }
+    if req.method == "GET" && req.route() == "/healthz" {
+        return send(stream, Response::json(200, &json!({ "status": "ok", "running": p.fleet.count() }))).await;
+    }
     if (req.method == "POST" || req.is_upgrade()) && !req.same_origin() {
         return send(stream, Response::new(403, "text/plain", "wrong origin")).await;
     }
@@ -183,13 +227,14 @@ async fn serve(p: &Arc<Portal>, mut stream: TcpStream, peer: std::net::SocketAdd
             Response::json(200, &json!({})).header("Set-Cookie", cookie(&req, "", 0))
         }
         (_, route) => match user {
-            None if matches!(route, "/" | "/index.html") => Response::redirect("/login"),
+            None if matches!(route, "/" | "/index.html" | "/classic") => Response::redirect("/login"),
             None => Response::json(401, &json!({ "error": "sign in first" })),
             Some(user) => match route {
-                _ if req.is_upgrade() => return proxy(p, stream, req, &user).await,
-                "/" | "/index.html" => Response::page(p.index.clone()),
-                "/portal/me" => Response::json(200, &json!({ "name": user })),
-                _ => return proxy(p, stream, req, &user).await,
+                _ if req.is_upgrade() => return forward(p, stream, &req, &user, &req.path, None).await,
+                "/" | "/index.html" => Response::page(p.app.clone()),
+                "/classic" => Response::page(p.classic.clone()),
+                "/portal/me" => Response::json(200, &me(&req, &user)),
+                _ => return forward(p, stream, &req, &user, &req.path, None).await,
             },
         },
     };
@@ -201,19 +246,62 @@ async fn send(mut stream: TcpStream, r: Response) -> Result<()> {
     Ok(stream.shutdown().await?)
 }
 
+/// What the web app shows the signed-in user: their name, and the base URL
+/// other agents and the phone provider reach their VESPER at.
+fn me(req: &Request, user: &str) -> serde_json::Value {
+    let route = public::route_of(user);
+    let proto = if req.https() { "https" } else { "http" };
+    let host = req.header("host").unwrap_or("localhost");
+    json!({ "name": user, "route": route, "base_url": format!("{proto}://{host}/u/{route}") })
+}
+
+/// `/u/<route>/<rest>`: another agent or the phone provider, without a
+/// cookie. Only [`public::allowed`] paths of an existing account go through,
+/// to `/<rest>` (starting the user's vesperd if need be); anything else is
+/// not found.
+async fn machine(p: &Arc<Portal>, stream: TcpStream, req: Request) -> Result<()> {
+    let target = match public::split(&req.path) {
+        Some((route, rest)) if public::allowed(rest, req.is_upgrade()) => account(p, route).await.map(|user| (user, route, rest)),
+        _ => None,
+    };
+    let Some((user, route, rest)) = target else {
+        return send(stream, Response::json(404, &json!({ "error": "not found" }))).await;
+    };
+    let _in_use = p.fleet.machine(&user);
+    forward(p, stream, &req, &user, rest, Some(&format!("/u/{route}"))).await
+}
+
+/// The account whose route is `route` (few accounts: all are checked).
+async fn account(p: &Arc<Portal>, route: &str) -> Option<String> {
+    let portal = p.clone();
+    match tokio::task::spawn_blocking(move || portal.auth.names()).await {
+        Ok(Ok(names)) => public::user_of(&names, route).map(str::to_string),
+        Ok(Err(e)) => {
+            warn!(target: "portal", "reading the accounts: {e:#}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 /// Hand the connection to `user`'s vesperd (starting it if need be): the
-/// request as it came, then bytes both ways (HTTP or WebSocket).
-async fn proxy(p: &Arc<Portal>, mut stream: TcpStream, req: Request, user: &str) -> Result<()> {
-    let port = match p.fleet.port(user).await {
-        Ok(port) => port,
+/// request rebuilt for `path` (see [`proxy::upstream`]; `prefix` for a
+/// public `/u/<route>` path), then its answer.
+async fn forward(p: &Arc<Portal>, mut stream: TcpStream, req: &Request, user: &str, path: &str, prefix: Option<&str>) -> Result<()> {
+    let vesperd = match p.fleet.port(user).await {
+        Ok(port) => TcpStream::connect(("127.0.0.1", port)).await.map_err(anyhow::Error::from),
+        Err(e) => Err(e),
+    };
+    let vesperd = match vesperd {
+        Ok(v) => v,
         Err(e) => {
-            warn!(target: "portal", user, "vesperd not started: {e:#}");
-            return send(stream, Response::json(502, &json!({ "error": format!("Your VESPER could not start: {e:#}") }))).await;
+            warn!(target: "portal", user, "vesperd not reached: {e:#}");
+            // Machines are not told why (folders, names); the user is.
+            let error = if prefix.is_some() { "This VESPER is not available right now.".to_string() } else { format!("Your VESPER could not start: {e:#}") };
+            return send(stream, Response::json(502, &json!({ "error": error }))).await;
         }
     };
-    let mut upstream = TcpStream::connect(("127.0.0.1", port)).await?;
-    upstream.write_all(&req.raw).await?;
-    tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+    proxy::relay(&mut stream, vesperd, &proxy::upstream(req, path, prefix), req.is_upgrade()).await?;
     Ok(())
 }
 
@@ -335,4 +423,33 @@ fn password() -> Result<String> {
         anyhow::bail!("the passwords differ");
     }
     Ok(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_is_marked_as_served_by_the_portal() {
+        let mark = |html: &str| mark_portal(html);
+        assert_eq!(mark("<!doctype html>\n<html lang=\"en\">\n<head>"), "<!doctype html>\n<html data-portal=\"1\" lang=\"en\">\n<head>");
+        assert_eq!(mark("<!DOCTYPE html><HTML LANG=\"en\" class=\"dark\">"), "<!DOCTYPE html><HTML data-portal=\"1\" LANG=\"en\" class=\"dark\">");
+        assert_eq!(mark("<html>"), "<html data-portal=\"1\">");
+        assert_eq!(mark("<html\n  lang=en>"), "<html data-portal=\"1\"\n  lang=en>");
+        assert_eq!(mark("<htmlish><html lang=en><html>"), "<htmlish><html data-portal=\"1\" lang=en><html>", "the first real one");
+        assert_eq!(mark("<html data-portal=\"0\">"), "<html data-portal=\"1\" data-portal=\"0\">", "the first attribute wins");
+        assert_eq!(mark("<!doctype html><head>"), "<!doctype html><html data-portal=\"1\"><head>", "no tag: one is added");
+        assert_eq!(mark("<p>hi</p>"), "<html data-portal=\"1\"><p>hi</p>");
+        for page in [vesper_web::APP, vesper_web::CLASSIC] {
+            assert_eq!(mark(page).matches("data-portal=\"1\"").count(), page.matches("data-portal=\"1\"").count() + 1);
+        }
+    }
+
+    #[test]
+    fn me_names_the_users_public_base_url() {
+        let head = "GET /portal/me HTTP/1.1\r\nHost: v.example.com\r\nX-Forwarded-Proto: https\r\n\r\n";
+        let req = Request::parse(head.as_bytes(), "127.0.0.1:1".parse().unwrap()).unwrap();
+        let me = me(&req, "annsmith@gmail.com");
+        assert_eq!(me, json!({ "name": "annsmith@gmail.com", "route": "1a0f5da0e3889bd0", "base_url": "https://v.example.com/u/1a0f5da0e3889bd0" }));
+    }
 }
