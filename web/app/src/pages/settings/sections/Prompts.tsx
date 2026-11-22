@@ -1,0 +1,136 @@
+// Prompts: the system prompt and the session instruction with @variables
+// coloured and a picker, then the variables (classic promptsForm, varsEditor).
+
+import { ArrowCounterClockwise, BracketsCurly, LockSimple, Plus, Scroll, SpeakerHigh, Trash } from '@phosphor-icons/react';
+import { useState } from 'react';
+import { Button, Card, CardBody, IconButton, Input, Segmented, Textarea } from '../../../components/ui';
+import { PromptBox } from '../../../features/flows/PromptBox';
+import type { AtItem } from '../../../features/flows/at';
+import { draft, useSettings } from '../draft';
+import { modelsOf } from '../models';
+import { CardHeader, Labelled, ResetButton, SectionHead } from '../parts';
+
+/** The variables a prompt may name: vesperd's own, then the user's. */
+export function promptVars(base: any, cfg: any): { items: AtItem[]; known: Set<string> } {
+  const own = (cfg.context.variables || []).filter((v: any) => v.name);
+  const items: AtItem[] = [...(base.variables || []).map((v: any) => ({ name: v.name, about: v.about })), ...own.map((v: any) => ({ name: v.name, about: (v.value || '').slice(0, 70) || 'Your variable' }))];
+  return { items, known: new Set(items.map((x) => x.name)) };
+}
+
+export default function PromptsSection() {
+  const { base, cfg } = useSettings();
+  const { items, known } = promptVars(base, cfg);
+  return (
+    <>
+      <SectionHead title="Prompts">
+        What VESPER is told before every call. Type <code className="font-mono text-ink-2">@</code> to put a variable in; click one to swap it.
+      </SectionHead>
+      <div className="grid gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+        <div className="grid content-start gap-4">
+          <Card>
+            <CardHeader icon={<Scroll size={16} />} title="System prompt" actions={<ResetButton path="context.system_instruction" />} />
+            <CardBody>
+              <PromptBox label="The system prompt" rows={22} value={cfg.context.system_instruction} onChange={(v) => draft.setAt('context.system_instruction', v)} items={items} known={known} hint="@tts_guide, @tools and @context are filled in for each call." />
+            </CardBody>
+          </Card>
+          <Card>
+            <CardHeader icon={<Scroll size={16} />} title="Session instruction" subtitle="What this kind of call is for (as @session)." actions={<ResetButton path="context.session_instruction" />} />
+            <CardBody>
+              <PromptBox label="Session instruction" rows={4} value={cfg.context.session_instruction} onChange={(v) => draft.setAt('context.session_instruction', v)} items={items} known={known} placeholder="e.g. You answer calls for Acme’s support line." />
+            </CardBody>
+          </Card>
+        </div>
+        <Variables />
+      </div>
+    </>
+  );
+}
+
+function Variables() {
+  const { base, cfg } = useSettings();
+  const offered = modelsOf(base, cfg, 'tts').map((m) => m.id);
+  const models: string[] = (base.tts_guides || []).map((g: any) => g.model).filter((m: string) => offered.includes(m) || m === cfg.tts.model);
+  const [picked, setPicked] = useState<string | null>(null);
+  const model = picked && models.includes(picked) ? picked : models.includes(cfg.tts.model) ? cfg.tts.model : models[0];
+  const auto = (m: string) => (base.tts_guides || []).find((g: any) => g.model === m)?.guide ?? '';
+  const guide = model ? (cfg.tts.guides[model] ?? auto(model)) : '';
+  const vars: any[] = cfg.context.variables;
+  return (
+    <Card className="content-start self-start">
+      <CardHeader
+        icon={<BracketsCurly size={16} />}
+        title="Variables"
+        actions={
+          <Button size="sm" variant="primary" icon={<Plus size={14} />} onClick={() => draft.edit((c) => c.context.variables.push({ name: '', value: '' }))}>
+            New variable
+          </Button>
+        }
+      />
+      <CardBody className="grid gap-3">
+        <div className="grid gap-2 rounded-xl border border-hairline p-3">
+          <div className="flex items-center gap-2">
+            <span className="grid size-7 place-items-center rounded-lg bg-accent-soft text-accent">
+              <SpeakerHigh size={14} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <code className="font-mono text-[13px] text-ink">@tts_guide</code>
+              <p className="text-xs text-muted">How to write for each voice</p>
+            </div>
+            <LockSimple size={14} className="text-muted" aria-label="Built in: can’t be deleted" />
+            {model && cfg.tts.guides[model] != null && <IconButton size="sm" label="Reset to default" icon={<ArrowCounterClockwise size={14} />} onClick={() => draft.edit((c) => delete c.tts.guides[model])} />}
+          </div>
+          {models.length > 0 && (
+            <>
+              {models.length > 1 && <Segmented size="sm" label="Voice model" value={model} onChange={setPicked} options={models.map((m) => ({ value: m, label: m + (m === cfg.tts.model ? ' · in use' : '') }))} className="max-w-full flex-wrap" />}
+              <label htmlFor="guide-text" className="sr-only">{`How to write for ${model}`}</label>
+              <Textarea
+                id="guide-text"
+                rows={12}
+                spellCheck={false}
+                className="font-mono text-[12.5px]"
+                value={guide}
+                onChange={(e) =>
+                  draft.edit((c) => {
+                    if (e.target.value === auto(model) || !e.target.value.trim()) delete c.tts.guides[model];
+                    else c.tts.guides[model] = e.target.value;
+                  })
+                }
+              />
+            </>
+          )}
+        </div>
+        {vars.map((v, i) => {
+          const dup = v.name && vars.findIndex((o) => o.name === v.name) !== i;
+          const builtIn = (base.variables || []).some((b: any) => b.name === v.name);
+          const err = !v.name ? 'Give it a name' : dup ? 'Another variable has this name' : builtIn ? 'This name is built in' : null;
+          return (
+            <div key={i} className="grid gap-2 rounded-xl border border-hairline p-3">
+              <div className="flex items-center gap-2">
+                <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-surface-2 text-muted">
+                  <BracketsCurly size={14} />
+                </span>
+                <span className="font-mono text-sm text-muted">@</span>
+                <Input
+                  aria-label={`Variable ${i + 1} name`}
+                  aria-invalid={err ? true : undefined}
+                  placeholder="name"
+                  spellCheck={false}
+                  className="h-8 font-mono text-[13px]"
+                  value={v.name}
+                  onChange={(e) => draft.edit((c) => (c.context.variables[i].name = e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '')))}
+                />
+                <IconButton label={`Delete @${v.name || `variable ${i + 1}`}`} icon={<Trash size={14} />} onClick={() => draft.edit((c) => c.context.variables.splice(i, 1))} />
+              </div>
+              {err && <p className="text-xs text-error">{err}</p>}
+              <label className="grid gap-1 text-xs text-muted">
+                <Labelled text={`What @${v.name || 'name'} stands for`} />
+                <Textarea rows={3} value={v.value} onChange={(e) => draft.edit((c) => (c.context.variables[i].value = e.target.value))} />
+              </label>
+            </div>
+          );
+        })}
+        {!vars.length && <p className="text-xs text-muted">Your own variables: a name and the text it stands for, e.g. @company for your company’s name and what it does.</p>}
+      </CardBody>
+    </Card>
+  );
+}
