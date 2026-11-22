@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const SCOPES: &[&str] = &["read", "calls", "phone", "learn"];
-/// What every token starts with (and what the portal routes on).
+/// What every token starts with.
 pub const PREFIX: &str = "vsp_";
 
 /// A token as kept (never the secret itself).
