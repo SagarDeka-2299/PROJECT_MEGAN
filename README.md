@@ -26,6 +26,17 @@ the config.
   supervision and a stall watchdog.
 - 🎙️ **Real-time-safe audio**: device callbacks never lock, allocate or log;
   the OS or WebRTC cancels VESPER's own voice.
+- 📡 **WebRTC calls**: the browser talks to VESPER over Opus/UDP (ICE-lite,
+  signalled on the WebSocket), with the WebSocket as the automatic fallback.
+- ☎️ **Phone calls**: inbound and outbound through one telephony interface,
+  Twilio behind it ([docs/telephony.md](docs/telephony.md)).
+- 🤝 **Agents**: other agents use VESPER over **MCP** (`/mcp`) and **A2A**
+  (`/a2a`), with scoped tokens; VESPER asks A2A agents as tools
+  ([docs/agents.md](docs/agents.md)).
+- 📈 **Learns from every call**: after a call, durable background jobs
+  measure it, read the caller's mood line by line (System 1), analyse it and
+  reflect on it (System 2), keeping a decision graph of what changed and why;
+  the lessons it keeps (the playbook) go into every call's prompt.
 - 🔐 **Accounts on a server**: a sign-in portal starts a separate `vesperd`
   for each signed-in user, so calls, history, voice and recordings never mix;
   one script sets up a Linux server ([🐧 Server setup](#-server-setup-linux)).
@@ -55,6 +66,10 @@ crates/
 ├── vesper-link/              shared by both: config, call records, the local (TUI) protocol
 ├── vesper-observe/           the remote protocol: calls over WebSocket (JSON + browser PCM)
 ├── vesper-http/ · vesper-trace/  every provider call through one client, recorded to SQLite
+├── vesper-jobs/              durable background jobs: idempotent, leased, retried, crash-safe (SQLite)
+├── vesper-insight/           call metrics, mood (System 1), analysis + reflection (System 2), decisions, trends
+├── vesper-telephony/         phone calls: the Telephony trait, Twilio (REST, TwiML, signatures, media streams)
+├── vesper-web/               the web pages, embedded (the built web app, else the classic page)
 ├── openai-compat/            STT · turn judge (system 1) · LLM · TTS · embeddings, OpenAI-compatible
 ├── deepgram/                 streaming STT (live WebSocket, batch fallback)
 ├── fish-audio/               streaming TTS with word timings and [emotion] / free-form cues
@@ -63,7 +78,8 @@ crates/
 ├── vad-gate/                 CAM++ speaker check: the VAD once a voice is enrolled; enrollment
 ├── vesper-build/             build-time fetch (Silero copy, CAM++, ONNX Runtime; hash-pinned)
 └── vesper-portal/            sign-in portal: accounts, one vesperd per signed-in user, proxy
-web/index.html                the web app: standalone, dials vesperd's remote door (or the portal)
+web/app/                      the web app (React + TypeScript + Vite) → one self-contained web/dist/index.html
+web/index.html                the classic web app (served at /classic)
 web/login.html                the portal's sign-in page
 deploy/setup-linux.sh         a Linux server from scratch: packages, build, models, account, HTTPS, run
 ```
@@ -95,7 +111,8 @@ each sees calls the other started. Pick what to build:
 | daemon, TUI door only | `cargo build --release -p vesperd --no-default-features --features local,aec-vpio` |
 | TUI only (e.g. rebuilt without the daemon) | `cargo build --release -p vesper-cli` |
 | sign-in portal (many users, see [🔐 Accounts](#-accounts-the-portal)) | `cargo build --release -p vesper-portal` |
-| web app | nothing to build: `web/index.html` is one static file |
+| web app | `cd web/app && npm ci && npm run build` → `web/dist/index.html` (embedded by the next cargo build; without it the classic page is embedded) |
+| browser calls over WebRTC | add `--features webrtc-calls` to vesperd (needs cmake: it builds libopus) |
 
 How the turn judge decides (which model, which prompt) lives only in
 `openai-compat`; the core sees a `TurnVerdict { complete, filler, nudge, repair }`.
@@ -480,6 +497,17 @@ vesper-portal user list                         # accounts, created, last sign-i
 | sign-up stops at this many accounts | `--max-signups` / `VESPER_PORTAL_MAX_SIGNUPS` | `5` |
 | each user's call time in any 60 minutes (0: no limit) | `--call-minutes-per-hour` / `VESPER_PORTAL_CALL_MINUTES_PER_HOUR` | `5` |
 | accounts without that limit (comma-separated) | `--admin` / `VESPER_PORTAL_ADMIN` | none |
+| keep a user's vesperd running this long after machines last used it | `--idle-minutes` / `VESPER_PORTAL_IDLE_MINUTES` | `30` |
+
+**Machines** (agents, Twilio) reach a user's vesperd without a cookie at
+`/u/<route>/…`, where `<route>` is the first 16 hex characters of
+`sha256("vesper-route:" + name)` (the web app shows the URL). Only `mcp`,
+`a2a`, `healthz`, `.well-known/agent-card.json` and `telephony/…` are
+forwarded; vesperd checks agent tokens and Twilio signatures itself. Every
+forwarded request carries `X-Forwarded-*` and `X-Vesper-Proxy`, so vesperd
+never mistakes it for a local client. A user's vesperd keeps running while
+machines use it or a call runs, even when nobody is signed in. `GET /healthz`
+answers without auth.
 
 Every `user` command needs the same `--home` as the running portal. Keep
 `<home>` short (under ~60 characters): each user's `vesperd` puts a Unix
@@ -727,7 +755,8 @@ for 408/429/5xx).
 
 ## 🗺️ Roadmap
 
-- [ ] WebSocket / WebRTC transport (the session is already transport-agnostic)
+- [x] WebSocket / WebRTC transport
+- [x] Phone calls (Twilio), agents over MCP and A2A, call insight and reflection
 - [ ] Voice gate: adapt the voiceprint during a call; show its score live
 - [ ] Durable store behind `Recall` / a retrieval `ContextSource` (vector / graph)
 - [ ] OpenTelemetry per-stage latency metrics
