@@ -597,6 +597,11 @@ impl AppConfig {
             t.check().map_err(|e| anyhow::anyhow!(e))?;
             anyhow::ensure!(!self.tools[..i].iter().any(|o| o.name == t.name), "two tools are named `{}`", t.name);
         }
+        // Each agent VESPER may ask is a tool too.
+        for p in &self.agents.peers {
+            let name = p.tool_name();
+            anyhow::ensure!(!self.tools.iter().any(|t| t.name == name), "agents.peers: `{}` is asked as the tool `{name}`, but a tool already has that name", p.name);
+        }
         self.blueprint.validate()?;
         self.context.validate()?;
         anyhow::ensure!(matches!(self.vad.backend.as_str(), "silero" | "energy"), "vad.backend must be `silero` or `energy`");
@@ -1015,6 +1020,34 @@ mod tests {
 
         sent["tools"][0]["parameters"] = "not json".into();
         assert!(cfg.with_settings(&sent).is_err(), "a bad tool is refused");
+    }
+
+    #[test]
+    fn tools_saved_before_kinds_load_and_agents_keep_clear_of_tool_names() {
+        let p = tmp("old-tools.toml");
+        fs::write(&p, "[[tools]]\nname = \"weather\"\ndescription = \"Today's weather\"\nurl = \"https://example.com/w\"\nmethod = \"GET\"\n").unwrap();
+        let mut cfg = AppConfig::load(&p).unwrap();
+        let t = &cfg.tools[0];
+        assert_eq!((t.kind.as_str(), t.enabled, t.method.as_str(), t.is_agent()), ("", true, "GET", false), "an HTTP tool, as before");
+        cfg.validate().unwrap();
+
+        // An agent tool keeps its kind; a plain one is saved as before, without one.
+        cfg.tools.push(ToolSpec { kind: "a2a".into(), name: "helper".into(), description: "Ask the helper agent".into(), url: "https://agent.example/a2a".into(), ..Default::default() });
+        cfg.validate().unwrap();
+        cfg.save(&p).unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(text.contains("kind = \"a2a\"") && !text.contains("kind = \"\""), "{text}");
+        assert_eq!(AppConfig::load(&p).unwrap(), cfg);
+        let mut get = cfg.clone();
+        get.tools[1].method = "GET".into();
+        assert!(get.validate().unwrap_err().to_string().contains("POST"), "an agent is asked with POST");
+
+        // Each agent VESPER may ask is the tool `ask_<name>`: no tool may have that name.
+        cfg.agents.peers.push(AgentPeer { enabled: true, name: "travel".into(), url: "https://travel.example/a2a".into(), ..Default::default() });
+        cfg.validate().unwrap();
+        cfg.tools[0].name = "ask_travel".into();
+        assert!(cfg.validate().unwrap_err().to_string().contains("`ask_travel`"));
+        fs::remove_file(p).ok();
     }
 
     #[test]

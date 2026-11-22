@@ -130,7 +130,7 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, flow: Option<ve
     let mut context_cfg = cfg.context.clone();
     let tts = &built.backends.tts[0];
     context_cfg.tts_guide = cfg.tts.guides.get(&cfg.tts.model).filter(|g| !g.trim().is_empty()).cloned().unwrap_or_else(|| tts.guide());
-    context_cfg.tools_guide = tools_guide(&cfg.tools);
+    context_cfg.tools_guide = tools_guide(&factory::all_tools(cfg));
     context_cfg.conversation = flow.map(|def| Arc::new(vesper::conversation::Conversation::new(def)));
     if let Some(task) = extras.instructions.filter(|t| !t.trim().is_empty()) {
         let base = context_cfg.session_instruction.trim();

@@ -14,12 +14,17 @@
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 
-/// A tool the LLM can call: an HTTP endpoint. Its arguments go as the JSON body
-/// (POST) or as the query (GET); the reply goes back to the LLM.
+/// A tool the LLM can call: an HTTP endpoint (its arguments go as the JSON
+/// body, POST, or as the query, GET) or another AI agent asked over A2A. The
+/// reply goes back to the LLM.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolSpec {
     pub enabled: bool,
+    /// `""` or `http`: an HTTP endpoint. `a2a`: an agent (Agent2Agent
+    /// protocol, JSON-RPC `message/send` to `url`), asked its `question`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kind: String,
     pub name: String,
     /// When to use it and what it returns: the LLM chooses by this.
     pub description: String,
@@ -36,6 +41,7 @@ impl Default for ToolSpec {
     fn default() -> Self {
         Self {
             enabled: true,
+            kind: String::new(),
             name: String::new(),
             description: String::new(),
             parameters: r#"{"type":"object","properties":{}}"#.into(),
@@ -47,17 +53,28 @@ impl Default for ToolSpec {
 }
 
 impl ToolSpec {
+    /// An agent asked over A2A, not a plain HTTP endpoint.
+    pub fn is_agent(&self) -> bool {
+        self.kind == "a2a"
+    }
+
     /// What is wrong with it, if anything.
     pub fn check(&self) -> Result<(), String> {
         let n = &self.name;
         if n.is_empty() || n.len() > 64 || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
             return Err(format!("tool `{n}`: a name is 1 to 64 letters, digits, _ or -"));
         }
+        if !matches!(self.kind.as_str(), "" | "http" | "a2a") {
+            return Err(format!("tool `{n}`: kind must be http or a2a"));
+        }
         if !self.description.chars().any(|c| !c.is_whitespace()) {
             return Err(format!("tool `{n}`: it needs a description (the LLM chooses by it)"));
         }
         if !matches!(self.method.as_str(), "POST" | "GET") {
             return Err(format!("tool `{n}`: method must be POST or GET"));
+        }
+        if self.is_agent() && self.method != "POST" {
+            return Err(format!("tool `{n}`: an A2A agent is asked with POST"));
         }
         if !(self.url.starts_with("https://") || self.url.starts_with("http://")) {
             return Err(format!("tool `{n}`: the URL must start with http:// or https://"));
@@ -195,5 +212,25 @@ impl ThinkingEngine for EchoLlm {
             "How ", "can ", "I ", "help ", "you ", "today?",
         ];
         Ok(Box::pin(stream::iter(words.into_iter().map(|w| Ok(w.to_string())))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tool_is_an_http_endpoint_or_an_agent() {
+        let http = ToolSpec { name: "weather".into(), description: "The weather".into(), url: "https://example.com/w".into(), ..Default::default() };
+        assert!(http.check().is_ok() && !http.is_agent());
+        let old: ToolSpec = serde_json::from_str(r#"{"name":"weather","description":"The weather","url":"https://example.com/w","method":"GET"}"#).unwrap();
+        assert_eq!((old.kind.as_str(), old.enabled), ("", true), "saved before kinds: an HTTP tool");
+        assert!(!serde_json::to_string(&old).unwrap().contains("kind"), "and saved as before");
+        assert!(serde_json::from_str::<ToolSpec>(r#"{"name":"x","kinds":"a2a"}"#).is_err(), "unknown fields are still refused");
+        let agent = ToolSpec { kind: "a2a".into(), ..http.clone() };
+        assert!(agent.check().is_ok() && agent.is_agent());
+        assert!(ToolSpec { method: "GET".into(), ..agent }.check().unwrap_err().contains("POST"));
+        assert!(ToolSpec { kind: "http".into(), ..http.clone() }.check().is_ok());
+        assert!(ToolSpec { kind: "grpc".into(), ..http }.check().unwrap_err().contains("kind"));
     }
 }
