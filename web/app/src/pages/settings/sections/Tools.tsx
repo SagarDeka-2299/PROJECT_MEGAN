@@ -2,9 +2,9 @@
 // and the A2A agents VESPER can ask (`agents.peers`, each an `ask_<name>` tool).
 
 import { Plug, Plus, Robot, Trash } from '@phosphor-icons/react';
-import { Badge, Button, Card, CardBody, CardHeader, EmptyState, Field, IconButton, Input, Segmented, Switch, Textarea } from '../../../components/ui';
+import { Badge, Button, Card, CardBody, EmptyState, Field, IconButton, Input, Segmented, Switch, Textarea } from '../../../components/ui';
 import { draft, useSettings } from '../draft';
-import { SectionHead, SecretInput } from '../parts';
+import { CardHeader, SectionHead, SecretInput } from '../parts';
 
 /** What is wrong with a tool's arguments schema (JSON Schema text), if anything. */
 export function schemaError(text: string): string | null {

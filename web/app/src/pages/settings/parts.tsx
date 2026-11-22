@@ -244,3 +244,23 @@ export function Disclosure({ title, children, defaultOpen, className }: { title:
 export function Waiting() {
   return <p className="py-10 text-center text-sm text-muted">Waiting for vesperd…</p>;
 }
+
+/** A card's header like the UI kit's, but its subtitle wraps instead of being cut off (settings explain themselves). */
+export function CardHeader({ icon, title, subtitle, actions, className }: { icon?: ReactNode; title: ReactNode; subtitle?: ReactNode; actions?: ReactNode; className?: string }) {
+  return (
+    <header className={cn('flex min-h-12 items-start gap-3 px-4 pt-3', className)}>
+      <div className="min-w-0 flex-1">
+        <h2 className="flex items-center gap-2 text-[13px] font-medium text-ink-2">
+          {icon && (
+            <span className="text-muted" aria-hidden>
+              {icon}
+            </span>
+          )}
+          <span className="truncate">{title}</span>
+        </h2>
+        {subtitle && <p className="mt-0.5 text-xs text-muted">{subtitle}</p>}
+      </div>
+      {actions && <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">{actions}</div>}
+    </header>
+  );
+}

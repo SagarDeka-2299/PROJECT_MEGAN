@@ -33,5 +33,12 @@ const TURN: Record<string, number> = { 'git-branch': 90, 'arrows-split': -90, 'a
 export function Glyph({ name, size = 16, weight = 'fill', className }: { name: string; size?: number; weight?: IconProps['weight']; className?: string }) {
   const C = GLYPHS[name] ?? ChatsCircle;
   const turn = TURN[name];
-  return <C size={size} weight={weight} className={className} style={turn ? { transform: `rotate(${turn}deg)` } : undefined} aria-hidden />;
+  const icon = <C size={size} weight={weight} className={className} aria-hidden />;
+  return turn ? (
+    <span className="inline-flex" style={{ transform: `rotate(${turn}deg)` }} aria-hidden>
+      {icon}
+    </span>
+  ) : (
+    icon
+  );
 }

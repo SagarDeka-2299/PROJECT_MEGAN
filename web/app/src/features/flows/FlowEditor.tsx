@@ -280,7 +280,7 @@ function Editor({ def, locked, tools, onChange, dirty, saving, onSave, onDiscard
       setAdding(null);
       setSelected({ node: fork, job: flowState(fork, d0).work.length });
       setPane(null);
-      setTimeout(fit, 60);
+      setTimeout(fit, 160);
       return;
     }
     const at = [Math.round(position.x), Math.round(position.y)];
@@ -297,7 +297,7 @@ function Editor({ def, locked, tools, onChange, dirty, saving, onSave, onDiscard
     setAdding(null);
     setSelected({ node: name });
     setPane(null);
-    setTimeout(fit, 60);
+    setTimeout(fit, 160);
   };
 
   const removeNode = useCallback(

@@ -62,7 +62,8 @@
 
 /* Shapes tell the elements apart: a step is round, a branch a diamond, parallel work a rounded square. */
 .fnode.k-branch .fmain { border-radius: 28px; transform: rotate(45deg) scale(0.8); }
-.fnode.k-branch .fmain > svg { transform: rotate(-45deg) scale(1.1); }
+.fglyph { display: inline-flex; }
+.fnode.k-branch .fglyph { transform: rotate(-45deg) scale(1.1); }
 .fnode.k-fork .fmain, .fnode.k-gather .fmain { border-radius: 30px; }
 .fnode.k-job.bad .fmain { background: var(--error); }
 

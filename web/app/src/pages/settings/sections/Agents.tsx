@@ -3,13 +3,13 @@
 
 import { Key, Plus, Robot, Trash, Warning } from '@phosphor-icons/react';
 import { useEffect, useState } from 'react';
-import { Badge, Button, Card, CardBody, CardHeader, Dialog, Field, Input, Switch, Tabs, Textarea } from '../../../components/ui';
+import { Badge, Button, Card, CardBody, Dialog, Field, Input, Switch, Tabs, Textarea } from '../../../components/ui';
 import { api } from '../../../lib/api';
 import { connection, useConnection, useTopic } from '../../../lib/connection';
 import { ago } from '../../../lib/format';
 import { baseOf, useSuggestedBase } from '../base';
 import { draft, useSettings } from '../draft';
-import { Labelled, SectionHead, Snippet } from '../parts';
+import { CardHeader, Labelled, SectionHead, Snippet } from '../parts';
 
 export const SCOPES: { id: string; title: string; about: string }[] = [
   { id: 'read', title: 'Read', about: 'Status, call history, transcripts, analytics and the playbook.' },

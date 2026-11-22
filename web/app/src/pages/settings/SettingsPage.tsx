@@ -119,7 +119,7 @@ export default function SettingsPage({ parts }: { parts: string[] }) {
           ))}
         </ul>
       </nav>
-      <div className={cn('min-w-0 flex-1', dirty && !editorOpen && 'pb-20')}>{!cfg ? <Waiting /> : <Body parts={rest} />}</div>
+      <div className={cn('min-w-0 flex-1 [&_.grid>*]:min-w-0', dirty && !editorOpen && 'pb-20')}>{!cfg ? <Waiting /> : <Body parts={rest} />}</div>
       {dirty && !editorOpen && (
         <div role="region" aria-label="Unsaved changes" className="animate-in fixed bottom-4 left-1/2 z-40 flex w-[min(640px,calc(100%-32px))] -translate-x-1/2 items-center gap-2 rounded-full border border-hairline bg-surface py-1.5 pl-4 pr-1.5 shadow-[0_2px_6px_rgba(12,10,9,0.12),0_14px_36px_rgba(12,10,9,0.18)]">
           <span className="size-2 shrink-0 rounded-full bg-warn" aria-hidden />

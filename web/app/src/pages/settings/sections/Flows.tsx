@@ -19,7 +19,7 @@ export default function FlowsSection({ parts }: SectionProps) {
   const example = base.flow_example ? flowRoom(flowNormal(clone(base.flow_example))) : null;
   const mine: any[] = cfg.flows;
   const tools = cfg.tools;
-  const saved = (base.flows || []).map((f: any) => f.name);
+  const saved = [base.flow_example?.name, ...(base.flows || []).map((f: any) => f.name)].filter(Boolean);
   const open = parts[0];
   const show = (name: string | null) => navigate('settings', name === null ? ['flow'] : ['flow', name]);
   const taken = (name: string) => name === example?.name || mine.some((f) => f.name === name);

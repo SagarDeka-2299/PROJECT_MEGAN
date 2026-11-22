@@ -2,11 +2,11 @@
 // reflection and the playbook, and which models do the thinking.
 
 import { ArrowRight, Brain, Lightbulb } from '@phosphor-icons/react';
-import { Button, Card, CardBody, CardHeader, Field, Segmented, Select, Switch } from '../../../components/ui';
+import { Button, Card, CardBody, Field, Segmented, Select, Switch } from '../../../components/ui';
 import { navigate } from '../../../lib/router';
 import { draft, useSettings } from '../draft';
 import { modelsOf, providerOf, secretTitle, type ModelKind } from '../models';
-import { Labelled, NumberSetting, SectionHead } from '../parts';
+import { CardHeader, Labelled, NumberSetting, SectionHead } from '../parts';
 
 const REFLECT = [
   { value: 'auto', label: 'Auto', hint: 'New notes are followed from the next call' },

@@ -5,12 +5,12 @@
 
 import { ArrowDown, ArrowUp, CheckCircle, Cpu, LockSimple, MagnifyingGlass, Play, Plus, Trash, X } from '@phosphor-icons/react';
 import { useEffect, useMemo, useState } from 'react';
-import { Badge, Button, Card, CardBody, CardHeader, Dialog, Field, IconButton, Input, Select, Spinner, Switch, cn } from '../../../components/ui';
+import { Badge, Button, Card, CardBody, Dialog, Field, IconButton, Input, Select, Spinner, Switch, cn } from '../../../components/ui';
 import { connection } from '../../../lib/connection';
 import { checkModel, hearVoice, useHearing } from '../checks';
 import { draft, editProvider, useSettings } from '../draft';
 import { KINDS, MODEL_BUILT_IN, MODEL_TYPES, isOpenRouter, listPrice, modelNote, modelUse, modelsOf, providerOf, secretTitle, type ModelKind, type ModelRow } from '../models';
-import { SectionHead, SecretInput } from '../parts';
+import { CardHeader, SectionHead, SecretInput } from '../parts';
 
 /** Save a provider edit at once (a model added or removed, a secret added or removed), with the typed secret for it. */
 function secretsSave(name: string, edit: Record<string, unknown>, also: Record<string, unknown> = {}) {

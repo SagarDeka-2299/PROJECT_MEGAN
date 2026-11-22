@@ -2,11 +2,11 @@
 
 import { ArrowCounterClockwise, ArrowSquareOut, Info, PlugsConnected } from '@phosphor-icons/react';
 import { useState } from 'react';
-import { Badge, Button, Card, CardBody, CardHeader } from '../../../components/ui';
+import { Badge, Button, Card, CardBody } from '../../../components/ui';
 import { url } from '../../../lib/api';
 import { useConnection } from '../../../lib/connection';
 import { draft, useSettings } from '../draft';
-import { SectionHead } from '../parts';
+import { CardHeader, SectionHead } from '../parts';
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (

@@ -117,7 +117,9 @@ export function FlowNode({ id, data, selected }: NodeProps & { data: StepData })
           <Handle type="source" position={Position.Right} className="fhandle" isConnectable={false} />
         )}
         <div className="fmain">
-          <Glyph name={flowGlyph(s)} size={58} />
+          <span className="fglyph">
+            <Glyph name={flowGlyph(s)} size={58} />
+          </span>
         </div>
         {s.name === 'acknowledge' && (
           <span className="fbadge" title="Calls start here">
@@ -160,7 +162,9 @@ export function StateNode({ id, data }: NodeProps & { data: StepData }) {
       <div className="fdisc">
         <Hidden angles={angles} />
         <div className="fmain">
-          <Glyph name={flowGlyph(s)} size={58} />
+          <span className="fglyph">
+            <Glyph name={flowGlyph(s)} size={58} />
+          </span>
         </div>
         {s.name === 'acknowledge' && (
           <span className="fbadge" title="Calls start here">

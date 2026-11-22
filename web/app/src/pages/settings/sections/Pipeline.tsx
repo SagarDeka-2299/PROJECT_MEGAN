@@ -3,9 +3,9 @@
 
 import { Ear, Gauge, Lightning, Microphone, ShieldCheck, Timer } from '@phosphor-icons/react';
 import type { ReactNode } from 'react';
-import { Card, CardBody, CardHeader, Field, Select, Switch } from '../../../components/ui';
+import { Card, CardBody, Field, Select, Switch } from '../../../components/ui';
 import { draft, getPath, useSettings } from '../draft';
-import { Disclosure, Labelled, NumberSetting, SectionHead, TextSetting } from '../parts';
+import { CardHeader, Disclosure, Labelled, NumberSetting, SectionHead, TextSetting } from '../parts';
 
 function Group({ icon, title, subtitle, children }: { icon: ReactNode; title: string; subtitle?: string; children: ReactNode }) {
   return (

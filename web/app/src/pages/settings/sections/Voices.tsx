@@ -3,7 +3,7 @@
 
 import { Microphone, Pause, Play, Plus, SpeakerHigh, Sparkle, Stop, Trash, UploadSimple, UserSound, X } from '@phosphor-icons/react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Badge, Button, Card, CardBody, CardHeader, Field, IconButton, Input, Select, Switch, cn } from '../../../components/ui';
+import { Badge, Button, Card, CardBody, Field, IconButton, Input, Select, Switch, cn } from '../../../components/ui';
 import { url } from '../../../lib/api';
 import { connection, useConnection } from '../../../lib/connection';
 import { navigate } from '../../../lib/router';
@@ -11,7 +11,7 @@ import { RATE, base64I16, decodeFile, peaks, wavBlob } from '../audio';
 import { hearVoice, useHearing } from '../checks';
 import { draft, useSettings } from '../draft';
 import { modelName, secretTitle } from '../models';
-import { Disclosure, Labelled, NumberSetting, ResetButton, SectionHead, StringList } from '../parts';
+import { CardHeader, Disclosure, Labelled, NumberSetting, ResetButton, SectionHead, StringList } from '../parts';
 import type { SectionProps } from '../SettingsPage';
 
 const MIN_S = 8;

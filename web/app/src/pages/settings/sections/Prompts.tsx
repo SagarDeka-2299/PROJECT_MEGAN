@@ -3,12 +3,12 @@
 
 import { ArrowCounterClockwise, BracketsCurly, LockSimple, Plus, Scroll, SpeakerHigh, Trash } from '@phosphor-icons/react';
 import { useState } from 'react';
-import { Button, Card, CardBody, CardHeader, IconButton, Input, Segmented, Textarea } from '../../../components/ui';
+import { Button, Card, CardBody, IconButton, Input, Segmented, Textarea } from '../../../components/ui';
 import { PromptBox } from '../../../features/flows/PromptBox';
 import type { AtItem } from '../../../features/flows/at';
 import { draft, useSettings } from '../draft';
 import { modelsOf } from '../models';
-import { Labelled, ResetButton, SectionHead } from '../parts';
+import { CardHeader, Labelled, ResetButton, SectionHead } from '../parts';
 
 /** The variables a prompt may name: vesperd's own, then the user's. */
 export function promptVars(base: any, cfg: any): { items: AtItem[]; known: Set<string> } {

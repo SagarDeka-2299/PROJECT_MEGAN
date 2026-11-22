@@ -3,13 +3,13 @@
 
 import { CheckCircle, Phone, PhoneOutgoing, WarningCircle } from '@phosphor-icons/react';
 import { useEffect, useState } from 'react';
-import { Badge, Button, Card, CardBody, CardHeader, Field, Input, Segmented, Select, Textarea } from '../../../components/ui';
+import { Badge, Button, Card, CardBody, Field, Input, Segmented, Select, Textarea } from '../../../components/ui';
 import { api, type PhoneReadiness } from '../../../lib/api';
 import { connection, useConnection, useTopic } from '../../../lib/connection';
 import { navigate } from '../../../lib/router';
 import { baseOf, useSuggestedBase } from '../base';
 import { draft, useSettings } from '../draft';
-import { Disclosure, Labelled, NumberSetting, SectionHead, SecretInput, Snippet, StringList } from '../parts';
+import { CardHeader, Disclosure, Labelled, NumberSetting, SectionHead, SecretInput, Snippet, StringList } from '../parts';
 
 /** An E.164 phone number: `+` and 7–15 digits, not starting with 0 (as vesperd checks). */
 export const isE164 = (n: string) => /^\+[1-9]\d{6,14}$/.test(n);
