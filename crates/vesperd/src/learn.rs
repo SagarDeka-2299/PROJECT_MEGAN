@@ -141,7 +141,10 @@ pub fn brains(cfg: &AppConfig, http: &vesper_http::Http) -> Brains {
 /// The values of the settings a reflection may propose changing.
 fn tunable(cfg: &AppConfig) -> Vec<(String, f64)> {
     let v = serde_json::to_value(cfg).unwrap_or_default();
-    reflect::TUNABLE.iter().filter_map(|(path, ..)| v.pointer(&format!("/{}", path.replace('.', "/"))).and_then(|x| x.as_f64()).map(|x| (path.to_string(), x))).collect()
+    // An f32 setting serialises as its nearest f64 (0.7 → 0.699999988…): read it as written,
+    // or a reflection proposing the value it has would not see that it has it.
+    let as_written = |x: f64| if f64::from(x as f32) == x { (x as f32).to_string().parse().unwrap_or(x) } else { x };
+    reflect::TUNABLE.iter().filter_map(|(path, ..)| v.pointer(&format!("/{}", path.replace('.', "/"))).and_then(|x| x.as_f64()).map(|x| (path.to_string(), as_written(x)))).collect()
 }
 
 fn call_id(job: &JobContext) -> Result<Uuid, JobError> {
@@ -284,3 +287,7 @@ async fn filler_add(ctx: Ctx, job: JobContext) -> Result<Value, JobError> {
     done?;
     Ok(json!({ "added": text }))
 }
+
+#[cfg(test)]
+#[path = "learn_tests.rs"]
+mod tests;

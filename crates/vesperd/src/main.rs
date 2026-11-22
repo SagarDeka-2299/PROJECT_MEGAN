@@ -31,6 +31,8 @@ mod phone;
 #[cfg(feature = "remote")]
 mod remote;
 mod session_runtime;
+#[cfg(all(test, feature = "remote"))]
+mod test_support;
 mod tokens;
 #[cfg(feature = "remote")]
 mod ui;

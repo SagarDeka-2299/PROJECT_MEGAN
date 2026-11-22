@@ -13,6 +13,8 @@
 
 pub mod a2a;
 pub mod mcp;
+#[cfg(test)]
+mod tests;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
