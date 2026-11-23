@@ -65,7 +65,7 @@ pub fn routes(hub: Arc<Hub>, data: &Path) -> anyhow::Result<Router> {
 
 async fn card(State(a): State<Arc<A2a>>, headers: HeaderMap) -> Response {
     let cfg = a.hub.config();
-    if !cfg.agents.enabled {
+    if !cfg.interop.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
     let base = a.hub.base_url(&headers);
@@ -73,15 +73,15 @@ async fn card(State(a): State<Arc<A2a>>, headers: HeaderMap) -> Response {
     let skill = |id: &str, name: &str, description: &str, tags: Value, examples: Value| json!({ "id": id, "name": name, "description": description, "tags": tags, "examples": examples, "inputModes": io, "outputModes": io });
     let body = json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "name": cfg.agents.name,
-        "description": cfg.agents.description,
+        "name": cfg.interop.name,
+        "description": cfg.interop.description,
         "url": format!("{base}/a2a"),
         "preferredTransport": "JSONRPC",
         "additionalInterfaces": [{ "url": format!("{base}/a2a"), "transport": "JSONRPC" }],
-        "provider": { "organization": cfg.agents.name, "url": base },
+        "provider": { "organization": cfg.interop.name, "url": base },
         "version": env!("CARGO_PKG_VERSION"),
         "capabilities": { "streaming": true, "pushNotifications": false, "stateTransitionHistory": true },
-        "securitySchemes": { "bearer": { "type": "http", "scheme": "bearer", "description": "A VESPER agent token (web app: Settings → Agents)" } },
+        "securitySchemes": { "bearer": { "type": "http", "scheme": "bearer", "description": "A VESPER agent token (web app: Settings → Agent access)" } },
         "security": [{ "bearer": [] }],
         "defaultInputModes": io,
         "defaultOutputModes": io,
@@ -295,7 +295,7 @@ impl A2a {
                 let me = self.clone();
                 let who = caller.label("a2a");
                 let (tid, ctx) = (task_id.clone(), context.clone());
-                let worker = tokio::spawn(async move { me.phone_task(&tid, &ctx, DialRequest { to, instructions: Some(instructions), greeting, flow, requested_by: Some(who) }).await });
+                let worker = tokio::spawn(async move { me.phone_task(&tid, &ctx, DialRequest { to, instructions: Some(instructions), greeting, flow, requested_by: Some(who), agent: None }).await });
                 if blocking {
                     let _ = tokio::time::timeout(BLOCKING_LIMIT, worker).await;
                 }
@@ -312,10 +312,10 @@ impl A2a {
                     return Err((-32004, "this token may not steer calls (it needs the `calls` scope)".into()));
                 }
                 let done = match action.as_str() {
-                    "say" => self.hub.say(&words).await,
-                    "tell" => self.hub.tell(&words).await,
-                    "interrupt" => self.hub.interrupt(),
-                    "end" => self.hub.end_call().await,
+                    "say" => self.hub.say(None, &words).await,
+                    "tell" => self.hub.tell(None, &words).await,
+                    "interrupt" => self.hub.interrupt(None),
+                    "end" => self.hub.end_call(None).await,
                     other => Err(format!("unknown action `{other}` (say, tell, interrupt or end)")),
                 };
                 let reply = match done {
@@ -475,11 +475,8 @@ playbook (`add`: a lesson to add, or null to read it). Answer JSON only: {\"skil
         }
         // In the call: end it. Still ringing: hang it up.
         if let Some(id) = task["metadata"]["call_id"].as_str() {
-            // Only this task's own call, if it is still the live one.
-            let ours = self.hub.backbone.live.borrow().as_ref().is_some_and(|l| l.call_id.to_string() == id);
-            if ours {
-                let _ = self.hub.end_call().await;
-            }
+            // Only this task's own call, if it is still live.
+            let _ = self.hub.end_call(Some(id)).await;
         } else if let Some(token) = task["metadata"]["token"].as_str() {
             let _ = self.hub.phone.hang_up(Some(token)).await;
         }

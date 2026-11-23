@@ -1,8 +1,9 @@
-//! The backbone: one actor that owns the config, the call history and the one
-//! live call. The doors — [`crate::local`] (the TUI) and [`crate::remote`]
+//! The backbone: one actor that owns the config, the call history and the
+//! live calls (any number at once, each its agent's). The doors — [`crate::local`] (the TUI) and [`crate::remote`]
 //! (the web app) — only translate their protocol into [`Cmd`]s, and
 //! [`Update`]s plus the [`Live`] call back into their protocol.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +21,9 @@ use crate::session_runtime::{self, AudioSource, SessionExtras, SessionHandle};
 /// How a call is started, beyond the config.
 #[derive(Debug, Clone, Default)]
 pub struct CallOptions {
-    /// The call flow it follows, by name (none: an open conversation).
+    /// The agent it is, by id (none: the first).
+    pub agent: Option<String>,
+    /// The call flow it follows, by name, instead of its agent's (none: the agent's).
     pub flow: Option<String>,
     /// How its audio travels: `local`, `browser`, `webrtc`, `phone`.
     pub channel: String,
@@ -38,6 +41,8 @@ pub struct CallOptions {
     pub max_duration: Option<std::time::Duration>,
     /// Lets whoever started the call find it among the live ones.
     pub tag: Option<String>,
+    /// The asker's token: the call carries it, so the asker knows its own.
+    pub token: u64,
 }
 
 /// What the backbone hands to the background jobs, and reads the playbook from.
@@ -54,8 +59,12 @@ pub enum Cmd {
     SaveSettings(serde_json::Value),
     DeleteHistory(Uuid),
     StartCall(Origin, AudioSource, CallOptions),
-    /// End the live call, or cancel one that is still starting.
-    EndCall,
+    /// End a live call, or cancel one that is still starting.
+    EndCall(Which),
+    /// A call's session was built (the actor's own follow-up).
+    Built(Uuid, anyhow::Result<SessionHandle>),
+    /// From a call's own task.
+    Call(Uuid, CallMsg),
     /// End any call gracefully, then stop.
     Shutdown(oneshot::Sender<()>),
     /// Enroll the user's voice from this recording (mono, input rate).
@@ -70,6 +79,25 @@ pub enum Cmd {
     RemoveFiller(u64),
     /// The fillers changed (a background job finished): read them again.
     RefreshFillers,
+}
+
+/// Which call to end.
+#[derive(Debug, Clone)]
+pub enum Which {
+    Call(Uuid),
+    /// The one started with this token (live, or still starting).
+    Token(u64),
+    /// The one on this machine's devices.
+    Local,
+}
+
+/// What a call's task reports.
+pub enum CallMsg {
+    Event(SessionEvent),
+    /// Its audio went away (the browser disconnected).
+    HungUp,
+    /// `[limits] call_minutes_per_hour` used up.
+    OutOfTime,
 }
 
 /// How an enrollment went.
@@ -97,10 +125,14 @@ pub enum Update {
     Settings(Box<AppConfig>),
 }
 
-/// The live call, as the doors see it.
+/// A live call, as the doors see it.
 #[derive(Clone)]
 pub struct Live {
     pub origin: Origin,
+    /// The agent it is, by name.
+    pub agent_name: String,
+    /// The token its asker started it with.
+    pub token: u64,
     pub observer: Observer,
     pub director: Director,
     pub judge_armed: bool,
@@ -124,7 +156,8 @@ pub struct Live {
 pub struct Backbone {
     cmds: mpsc::UnboundedSender<Cmd>,
     pub updates: broadcast::Sender<Update>,
-    pub live: watch::Receiver<Option<Live>>,
+    /// Every live call, oldest first.
+    pub live: watch::Receiver<Vec<Live>>,
     /// The user's fillers (see [`crate::fillers::list`]).
     pub fillers: watch::Receiver<serde_json::Value>,
     /// The config in use (it changes when settings are saved).
@@ -135,7 +168,8 @@ impl Backbone {
     /// Load the config at `path` (defaults if it fails, and never save over it)
     /// and the history, and start the actor. `traces`: where every provider
     /// call of every call is recorded (`None`: nowhere).
-    /// `vectors`: the vector store every call shares.
+    /// `vectors`: the vector store every call shares. `learn`: the background
+    /// jobs and what they learned (`None`: calls are not analysed).
     pub fn spawn(path: PathBuf, traces: Option<Arc<vesper_trace::Store>>, vectors: Option<Arc<vesper_store::Store>>, learn: Option<Learn>) -> Self {
         let (config, config_error) = match AppConfig::load(&path) {
             Ok(c) => (c, None),
@@ -148,7 +182,7 @@ impl Backbone {
         let history = store.as_ref().and_then(|s| s.list().ok()).unwrap_or_default();
         let (cmds, rx) = mpsc::unbounded_channel();
         let (updates, _) = broadcast::channel(64);
-        let (live_tx, live) = watch::channel(None);
+        let (live_tx, live) = watch::channel(Vec::new());
         let (fillers_tx, fillers) = watch::channel(serde_json::json!([]));
         let (config_tx, config_rx) = watch::channel(Arc::new(config.clone()));
         refresh_fillers(&vectors, &fillers_tx);
@@ -158,7 +192,7 @@ impl Backbone {
                 presets(config.clone(), v.clone(), true, fillers_tx.clone(), learn.as_ref());
             }
         }
-        let actor = Actor { path, config, config_error, config_tx, store, history, traces, vectors, learn, fillers: fillers_tx, updates: updates.clone(), live: live_tx, starting: None, call: None, me: cmds.clone() };
+        let actor = Actor { path, config, config_error, config_tx, learn, store, history, traces, vectors, fillers: fillers_tx, updates: updates.clone(), live: live_tx, starting: HashMap::new(), calls: HashMap::new(), me: cmds.clone() };
         tokio::spawn(actor.run(rx));
         Self { cmds, updates, live, fillers, config: config_rx }
     }
@@ -184,17 +218,21 @@ struct Starting {
     origin: Origin,
     /// When the call must end (`[limits] call_minutes_per_hour`).
     deadline: Option<tokio::time::Instant>,
-    rx: oneshot::Receiver<anyhow::Result<SessionHandle>>,
     cancelled: bool,
-    call_id: Uuid,
+    token: u64,
     tracer: Tracer,
     flow: Option<vesper::conversation::ConversationDef>,
+    /// The settings it runs on (its agent's).
+    cfg: AppConfig,
+    agent: vesper_link::config::AgentDef,
     options: CallOptions,
 }
 
 struct Running {
-    handle: SessionHandle,
-    deadline: Option<tokio::time::Instant>,
+    live: Live,
+    /// Tells its task to end the session; the task ends with it.
+    stop: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
     record: Arc<Mutex<CallRecord>>,
     tracer: Tracer,
     /// The call's clock, its events so far (each is traced, in order), and
@@ -217,9 +255,10 @@ struct Actor {
     vectors: Option<Arc<vesper_store::Store>>,
     fillers: watch::Sender<serde_json::Value>,
     updates: broadcast::Sender<Update>,
-    live: watch::Sender<Option<Live>>,
-    starting: Option<Starting>,
-    call: Option<Running>,
+    live: watch::Sender<Vec<Live>>,
+    /// By call id.
+    starting: HashMap<Uuid, Starting>,
+    calls: HashMap<Uuid, Running>,
     /// For the actor's own follow-ups (blocking work reports back here).
     me: mpsc::UnboundedSender<Cmd>,
 }
@@ -240,7 +279,10 @@ fn presets(config: AppConfig, vectors: Arc<vesper_store::Store>, only_if_missing
     tokio::spawn(async move {
         let store = vectors.scoped(crate::factory::USER);
         if only_if_missing && crate::fillers::has_presets(&store).await {
-            return;
+            if let Err(e) = crate::fillers::add_new_presets(&config, store).await {
+                warn!(target: "vesperd", "new preset fillers not made: {e:#}");
+            }
+            return refresh_fillers(&Some(vectors), &list);
         }
         if let Err(e) = crate::fillers::make_presets(&config, store).await {
             warn!(target: "vesperd", "preset fillers not made: {e:#}");
@@ -277,31 +319,17 @@ fn voice_of(voiceprint: &str) -> Voice {
 
 impl Actor {
     async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
-        loop {
-            let deadline = self.call.as_ref().and_then(|c| c.deadline);
-            tokio::select! {
-                cmd = cmds.recv() => match cmd {
-                    Some(Cmd::Shutdown(done)) => {
-                        if let Some(run) = self.finish(Some("vesperd stopped".into())) {
-                            run.handle.end().await;
-                        }
-                        let _ = done.send(());
-                        return;
-                    }
-                    Some(cmd) => self.on_cmd(cmd),
-                    None => return,
-                },
-                built = starting(self.starting.as_mut()) => self.on_built(built),
-                next = next(self.call.as_mut()) => match next {
-                    Some(ev) => self.on_event(ev),
-                    None => self.end(Some("The browser hung up".into())),
-                },
-                () = until(deadline) => {
-                    let minutes = self.config.limits.call_minutes_per_hour;
-                    info!(target: "vesperd", minutes, "⏱ call time for this hour used up");
-                    self.end(Some(format!("That was your {} for this hour.", call_minutes(minutes))));
+        while let Some(cmd) = cmds.recv().await {
+            if let Cmd::Shutdown(done) = cmd {
+                let ids: Vec<Uuid> = self.calls.keys().copied().collect();
+                let tasks: Vec<_> = ids.into_iter().filter_map(|id| self.finish(id, Some("vesperd stopped".into()))).map(|run| run.task).collect();
+                for task in tasks {
+                    let _ = task.await;
                 }
+                let _ = done.send(());
+                return;
             }
+            self.on_cmd(cmd);
         }
     }
 
@@ -313,10 +341,13 @@ impl Actor {
             Cmd::SaveConfig(config, tx) => {
                 let result = match &self.config_error {
                     Some(e) => Err(format!("not saving over a config that did not load — {e}")),
-                    None => config.save(&self.path).map(|()| {
-                        self.config = *config;
-                        self.config_tx.send_replace(Arc::new(self.config.clone()));
-                    }).map_err(|e| format!("could not save config: {e:#}")),
+                    None => config
+                        .save(&self.path)
+                        .map(|()| {
+                            self.config = *config;
+                            self.config_tx.send_replace(Arc::new(self.config.clone()));
+                        })
+                        .map_err(|e| format!("could not save config: {e:#}")),
                 };
                 let _ = tx.send(result);
             }
@@ -337,13 +368,24 @@ impl Actor {
             }
             Cmd::StartCall(origin, audio, options) => self.start(origin, audio, options),
             Cmd::RefreshFillers => refresh_fillers(&self.vectors, &self.fillers),
-            Cmd::EndCall => self.end(None),
+            Cmd::EndCall(which) => self.end_which(which),
+            Cmd::Built(id, result) => self.on_built(id, result),
+            Cmd::Call(id, CallMsg::Event(ev)) => self.on_event(id, ev),
+            Cmd::Call(id, CallMsg::HungUp) => {
+                let who = if self.calls.get(&id).is_some_and(|c| c.live.channel == "phone") { "The caller hung up" } else { "The browser hung up" };
+                self.end(id, Some(who.into()))
+            }
+            Cmd::Call(id, CallMsg::OutOfTime) => {
+                let minutes = self.config.limits.call_minutes_per_hour;
+                info!(target: "vesperd", minutes, "⏱ call time for this hour used up");
+                self.end(id, Some(format!("That was your {} for this hour.", call_minutes(minutes))));
+            }
             Cmd::Shutdown(_) => unreachable!("handled in run"),
             Cmd::Enroll(pcm, reply) => self.enroll(pcm, reply),
             Cmd::AddFiller(text) => self.filler(Some(text), None),
             Cmd::RemoveFiller(id) => self.filler(None, Some(id)),
             Cmd::EnrollFromMic(seconds, reply) => {
-                if self.call.is_some() || self.starting.is_some() {
+                if !self.calls.is_empty() || !self.starting.is_empty() {
                     let _ = reply.send(Err("End the call first: it is using the mic".into()));
                     return;
                 }
@@ -405,17 +447,23 @@ impl Actor {
     }
 
     fn start(&mut self, origin: Origin, audio: AudioSource, options: CallOptions) {
-        let flow = options.flow.clone();
-        if self.call.is_some() || self.starting.is_some() {
-            return self.update(Update::Failed("A call is already running".into()));
+        let local = |s: &Origin| *s == Origin::Local;
+        if local(&origin) && (self.calls.values().any(|c| local(&c.live.origin)) || self.starting.values().any(|s| local(&s.origin))) {
+            return self.update(Update::Failed("A call is already running on this machine".into()));
         }
-        if let Err(e) = self.config.validate() {
+        let (cfg, agent) = match self.config.for_agent(options.agent.as_deref()) {
+            Ok(found) => found,
+            Err(e) => return self.update(Update::Failed(format!("Cannot start call: {e:#}"))),
+        };
+        if let Err(e) = cfg.validate() {
             return self.update(Update::Failed(format!("Cannot start call: {e:#}")));
         }
-        let flow = match flow.as_deref().map(|name| (name, self.config.flow(name))) {
+        // The flow asked for, else the agent's.
+        let flow_name = options.flow.clone().filter(|f| !f.is_empty()).unwrap_or_else(|| agent.flow.clone());
+        let flow = match (!flow_name.is_empty()).then(|| (flow_name.as_str(), cfg.flow(&flow_name))) {
             None => None,
             Some((name, None)) => return self.update(Update::Failed(format!("Cannot start call: there is no call flow named `{name}`"))),
-            Some((name, Some(def))) => match self.config.flow_ready(&def) {
+            Some((name, Some(def))) => match cfg.flow_ready(&def) {
                 Ok(()) => Some(def),
                 Err(e) => return self.update(Update::Failed(format!("Cannot start call: the flow `{name}` needs fixing: {e}"))),
             },
@@ -427,7 +475,6 @@ impl Actor {
             },
             Err(message) => return self.update(Update::Failed(message)),
         };
-        let cfg = self.config.clone();
         let call_id = Uuid::new_v4();
         let tracer = self.traces.as_ref().map_or_else(Tracer::off, |t| Tracer::new(t.sink(), &call_id.to_string()));
         tracer.call_started(match origin {
@@ -437,12 +484,10 @@ impl Actor {
         });
         let playbook_from = self.learn.as_ref().filter(|_| self.config.insight.playbook).map(|l| (l.insight.clone(), self.config.insight.max_notes as usize));
         let instructions = options.instructions.clone();
-        let (tx, rx) = oneshot::channel();
         let followed = flow.clone();
         // Loading backends and opening devices block: keep them off the actor.
         let rt = tokio::runtime::Handle::current();
-        let session_tracer = tracer.clone();
-        let vectors = self.vectors.clone();
+        let (session_tracer, vectors, me, build_cfg) = (tracer.clone(), self.vectors.clone(), self.me.clone(), cfg.clone());
         // The whole call as one recording, next to its provider audio (served at /audio/<call>/call.wav).
         let recording = self.traces.is_some().then(|| vesper_link::local::socket_path().with_file_name("trace-audio").join(call_id.to_string()).join("call.wav"));
         tokio::task::spawn_blocking(move || {
@@ -454,21 +499,21 @@ impl Actor {
                     None
                 }
             });
-            let extras = SessionExtras { instructions, playbook };
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(session_runtime::build_session(&cfg, audio, flow, session_tracer, vectors, recording, extras))));
+            let extras = SessionExtras { call_id: Some(call_id), instructions, playbook };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(session_runtime::build_session(&build_cfg, audio, flow, session_tracer, vectors, recording, extras))));
             let result = outcome.unwrap_or_else(|p| {
                 let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-string panic".into());
                 Err(anyhow::anyhow!("panic during backend init: {msg}"))
             });
-            let _ = tx.send(result);
+            let _ = me.send(Cmd::Built(call_id, result));
         });
-        info!(target: "vesperd", ?origin, "📞 starting a call");
-        self.starting = Some(Starting { origin, deadline, rx, cancelled: false, call_id, tracer, flow: followed, options });
+        info!(target: "vesperd", ?origin, agent = %agent.name, "📞 starting a call");
+        self.starting.insert(call_id, Starting { origin, deadline, cancelled: false, token: options.token, tracer, flow: followed, cfg, agent, options });
         self.update(Update::Starting(origin));
     }
 
-    fn on_built(&mut self, result: anyhow::Result<SessionHandle>) {
-        let Some(Starting { origin, deadline, cancelled, call_id, tracer, flow, options, .. }) = self.starting.take() else { return };
+    fn on_built(&mut self, call_id: Uuid, result: anyhow::Result<SessionHandle>) {
+        let Some(Starting { origin, deadline, cancelled, token, tracer, flow, cfg, agent, options }) = self.starting.remove(&call_id) else { return };
         let handle = match result {
             Ok(handle) if cancelled => {
                 tracer.call_ended();
@@ -482,7 +527,7 @@ impl Actor {
                 return self.update(Update::Failed(format!("Cannot start call: {e:#}")));
             }
         };
-        let c = &self.config;
+        let c = &cfg;
         let mut record = CallRecord::with_id(
             call_id,
             route(&c.stt.provider, &c.stt.model),
@@ -491,6 +536,7 @@ impl Actor {
             c.vad.backend.clone(),
         );
         record.flow = flow.and_then(|f| serde_json::to_value(f).ok());
+        (record.agent, record.agent_name) = (agent.id.clone(), agent.name.clone());
         record.channel = options.channel.clone();
         record.direction = options.direction.clone();
         record.peer = options.peer.clone();
@@ -506,6 +552,8 @@ impl Actor {
         }
         let live = Live {
             origin,
+            agent_name: agent.name.clone(),
+            token,
             observer: handle.observer.clone(),
             director: handle.director.clone(),
             judge_armed: handle.judge_armed,
@@ -517,14 +565,23 @@ impl Actor {
             peer: options.peer.clone(),
             tag: options.tag.clone(),
         };
-        info!(target: "vesperd", ?origin, %call_id, "📞 call live");
-        self.call = Some(Running { handle, deadline, record, tracer, started: std::time::Instant::now(), events: 0, state: serde_json::Value::Null });
-        self.live.send_replace(Some(live));
+        info!(target: "vesperd", ?origin, %call_id, agent = %agent.name, "📞 call live");
+        let (stop, stopped) = oneshot::channel();
+        let (vectors, list) = (self.vectors.clone(), self.fillers.clone());
+        let task = run_call(handle, call_id, deadline, self.me.clone(), stopped, move || refresh_fillers(&vectors, &list));
+        self.calls.insert(call_id, Running { live, stop: Some(stop), task, record, tracer, started: std::time::Instant::now(), events: 0, state: serde_json::Value::Null });
+        self.publish();
     }
 
-    fn on_event(&mut self, ev: SessionEvent) {
-        let Some(run) = &mut self.call else { return };
-        run.handle.flush_on(&ev);
+    /// Every live call, to the doors (oldest first).
+    fn publish(&self) {
+        let mut all: Vec<&Running> = self.calls.values().collect();
+        all.sort_by_key(|r| r.started);
+        self.live.send_replace(all.into_iter().map(|r| r.live.clone()).collect());
+    }
+
+    fn on_event(&mut self, id: Uuid, ev: SessionEvent) {
+        let Some(run) = self.calls.get_mut(&id) else { return };
         {
             let mut record = run.record.lock().unwrap_or_else(|p| p.into_inner());
             record.apply(&ev);
@@ -540,21 +597,27 @@ impl Actor {
             run.state = state;
         }
         match ev {
-            SessionEvent::Fatal(e) => self.end(Some(format!("Call ended: {e}"))),
-            SessionEvent::ConversationEnded { success: true, .. } => self.end(Some("The conversation reached its goal.".into())),
-            SessionEvent::ConversationEnded { reason, .. } => self.end(Some(format!("The conversation ended without reaching its goal: {reason}"))),
+            SessionEvent::Fatal(e) => self.end(id, Some(format!("Call ended: {e}"))),
+            SessionEvent::ConversationEnded { success: true, .. } => self.end(id, Some("The conversation reached its goal.".into())),
+            SessionEvent::ConversationEnded { reason, .. } => self.end(id, Some(format!("The conversation ended without reaching its goal: {reason}"))),
             _ => {}
         }
     }
 
-    fn end(&mut self, reason: Option<String>) {
-        if let Some(run) = self.finish(reason) {
-            let (vectors, list) = (self.vectors.clone(), self.fillers.clone());
-            tokio::spawn(async move {
-                run.handle.end().await; // graceful teardown off the actor
-                refresh_fillers(&vectors, &list); // what the call learned
-            });
+    fn end_which(&mut self, which: Which) {
+        let found = match which {
+            Which::Call(id) => Some(id),
+            Which::Token(t) => self.calls.iter().find(|(_, r)| r.live.token == t).map(|(id, _)| *id).or_else(|| self.starting.iter().find(|(_, s)| s.token == t).map(|(id, _)| *id)),
+            Which::Local => self.calls.iter().find(|(_, r)| r.live.origin == Origin::Local).map(|(id, _)| *id).or_else(|| self.starting.iter().find(|(_, s)| s.origin == Origin::Local).map(|(id, _)| *id)),
+        };
+        if let Some(id) = found {
+            self.end(id, None);
         }
+    }
+
+    /// End call `id` (its task tears the session down), or cancel its start.
+    fn end(&mut self, id: Uuid, reason: Option<String>) {
+        let _ = self.finish(id, reason);
     }
 
     /// Add (`text`, spoken in the user's cloned voice) or remove (`id`) a
@@ -586,19 +649,23 @@ impl Actor {
         });
     }
 
-    /// Stop the call (or cancel its start), save it and tell everyone; the
-    /// caller tears the session down.
-    fn finish(&mut self, reason: Option<String>) -> Option<Running> {
-        if let Some(s) = &mut self.starting {
+    /// Stop call `id` (or cancel its start), save it and tell everyone; its
+    /// task tears the session down.
+    fn finish(&mut self, id: Uuid, reason: Option<String>) -> Option<Running> {
+        crate::repl::end(id); // its code mode REPL goes with it
+        if let Some(s) = self.starting.get_mut(&id) {
             if !s.cancelled {
                 s.cancelled = true;
                 self.update(Update::Ended { reason: Some(reason.unwrap_or_else(|| "Call start cancelled".into())), record: None });
             }
             return None;
         }
-        let run = self.call.take()?;
+        let mut run = self.calls.remove(&id)?;
         run.tracer.call_ended();
-        self.live.send_replace(None);
+        if let Some(stop) = run.stop.take() {
+            let _ = stop.send(());
+        }
+        self.publish();
         let mut rec = run.record.lock().unwrap_or_else(|p| p.into_inner()).clone();
         rec.ended_at = Some(chrono::Utc::now());
         let saved = (!rec.transcript.is_empty()).then(|| {
@@ -621,7 +688,7 @@ impl Actor {
             }
             rec
         });
-        info!(target: "vesperd", ?reason, "📴 call ended");
+        info!(target: "vesperd", ?reason, %id, "📴 call ended");
         self.update(Update::Ended { reason, record: saved.map(Box::new) });
         Some(run)
     }
@@ -677,18 +744,34 @@ async fn until(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-async fn starting(s: Option<&mut Starting>) -> anyhow::Result<SessionHandle> {
-    match s {
-        Some(s) => (&mut s.rx).await.unwrap_or_else(|_| Err(anyhow::anyhow!("session build task died"))),
-        None => std::future::pending().await,
-    }
-}
-
-async fn next(run: Option<&mut Running>) -> Option<SessionEvent> {
-    match run {
-        Some(run) => run.handle.next().await,
-        None => std::future::pending().await,
-    }
+/// A live call's own task: it owns the session, passes its events to the
+/// actor (after flushing playback on a barge-in or hold), watches its time,
+/// and ends the session when told (`stop`), then runs `after`.
+fn run_call(mut handle: SessionHandle, id: Uuid, deadline: Option<tokio::time::Instant>, me: mpsc::UnboundedSender<Cmd>, mut stop: oneshot::Receiver<()>, after: impl FnOnce() + Send + 'static) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut over = false; // reported its end: waits to be stopped
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                () = until(deadline), if !over => {
+                    over = true;
+                    let _ = me.send(Cmd::Call(id, CallMsg::OutOfTime));
+                }
+                ev = handle.next(), if !over => match ev {
+                    Some(ev) => {
+                        handle.flush_on(&ev);
+                        let _ = me.send(Cmd::Call(id, CallMsg::Event(ev)));
+                    }
+                    None => {
+                        over = true;
+                        let _ = me.send(Cmd::Call(id, CallMsg::HungUp));
+                    }
+                },
+            }
+        }
+        handle.end().await; // graceful teardown
+        after();
+    })
 }
 
 #[cfg(test)]

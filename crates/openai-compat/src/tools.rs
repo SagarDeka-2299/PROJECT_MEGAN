@@ -30,11 +30,16 @@ pub(crate) fn declarations(tools: &[ToolSpec]) -> Vec<Value> {
 
 /// Call the tool named `name` with `arguments` (JSON text); what goes back to
 /// the LLM, failures included (it can then tell the user).
-pub(crate) async fn call(tools: &[ToolSpec], name: &str, arguments: &str, allow_local: bool) -> String {
+pub(crate) async fn call(tools: &[ToolSpec], runner: Option<&dyn vesper::traits::ToolRunner>, name: &str, arguments: &str, allow_local: bool) -> String {
     let Some(tool) = tools.iter().find(|t| t.name == name) else {
         return json!({ "error": format!("no tool named {name}") }).to_string();
     };
-    let reply = if tool.is_agent() { ask(tool, arguments, allow_local).await } else { request(tool, arguments, allow_local).await };
+    let reply = match (tool.is_http() && !(tool.background && runner.is_some()), runner) {
+        _ if tool.is_agent() => ask(tool, arguments, allow_local).await,
+        (true, _) => request(tool, arguments, allow_local).await,
+        (false, Some(r)) => r.run(tool, arguments).await,
+        (false, None) => Err(anyhow::anyhow!("nothing here runs {} tools", tool.kind)),
+    };
     match reply {
         Ok(reply) => {
             tracing::info!(target: "llm_openai", tool = name, bytes = reply.len(), "🔧 tool called");
@@ -284,7 +289,7 @@ mod tests {
     }
 
     async fn ask_helper(tools: &[ToolSpec], question: &str) -> String {
-        call(tools, "ask_helper", &json!({ "question": question }).to_string(), true).await
+        call(tools, None, "ask_helper", &json!({ "question": question }).to_string(), true).await
     }
 
     /// Each kind of answer reaches the LLM in words; the question goes as a
@@ -323,13 +328,13 @@ mod tests {
         assert_eq!(ask_helper(&tools, "Call nobody").await, "The agent could not do it: its task failed (task t3).\nNobody answered.");
 
         // Arguments without a `question` go whole; with nothing to ask, nothing is sent.
-        assert_eq!(call(&tools, "ask_helper", r#"{"city":"Pune"}"#, true).await, r#"You said: {"city":"Pune"}"#);
+        assert_eq!(call(&tools, None, "ask_helper", r#"{"city":"Pune"}"#, true).await, r#"You said: {"city":"Pune"}"#);
         let sent = seen.lock().unwrap().len();
-        assert!(call(&tools, "ask_helper", "{}", true).await.contains("no question to ask"));
+        assert!(call(&tools, None, "ask_helper", "{}", true).await.contains("no question to ask"));
         assert_eq!(seen.lock().unwrap().len(), sent);
 
         // An agent on a private address is refused unless allowed, like any tool.
-        let reply = call(&tools, "ask_helper", r#"{"question":"Hi"}"#, false).await;
+        let reply = call(&tools, None, "ask_helper", r#"{"question":"Hi"}"#, false).await;
         assert!(reply.contains("not on the public internet"), "{reply}");
         assert_eq!(seen.lock().unwrap().len(), sent);
     }

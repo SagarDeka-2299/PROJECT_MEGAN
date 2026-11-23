@@ -1,4 +1,4 @@
-// Agents: other agents using VESPER over MCP and A2A — the endpoints, tokens
+// Agent access: other agents using VESPER over MCP and A2A — the endpoints, tokens
 // (shown once), and how to connect each kind of client.
 
 import { Key, Plus, Robot, Trash, Warning } from '@phosphor-icons/react';
@@ -35,9 +35,9 @@ export function guides(base: string, token = TOKEN) {
   };
 }
 
-export default function AgentsSection() {
+export default function InteropSection() {
   const { cfg } = useSettings();
-  const a = cfg.agents;
+  const a = cfg.interop;
   const suggested = useSuggestedBase();
   const base = baseOf(a.public_url, suggested.url);
   const urlError = a.public_url && !/^https?:\/\//.test(a.public_url) ? 'Must start with https:// (or http://)' : null;
@@ -46,27 +46,27 @@ export default function AgentsSection() {
   const g = guides(base, secret ?? TOKEN);
   return (
     <>
-      <SectionHead title="Agents">Let other agents — Claude Code, Codex, any MCP client or A2A agent — read VESPER’s calls, steer a live call or place phone calls, with a token you make here.</SectionHead>
+      <SectionHead title="Agent access">Let other agents — Claude Code, Codex, any MCP client or A2A agent — read VESPER’s calls, steer a live call or place phone calls, with a token you make here.</SectionHead>
       <div className="grid gap-4">
         <Card>
           <CardHeader icon={<Robot size={16} />} title="VESPER as an agent" subtitle="What other agents see." />
           <CardBody className="grid gap-4">
-            <Switch checked={!!a.enabled} onChange={(v) => draft.setAt('agents.enabled', v)} label="Let other agents use VESPER" hint="Off: /mcp and /a2a answer no one." />
+            <Switch checked={!!a.enabled} onChange={(v) => draft.setAt('interop.enabled', v)} label="Let other agents use VESPER" hint="Off: /mcp and /a2a answer no one." />
             <div className="grid gap-4 sm:grid-cols-2">
-              <Field label={<Labelled text="Name" path="agents.name" />} hint="In the agent card.">
-                {(p) => <Input {...p} value={a.name} onChange={(e) => draft.setAt('agents.name', e.target.value)} />}
+              <Field label={<Labelled text="Name" path="interop.name" />} hint="In the agent card.">
+                {(p) => <Input {...p} value={a.name} onChange={(e) => draft.setAt('interop.name', e.target.value)} />}
               </Field>
-              <Field label={<Labelled text="Public URL" path="agents.public_url" />} hint={`Where agents reach this vesperd. Empty: taken from each request${suggested.from === 'portal' ? '; behind the portal it is your own URL' : ''}.`} error={urlError}>
-                {(p) => <Input {...p} type="url" spellCheck={false} placeholder={suggested.url} value={a.public_url} onChange={(e) => draft.setAt('agents.public_url', e.target.value)} />}
+              <Field label={<Labelled text="Public URL" path="interop.public_url" />} hint={`Where agents reach this vesperd. Empty: taken from each request${suggested.from === 'portal' ? '; behind the portal it is your own URL' : ''}.`} error={urlError}>
+                {(p) => <Input {...p} type="url" spellCheck={false} placeholder={suggested.url} value={a.public_url} onChange={(e) => draft.setAt('interop.public_url', e.target.value)} />}
               </Field>
             </div>
             {!a.public_url && suggested.from === 'portal' && (
-              <Button size="sm" variant="ghost" className="justify-self-start" onClick={() => draft.setAt('agents.public_url', suggested.url)}>
+              <Button size="sm" variant="ghost" className="justify-self-start" onClick={() => draft.setAt('interop.public_url', suggested.url)}>
                 Use {suggested.url}
               </Button>
             )}
-            <Field label={<Labelled text="Description" path="agents.description" />} hint="What other agents are told VESPER does.">
-              {(p) => <Textarea {...p} rows={2} value={a.description} onChange={(e) => draft.setAt('agents.description', e.target.value)} />}
+            <Field label={<Labelled text="Description" path="interop.description" />} hint="What other agents are told VESPER does.">
+              {(p) => <Textarea {...p} rows={2} value={a.description} onChange={(e) => draft.setAt('interop.description', e.target.value)} />}
             </Field>
             <div className="grid gap-3 sm:grid-cols-3">
               <Snippet label="MCP endpoint" text={g.mcp} />
@@ -137,7 +137,7 @@ function Tokens({ onSecret }: { onSecret: (s: string | null) => void }) {
     if (revoking !== id) return setRevoking(id);
     setRevoking(null);
     try {
-      await connection.rpc('agents.token.revoke', { id });
+      await connection.rpc('interop.token.revoke', { id });
       setFetched((f) => f?.filter((t) => t.id !== id) ?? f);
       connection.notify('Token revoked', 'success');
     } catch (e) {
@@ -204,7 +204,7 @@ function NewToken({ onClose, onMade }: { onClose: () => void; onMade: (t: any, s
     setBusy(true);
     setError(null);
     try {
-      const r = await connection.rpc<{ token: any; secret: string }>('agents.token.create', { name: name.trim(), scopes });
+      const r = await connection.rpc<{ token: any; secret: string }>('interop.token.create', { name: name.trim(), scopes });
       setSecret(r.secret);
       onMade(r.token, r.secret);
     } catch (e) {

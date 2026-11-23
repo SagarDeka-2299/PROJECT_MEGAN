@@ -105,4 +105,26 @@ describe('connection', () => {
     c.close();
     vi.unstubAllGlobals();
   });
+
+  it('lists every live call, follows a new one when following none, and watches on request', () => {
+    vi.stubGlobal('WebSocket', FakeSocket as any);
+    const c = new Connection('h:1');
+    c.connect();
+    const ws = FakeSocket.last!;
+    ws.onopen?.();
+    ws.receive({ kind: 'hello', control: true });
+    ws.receive({ kind: 'calls', calls: [{ id: 'p1', agent: 'Sales', own: false, watching: false }] });
+    expect(c.state.calls.map((x) => x.id)).toEqual(['p1']);
+    expect(ws.sent.at(-1)).toEqual({ op: 'watch', call: 'p1' });
+    ws.receive({ kind: 'call_started', audio: null, id: 'p1', agent: 'Sales' });
+    expect([c.state.call.id, c.state.call.agent, c.state.call.own]).toEqual(['p1', 'Sales', null]);
+    // Already following one: a second call is listed, not followed.
+    const before = ws.sent.length;
+    ws.receive({ kind: 'calls', calls: [{ id: 'p1', agent: 'Sales', own: false, watching: true }, { id: 'p2', agent: 'Support', own: false, watching: false }] });
+    expect(ws.sent.length).toBe(before);
+    c.watch('p2');
+    expect(ws.sent.at(-1)).toEqual({ op: 'watch', call: 'p2' });
+    c.close();
+    vi.unstubAllGlobals();
+  });
 });

@@ -349,7 +349,7 @@ async fn start(
     let ledger = Arc::new(Ledger::default());
     let (sentence_tx, sentences) = mpsc::channel(ctx.spec.text_queue_capacity);
     let llm_turn = |query: String, note: Option<String>, cache: Option<Arc<SemanticCache>>, user_turn: bool| {
-        let brain = Brain { ctx: ctx.clone(), llm: llm.clone(), context: context.clone(), cache, check: io.check.clone(), tokens: io.tokens };
+        let brain = Brain { ctx: ctx.clone(), llm: llm.clone(), judge: io.judge.clone(), context: context.clone(), cache, check: io.check.clone(), tokens: io.tokens };
         Owned(tokio::spawn(think(brain, query, note, user_turn, sentence_tx.clone(), ledger.clone())))
     };
     // A reply can follow audio still playing: the LLM is told what that says.
@@ -569,24 +569,48 @@ async fn answered_in_passing(c: Arc<crate::conversation::Conversation>, context:
 }
 
 /// A fork's or an AI call's work, while the reply waits: all of it at once.
-async fn run_work(c: &crate::conversation::Conversation, llm: &Llm, ctx: &Ctx, tx: &mpsc::Sender<String>, ledger: &Ledger) {
+async fn run_work(c: &crate::conversation::Conversation, llm: &Llm, judge: &Judge, ctx: &Ctx, tx: &mpsc::Sender<String>, ledger: &Ledger) {
     use crate::conversation::TaskKind;
     while let Some(job) = c.work_due() {
         if !job.say.trim().is_empty() {
             send(ctx, tx, ledger, job.say.clone()).await;
         }
-        let names: Vec<String> = job.tasks.iter().map(|t| t.writes.clone()).collect();
+        let names: Vec<String> = job.tasks.iter().flat_map(|t| match &t.what {
+            TaskKind::Decide { asks, .. } => asks.iter().flat_map(|(_, q)| q.written()).collect(),
+            _ => vec![t.writes.clone()],
+        }).collect();
         let tasks = job.tasks.into_iter().map(|task| async move {
             let started = Instant::now();
+            let ms = || started.elapsed().as_millis() as u64;
             let result = match task.what {
                 TaskKind::Done(result) => Ok(result),
-                TaskKind::Prompt(prompt) => ask(llm, &prompt, None).await,
-                TaskKind::PromptWith { prompt, tool } => ask(llm, &prompt, Some(Arc::new(MustCall::new(tool)))).await,
+                TaskKind::Fail(e) => Err(e),
+                TaskKind::Prompt(prompt) => ask(llm, &ctx.media, &prompt, None).await,
+                TaskKind::PromptWith { prompt, tool } => ask(llm, &ctx.media, &prompt, Some(Arc::new(MustCall::new(tool)))).await,
+                TaskKind::Structured { prompt, schema } => ask_json(llm, &ctx.media, &prompt, &schema).await,
                 TaskKind::Tool { name, args } => llm.run_tool(&name, &args).await.map_err(|e| format!("{e:#}")).and_then(tool_reply),
+                TaskKind::Decide { state, questions, asks } => {
+                    let answers = judge.ask(&ctx.media.parts(&state), &questions).await.map_err(|e| format!("{e:#}"));
+                    return asks.into_iter().flat_map(|(key, q)| q.answers(&key, answers.as_ref()).into_iter().map(|(w, r)| (w, r, ms())).collect::<Vec<_>>()).collect::<Vec<_>>();
+                }
             };
-            (task.writes, result, started.elapsed().as_millis() as u64)
+            vec![(task.writes, result, ms())]
         });
-        let results = tokio::time::timeout(job.timeout, futures::future::join_all(tasks)).await.unwrap_or_else(|_| {
+        // All at once: done when all are, or at the first failure, or (`any`) at the first success.
+        let any = job.any;
+        let gathered = async move {
+            let mut running: futures::stream::FuturesUnordered<_> = tasks.collect();
+            let mut done = Vec::new();
+            while let Some(results) = running.next().await {
+                let (ok, failed) = (results.iter().any(|(_, r, _)| r.is_ok()), results.iter().any(|(_, r, _)| r.is_err()));
+                done.extend(results);
+                if (any && ok) || (!any && failed) {
+                    break; // the rest are dropped: their variables stay as they were
+                }
+            }
+            done
+        };
+        let results = tokio::time::timeout(job.timeout, gathered).await.unwrap_or_else(|_| {
             names.into_iter().map(|n| (n, Err("it took too long".to_string()), job.timeout.as_millis() as u64)).collect()
         });
         c.work_done(results);
@@ -628,10 +652,33 @@ impl crate::traits::LocalTools for MustCall {
     }
 }
 
-/// One silent LLM answer.
-async fn ask(llm: &Llm, prompt: &str, tool: Option<Arc<MustCall>>) -> Result<String, String> {
-    let tool = tool.map(|t| t as Arc<dyn crate::traits::LocalTools>);
-    let mut stream = llm.generate_with(&ChatPrompt::single("Answer with the result only.", prompt), tool).await.map_err(|e| format!("{e:#}"))?;
+/// One silent LLM answer as JSON in `schema` (`{"value": …}`): its value, as
+/// text for a text variable, else as JSON.
+async fn ask_json(llm: &Llm, media: &crate::media::Media, prompt: &str, schema: &serde_json::Value) -> Result<String, String> {
+    let mut stream = llm.generate_json("Answer with the result only, as JSON.", &media.parts(prompt), schema).await.map_err(|e| format!("{e:#}"))?;
+    let mut answer = String::new();
+    while let Some(token) = stream.next().await {
+        answer.push_str(&token.map_err(|e| format!("{e:#}"))?);
+    }
+    let json: serde_json::Value = serde_json::from_str(answer.trim()).map_err(|_| format!("the answer was not the asked shape: {answer}"))?;
+    match &json["value"] {
+        serde_json::Value::Null => Err(format!("the answer was not the asked shape: {answer}")),
+        serde_json::Value::String(s) => Ok(s.clone()),
+        v => Ok(v.to_string()),
+    }
+}
+
+/// One silent LLM answer, hearing and seeing the media the prompt names.
+async fn ask(llm: &Llm, media: &crate::media::Media, prompt: &str, tool: Option<Arc<MustCall>>) -> Result<String, String> {
+    const SYSTEM: &str = "Answer with the result only.";
+    let parts = media.parts(prompt);
+    let stream = if parts.iter().all(crate::media::Part::is_text) {
+        let tool = tool.map(|t| t as Arc<dyn crate::traits::LocalTools>);
+        llm.generate_with(&ChatPrompt::single(SYSTEM, prompt), tool).await
+    } else {
+        llm.generate_parts(SYSTEM, &parts).await
+    };
+    let mut stream = stream.map_err(|e| format!("{e:#}"))?;
     let mut answer = String::new();
     while let Some(token) = stream.next().await {
         answer.push_str(&token.map_err(|e| format!("{e:#}"))?);
@@ -643,6 +690,8 @@ async fn ask(llm: &Llm, prompt: &str, tool: Option<Arc<MustCall>>) -> Result<Str
 struct Brain {
     ctx: Ctx,
     llm: Arc<Llm>,
+    /// System 1, for a flow's own questions.
+    judge: Judge,
     context: ContextEngine,
     cache: Option<Arc<SemanticCache>>,
     check: Arc<Check>,
@@ -662,7 +711,7 @@ struct Brain {
 async fn think(brain: Brain, query: String, note: Option<String>, user_turn: bool, sentence_tx: mpsc::Sender<String>, ledger: Arc<Ledger>) -> anyhow::Result<()> {
     // Conversation state: system 1 read the user's words in the turn judge's call.
     let conversation = brain.context.conversation();
-    let Brain { ctx, llm, context, .. } = &brain;
+    let Brain { ctx, llm, judge, context, .. } = &brain;
     if let Some(c) = conversation.as_ref().filter(|_| user_turn) {
         let verdict = c.take_prepared(&query);
         c.read_back_played().await;
@@ -679,7 +728,7 @@ async fn think(brain: Brain, query: String, note: Option<String>, user_turn: boo
     let mut note = note;
     loop {
         if let Some(c) = &conversation {
-            run_work(c, llm, ctx, &sentence_tx, &ledger).await;
+            run_work(c, llm, judge, ctx, &sentence_tx, &ledger).await;
             if c.uninterruptible_here() {
                 ctx.halt.seal();
             }
@@ -705,7 +754,7 @@ async fn think(brain: Brain, query: String, note: Option<String>, user_turn: boo
 
 /// The brain's answer: context engine → semantic cache → system 1 → LLM.
 async fn answer(brain: &Brain, query: &str, note: Option<String>, sentence_tx: &mpsc::Sender<String>, ledger: &Arc<Ledger>) -> anyhow::Result<()> {
-    let Brain { ctx, llm, context, cache, check, tokens: by_token } = brain;
+    let Brain { ctx, llm, context, cache, check, tokens: by_token, .. } = brain;
     let (conversation, by_token) = (context.conversation(), *by_token);
     // 1. Context engine: this turn's prompt.
     let mut prompt = context.compose(query).await;

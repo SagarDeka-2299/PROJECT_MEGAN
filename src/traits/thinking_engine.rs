@@ -11,20 +11,22 @@
 //! inside a backend — so every provider sees the exact same context and a
 //! fallback provider can take over mid-conversation.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 
-/// A tool the LLM can call: an HTTP endpoint (its arguments go as the JSON
-/// body, POST, or as the query, GET) or another AI agent asked over A2A. The
-/// reply goes back to the LLM.
+/// A tool the LLM (and a flow) can call. `kind`:
+/// - `http` (or empty): an endpoint; its arguments go as the JSON body (POST)
+///   or as the query (GET), and the reply goes back to the LLM.
+/// - `a2a`: another AI agent (Agent2Agent protocol, JSON-RPC `message/send`
+///   to `url`), asked its `question`.
+/// - `code`: TypeScript defining `run(args)`, run on Deno in a sandbox by a [`ToolRunner`].
+/// - `mcp`: `mcp_tool` on the MCP server `server`, through a [`ToolRunner`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolSpec {
     pub enabled: bool,
-    /// `""` or `http`: an HTTP endpoint. `a2a`: an agent (Agent2Agent
-    /// protocol, JSON-RPC `message/send` to `url`), asked its `question`.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub kind: String,
     pub name: String,
     /// When to use it and what it returns: the LLM chooses by this.
     pub description: String,
@@ -35,19 +37,47 @@ pub struct ToolSpec {
     pub method: String,
     /// Sent as `Authorization: Bearer …` (may be empty).
     pub bearer_token: String,
+    /// `http` (empty means it too), `a2a`, `code` or `mcp`.
+    pub kind: String,
+    /// `code`, written freely (older Python tools, no longer run): kept so they can be rewritten.
+    pub code: String,
+    /// `code`, the guided way (when `code` is empty): the `# /// script` block
+    /// and imports, and the body of `run(args: Args)` (it sets `result`). The
+    /// arguments' interface, the function head and the doc comment come from
+    /// the tool's own parameters and description.
+    pub imports: String,
+    pub body: String,
+    /// Answer with a task id at once and run on; the result reaches the call
+    /// as an event (needs a [`ToolRunner`]).
+    pub background: bool,
+    /// `background`: `queue` (after the current answer) or `interrupt`.
+    pub on_done: String,
+    /// `code`: the longest it may run, in seconds (0: 30, or 600 in the background).
+    pub timeout_s: u32,
+    /// `mcp`: the server's name, and the tool's name there.
+    pub server: String,
+    pub mcp_tool: String,
 }
 
 impl Default for ToolSpec {
     fn default() -> Self {
         Self {
             enabled: true,
-            kind: String::new(),
             name: String::new(),
             description: String::new(),
             parameters: r#"{"type":"object","properties":{}}"#.into(),
             url: String::new(),
             method: "POST".into(),
             bearer_token: String::new(),
+            kind: String::new(),
+            code: String::new(),
+            imports: String::new(),
+            body: String::new(),
+            background: false,
+            on_done: String::new(),
+            timeout_s: 0,
+            server: String::new(),
+            mcp_tool: String::new(),
         }
     }
 }
@@ -64,25 +94,106 @@ impl ToolSpec {
         if n.is_empty() || n.len() > 64 || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
             return Err(format!("tool `{n}`: a name is 1 to 64 letters, digits, _ or -"));
         }
-        if !matches!(self.kind.as_str(), "" | "http" | "a2a") {
-            return Err(format!("tool `{n}`: kind must be http or a2a"));
-        }
         if !self.description.chars().any(|c| !c.is_whitespace()) {
             return Err(format!("tool `{n}`: it needs a description (the LLM chooses by it)"));
         }
-        if !matches!(self.method.as_str(), "POST" | "GET") {
-            return Err(format!("tool `{n}`: method must be POST or GET"));
+        match self.kind.as_str() {
+            "" | "http" => {
+                if !matches!(self.method.as_str(), "POST" | "GET") {
+                    return Err(format!("tool `{n}`: method must be POST or GET"));
+                }
+                if !(self.url.starts_with("https://") || self.url.starts_with("http://")) {
+                    return Err(format!("tool `{n}`: the URL must start with http:// or https://"));
+                }
+            }
+            "code" => {
+                if self.code.trim().is_empty() {
+                    if !self.body.contains("result") {
+                        return Err(format!("tool `{n}`: its body must set `result` (what goes back)"));
+                    }
+                } else if !self.code.contains("def run(") {
+                    return Err(format!("tool `{n}`: its code must define `def run(args)` (or `async def run(args)`)"));
+                }
+            }
+            "a2a" => {
+                if self.method != "POST" {
+                    return Err(format!("tool `{n}`: an A2A agent is asked with POST"));
+                }
+                if !(self.url.starts_with("https://") || self.url.starts_with("http://")) {
+                    return Err(format!("tool `{n}`: the URL must start with http:// or https://"));
+                }
+            }
+            "mcp" => {
+                if self.server.trim().is_empty() || self.mcp_tool.trim().is_empty() {
+                    return Err(format!("tool `{n}`: an MCP tool needs its server and its name there"));
+                }
+            }
+            k => return Err(format!("tool `{n}`: no kind of tool `{k}` (http, a2a, code or mcp)")),
         }
-        if self.is_agent() && self.method != "POST" {
-            return Err(format!("tool `{n}`: an A2A agent is asked with POST"));
-        }
-        if !(self.url.starts_with("https://") || self.url.starts_with("http://")) {
-            return Err(format!("tool `{n}`: the URL must start with http:// or https://"));
+        if !matches!(self.on_done.as_str(), "" | "queue" | "interrupt") {
+            return Err(format!("tool `{n}`: when done, `queue` or `interrupt`"));
         }
         match serde_json::from_str::<serde_json::Value>(&self.parameters) {
             Ok(v) if v.is_object() => Ok(()),
             _ => Err(format!("tool `{n}`: parameters must be a JSON Schema object")),
         }
+    }
+}
+
+impl ToolSpec {
+    /// An HTTP endpoint (the LLM client calls it itself, unless in the background).
+    pub fn is_http(&self) -> bool {
+        matches!(self.kind.as_str(), "" | "http")
+    }
+}
+
+/// An MCP server whose tools VESPER can call: remote (`url`, `token`) or a
+/// local command VESPER starts (`command`, `args`, `env` as `KEY=VALUE`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpServer {
+    pub enabled: bool,
+    pub name: String,
+    pub url: String,
+    pub token: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<String>,
+}
+
+impl McpServer {
+    pub fn check(&self) -> Result<(), String> {
+        let n = &self.name;
+        if n.is_empty() || n.len() > 40 || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Err(format!("MCP server `{n}`: a name is 1 to 40 letters, digits, _ or -"));
+        }
+        match (self.url.trim().is_empty(), self.command.trim().is_empty()) {
+            (false, true) if self.url.starts_with("https://") || self.url.starts_with("http://") => Ok(()),
+            (false, true) => Err(format!("MCP server `{n}`: the URL must start with http:// or https://")),
+            (true, false) => Ok(()),
+            _ => Err(format!("MCP server `{n}`: give a URL (remote) or a command (local), not both")),
+        }
+    }
+}
+
+/// Runs the tools that are not HTTP endpoints (`code`, `mcp`).
+#[async_trait]
+pub trait ToolRunner: Send + Sync + 'static {
+    /// Run `tool` with `arguments` (JSON); the text that goes back.
+    async fn run(&self, tool: &ToolSpec, arguments: &str) -> anyhow::Result<String>;
+
+    /// Code mode: the typed TypeScript API the LLM's code may use (`tools`,
+    /// `state`, `decide`), offered with a `run_code` tool. `None`: no code mode.
+    fn code_api(&self, tools: &[ToolSpec], local: Option<&Arc<dyn LocalTools>>) -> Option<String> {
+        let _ = (tools, local);
+        None
+    }
+
+    /// Run the LLM's TypeScript against [`Self::code_api`]; what goes back
+    /// (its output, or why it did not run).
+    async fn run_code(&self, code: &str, tools: &[ToolSpec], local: Option<Arc<dyn LocalTools>>) -> String {
+        let _ = (code, tools, local);
+        "code mode is not available here".into()
     }
 }
 
@@ -103,6 +214,12 @@ pub trait LocalTools: Send + Sync + 'static {
     fn forced(&self) -> Vec<String>;
     /// Run `name`; `None` when it is not one of these.
     fn call(&self, name: &str, arguments: &str) -> Option<ToolOutcome>;
+
+    /// The values they set, as they are now (`name → value`, `null` when not
+    /// known): what code mode's `state` reads.
+    fn values(&self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// The enabled tools in words (`@tools`).
@@ -195,6 +312,19 @@ pub trait ThinkingEngine: Send + Sync + 'static {
     async fn warm(&self, _prompt: &ChatPrompt) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// [`Self::generate_parts`], answered as JSON in `schema` (JSON Schema).
+    async fn generate_json(&self, system: &str, parts: &[crate::media::Part], schema: &serde_json::Value) -> anyhow::Result<TokenStream> {
+        let _ = (system, parts, schema);
+        anyhow::bail!("this LLM's client can't give structured answers")
+    }
+
+    /// One user message of text, audio and pictures, after `system`. By
+    /// default only text: a model that can't hear or see says so.
+    async fn generate_parts(&self, system: &str, parts: &[crate::media::Part]) -> anyhow::Result<TokenStream> {
+        anyhow::ensure!(parts.iter().all(crate::media::Part::is_text), "this LLM's client can't send audio or pictures");
+        self.generate(&ChatPrompt::single(system, crate::media::text_of(parts))).await
+    }
 }
 
 // ── Stub Implementation ──────────────────────────────────────────────────────
@@ -225,7 +355,6 @@ mod tests {
         assert!(http.check().is_ok() && !http.is_agent());
         let old: ToolSpec = serde_json::from_str(r#"{"name":"weather","description":"The weather","url":"https://example.com/w","method":"GET"}"#).unwrap();
         assert_eq!((old.kind.as_str(), old.enabled), ("", true), "saved before kinds: an HTTP tool");
-        assert!(!serde_json::to_string(&old).unwrap().contains("kind"), "and saved as before");
         assert!(serde_json::from_str::<ToolSpec>(r#"{"name":"x","kinds":"a2a"}"#).is_err(), "unknown fields are still refused");
         let agent = ToolSpec { kind: "a2a".into(), ..http.clone() };
         assert!(agent.check().is_ok() && agent.is_agent());

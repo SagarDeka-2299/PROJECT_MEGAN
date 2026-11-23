@@ -132,7 +132,7 @@ impl NexusSession {
                 }
             }
         };
-        let director = Director::new(bus.insert_tx.clone(), halt.clone(), events.clone(), bus.cache.clone());
+        let director = Director::new(bus.insert_tx.clone(), halt.clone(), events.clone(), bus.cache.clone(), bus.ctx.media.clone());
         let io = SessionIo { input_tx: bus.input_tx.clone(), output_rx, events_rx, director, tracks_rx };
 
         // The LLM's prompt cache, warmed before the first turn and again

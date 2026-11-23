@@ -172,7 +172,7 @@ async fn analyze(ctx: Ctx, job: JobContext) -> Result<Value, JobError> {
             let key = id.to_string();
             blocking(move || {
                 let events = t.events_typed(&key, COUNTED_EVENTS)?;
-                let usage = t.usage(Some(&key))?.values().fold(vesper_insight::Usage::default(), |mut u, x| {
+                let usage = t.usage(Some(&key), None)?.values().fold(vesper_insight::Usage::default(), |mut u, x| {
                     u.requests += x.requests;
                     u.input_tokens += x.input_tokens;
                     u.output_tokens += x.output_tokens;

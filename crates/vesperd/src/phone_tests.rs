@@ -213,7 +213,7 @@ async fn a_media_stream_with_an_unknown_token_is_closed_without_a_call() {
     assert!(closed_by_server(&mut ws, Duration::from_secs(5)).await);
 
     assert!(update(&mut updates, Duration::from_millis(300), |_| true).await.is_none(), "no call was asked for");
-    assert!(rig.backbone.live.borrow().is_none());
+    assert!(rig.backbone.live.borrow().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -270,7 +270,7 @@ async fn dialling_places_the_call_through_twilio_and_follows_it() {
     let rig = Rig::start(with_twilio(AppConfig::default(), &twilio.api_base)).await;
     let dialed = rig
         .phone
-        .dial(DialRequest { to: " +14155550123 ".into(), instructions: Some("Confirm the order".into()), greeting: Some(" ".into()), flow: Some(String::new()), requested_by: Some("mcp:ci".into()) })
+        .dial(DialRequest { to: " +14155550123 ".into(), instructions: Some("Confirm the order".into()), greeting: Some(" ".into()), flow: Some(String::new()), requested_by: Some("mcp:ci".into()), agent: None })
         .await
         .unwrap();
     assert_eq!((dialed.provider_call_id.as_str(), dialed.to.as_str(), dialed.token.len()), (CALL, "+14155550123", 64));

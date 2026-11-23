@@ -207,8 +207,8 @@ port_min = 0                        # UDP ports for media, e.g. 40000–40100 (o
 port_max = 0
 
 # ── Other agents using VESPER: MCP at /mcp, A2A at /a2a ──────────────────────
-# Tokens are made in the web app (Settings → Agents); only their hashes are kept.
-[agents]
+# Tokens are made in the web app (Settings → Agent access); only their hashes are kept.
+[interop]
 enabled = true
 allow_loopback = true               # a client on this machine (no proxy in between) needs no token
 public_url = ""                     # the URL agents reach this vesperd at (for the agent card); empty: from each request

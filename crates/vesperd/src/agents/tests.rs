@@ -81,7 +81,7 @@ async fn callers_from_afar_need_a_token_and_this_machine_needs_none() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn this_machine_needs_a_token_too_when_loopback_is_not_trusted() {
     let mut cfg = AppConfig::default();
-    cfg.agents.allow_loopback = false;
+    cfg.interop.allow_loopback = false;
     let rig = Rig::start(cfg).await;
     assert_eq!(rig.hub.caller(&HeaderMap::new(), peer("127.0.0.1:1")).unwrap_err().status(), StatusCode::UNAUTHORIZED);
     let secret = rig.token(&["read"]);
@@ -93,7 +93,7 @@ async fn this_machine_needs_a_token_too_when_loopback_is_not_trusted() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_access_turned_off_is_not_found_even_with_a_token() {
     let mut cfg = AppConfig::default();
-    cfg.agents.enabled = false;
+    cfg.interop.enabled = false;
     let rig = Rig::start(cfg).await;
     let secret = rig.token(&["read", "calls", "phone", "learn"]);
     let auth = bearer(&secret);
@@ -141,6 +141,7 @@ async fn a_read_only_token_sees_and_uses_only_the_read_tools() {
         ("place_phone_call", "phone", json!({ "to": "+14155550123", "instructions": "Say hi" })),
         ("say_in_call", "calls", json!({ "text": "hi" })),
         ("add_playbook_note", "learn", json!({ "note": "Be brief" })),
+        ("save_tool", "tools", json!({ "tool": { "kind": "http", "name": "x", "description": "x", "parameters": {} } })),
     ] {
         let r = rig.tool_as(&as_reader, tool, args).await;
         assert_eq!(r["isError"], true, "{tool}: {r}");
@@ -156,6 +157,14 @@ async fn a_read_only_token_sees_and_uses_only_the_read_tools() {
     assert_eq!(refused["error"]["code"], -32603, "{refused}");
     let names: Vec<Value> = rig.mcp_as(&[("authorization", phone.as_str())], "tools/list", json!({})).await["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
     assert_eq!(names, vec![json!("place_phone_call")]);
+
+    // A tool-making token sees how tools are made, and the actions.
+    let maker = bearer(&rig.token(&["tools"]));
+    let as_maker = [("authorization", maker.as_str())];
+    let made: BTreeSet<String> = rig.mcp_as(&as_maker, "tools/list", json!({})).await["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(made, ["add_mcp_server", "delete_tool", "list_tools", "save_tool", "test_tool"].iter().map(|s| s.to_string()).collect());
+    let init = rig.mcp_as(&as_maker, "initialize", json!({ "protocolVersion": "2025-06-18" })).await;
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("kind \"code\""), "{init}");
 }
 
 #[test]
@@ -236,7 +245,7 @@ async fn mcp_answers_ping_and_refuses_unknown_methods_and_bad_json() {
 async fn mcp_lists_every_tool_with_a_description_and_a_schema() {
     let rig = Rig::start(AppConfig::default()).await;
     let tools = rig.mcp("tools/list", json!({})).await["result"]["tools"].as_array().unwrap().clone();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 21, "16 of VESPER's, 5 to make tools");
     for t in &tools {
         assert!(!t["name"].as_str().unwrap().is_empty(), "{t}");
         assert!(t["description"].as_str().unwrap().len() > 20, "{t}");
@@ -245,7 +254,7 @@ async fn mcp_lists_every_tool_with_a_description_and_a_schema() {
         assert!(t["annotations"]["readOnlyHint"].is_boolean(), "{t}");
     }
     let names: BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    for want in ["place_phone_call", "say_in_call", "tell_call", "end_call", "add_playbook_note", "decide", "reflect_on_call"] {
+    for want in ["place_phone_call", "say_in_call", "tell_call", "end_call", "add_playbook_note", "decide", "reflect_on_call", "save_tool", "add_mcp_server"] {
         assert!(names.contains(want), "{want}");
     }
 }
@@ -532,8 +541,8 @@ async fn the_agent_card_describes_vesper_and_where_to_reach_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_card_names_the_configured_public_url() {
     let mut cfg = AppConfig::default();
-    cfg.agents.public_url = "https://agents.example.com/vesper/".into();
-    cfg.agents.name = "Front desk".into();
+    cfg.interop.public_url = "https://agents.example.com/vesper/".into();
+    cfg.interop.name = "Front desk".into();
     let rig = Rig::start(cfg).await;
     let card: Value = rig.http.get(rig.url("/.well-known/agent-card.json")).header("x-forwarded-host", "elsewhere.example").send().await.unwrap().json().await.unwrap();
     assert_eq!((card["url"].clone(), card["name"].clone()), (json!("https://agents.example.com/vesper/a2a"), json!("Front desk")));

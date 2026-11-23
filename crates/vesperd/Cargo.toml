@@ -39,6 +39,8 @@ aec-webrtc = ["dep:webrtc-audio-processing"]
 
 [dependencies]
 base64 = "0.22"
+rmpv = "1"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures = { workspace = true }
 vesper      = { path = "../.." }
 vesper-link = { path = "../vesper-link" }
@@ -54,6 +56,7 @@ openai-compat = { path = "../openai-compat" }
 elevenlabs    = { path = "../elevenlabs" }
 deepgram      = { path = "../deepgram" }
 fish-audio    = { path = "../fish-audio" }
+vesper-wire   = { path = "../vesper-wire" }
 
 vesper-observe = { path = "../vesper-observe", optional = true }
 vesper-jobs      = { path = "../vesper-jobs" }
@@ -64,7 +67,7 @@ axum             = { version = "0.8", default-features = false, features = ["htt
 sha2             = { workspace = true }
 rusqlite         = { version = "0.32", features = ["bundled"] }
 
-tokio              = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs", "net", "io-util"] }
+tokio              = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs", "net", "io-util", "process"] }
 anyhow             = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

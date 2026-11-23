@@ -14,7 +14,7 @@ use std::time::Duration;
 use vesper_trace::Store;
 
 use crate::agents::Hub;
-use crate::backbone::{Backbone, Cmd, Learn, Update};
+use crate::backbone::{Backbone, CallOptions, Cmd, Learn, Update, Which};
 use crate::session_runtime::AudioSource;
 
 /// A WebRTC call's playback buffer plus the network: 40 ms sent ahead, the
@@ -25,13 +25,14 @@ const WEBRTC_LATENCY_MS: u32 = 160;
 const USAGE_EVERY: Duration = Duration::from_secs(2);
 
 /// `{"call": {task: usage}, "total": {task: usage}}` (off the async threads).
+// ponytail: `call` is the oldest live call; with several, each tab's own call's usage would need per-client usage.
 async fn usage(traces: Arc<Store>, call: Option<String>) -> Option<serde_json::Value> {
     tokio::task::spawn_blocking(move || {
         let call_usage = match &call {
-            Some(id) => traces.usage(Some(id)).ok()?,
+            Some(id) => traces.usage(Some(id), None).ok()?,
             None => Default::default(),
         };
-        let total = traces.usage(None).ok()?;
+        let total = traces.usage(None, None).ok()?;
         Some(serde_json::json!({ "call": call_usage, "total": total, "live": call.is_some() }))
     })
     .await
@@ -88,7 +89,15 @@ pub async fn open(
     server.publish("phone", phone.readiness());
     // The web app learns the enrolled voice (not its file path) and its fillers,
     // and VESPER's own voice and the fillers it says (from the config).
-    let hello = backbone.hello().await?;
+    let mut hello = backbone.hello().await?;
+    // Each text to speech model's notes (its [tags]) become its own @tts.guide, once.
+    if let Some(noted) = hello.config.with_model_notes(&crate::factory::tts_guides(&hello.config)) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        backbone.send(Cmd::SaveConfig(Box::new(noted.clone()), tx));
+        if matches!(rx.await, Ok(Ok(()))) {
+            hello.config = noted;
+        }
+    }
     server.settings(settings(&hello.config));
     *current.write().unwrap_or_else(|p| p.into_inner()) = hello.config.clone();
     let first_agent = agent(&hello.config);
@@ -113,6 +122,9 @@ pub async fn open(
         let mut job_events = learn.as_ref().map(|l| l.jobs.subscribe());
         let mut jobs_due = tokio::time::interval(Duration::from_millis(750));
         let mut jobs_dirty = true;
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut attached: Vec<String> = Vec::new();
+        live.mark_changed(); // calls already live
         loop {
             tokio::select! {
                 Some((topic, data)) = topics.recv() => server.publish(&topic, data),
@@ -131,7 +143,7 @@ pub async fn open(
                     }
                 }
                 _ = every.tick(), if traces.is_some() => {
-                    let call = live.borrow().as_ref().map(|c| c.call_id.to_string());
+                    let call = live.borrow().first().map(|c| c.call_id.to_string());
                     if let Some(usage) = usage(traces.clone().expect("guarded"), call).await {
                         if usage != last {
                             server.usage(usage.clone());
@@ -141,13 +153,15 @@ pub async fn open(
                 }
                 r = live.changed() => {
                     if r.is_err() { return }
-                    match live.borrow_and_update().clone() {
-                        Some(call) => {
-                            let audio = (call.origin == Origin::Remote).then_some(Rates { input_rate: call.rates.0, output_rate: call.rates.1 });
-                            server.attach(call.observer, call.director, audio);
-                        }
-                        None => server.detach(),
+                    let now = live.borrow_and_update().clone();
+                    for gone in attached.iter().filter(|id| !now.iter().any(|c| &c.call_id.to_string() == *id)) {
+                        server.detach(gone);
                     }
+                    for call in now.iter().filter(|c| !attached.contains(&c.call_id.to_string())) {
+                        let audio = (call.origin == Origin::Remote).then_some(Rates { input_rate: call.rates.0, output_rate: call.rates.1 });
+                        server.attach(&call.call_id.to_string(), &call.agent_name, call.token, call.observer.clone(), call.director.clone(), audio);
+                    }
+                    attached = now.iter().map(|c| c.call_id.to_string()).collect();
                 }
                 u = updates.recv() => match u {
                     Ok(Update::Failed(message)) | Ok(Update::Ended { reason: Some(message), .. }) => server.notice(message),
@@ -158,6 +172,25 @@ pub async fn open(
                         publish(&server, &voice, &fillers.borrow());
                     }
                     Ok(Update::Settings(config)) => {
+                        // A new tool gets test cases written (and run, when safe) by itself.
+                        let before: Vec<String> = current.read().unwrap_or_else(|p| p.into_inner()).tools.iter().map(|t| t.name.clone()).collect();
+                        let new: Vec<_> = config.tools.iter().filter(|t| !before.contains(&t.name)).cloned().collect();
+                        if !new.is_empty() {
+                            let (tx, config) = (agent_tx.clone(), (*config).clone());
+                            tokio::spawn(async move {
+                                for tool in new {
+                                    if crate::maker::has_tests(&tool.name).await {
+                                        continue;
+                                    }
+                                    let _ = tx.send(serde_json::json!({ "tests": tool.name, "writing": true }));
+                                    let cases = crate::maker::make_tests(&config, &tool).await;
+                                    if let Ok(c) = &cases {
+                                        crate::maker::tests_write(&tool.name, c.clone()).await;
+                                    }
+                                    let _ = tx.send(match cases { Ok(c) => serde_json::json!({ "tests": tool.name, "cases": c }), Err(e) => serde_json::json!({ "tests": tool.name, "error": e }) });
+                                }
+                            });
+                        }
                         server.settings(settings(&config));
                         publish_agents(&server, &hub, &config);
                         server.publish("phone", hub.phone.readiness());
@@ -170,12 +203,21 @@ pub async fn open(
                 },
                 Ok(()) = fillers.changed() => publish(&server, &voice, &fillers.borrow_and_update()),
                 Some(check) = checks.recv() => server.checked(check),
+                Some(step) = agent_rx.recv() => server.agent(step),
                 Some(req) = requests.recv() => match req {
-                    Request::StartCall { audio, flow, transport } => {
+                    Request::StartCall { audio, agent, flow, token, transport } => {
                         let (channel, latency_ms) = if transport == "webrtc" { ("webrtc", WEBRTC_LATENCY_MS) } else { ("browser", crate::audio::BROWSER_LATENCY_MS) };
-                        backbone.send(Cmd::StartCall(Origin::Remote, AudioSource::Stream { mic: audio.mic, speaker: audio.speaker, latency_ms }, crate::backbone::CallOptions { flow, channel: channel.into(), ..Default::default() }))
+                        let options = CallOptions { agent, flow, token, channel: channel.into(), ..Default::default() };
+                        backbone.send(Cmd::StartCall(Origin::Remote, AudioSource::Stream { mic: audio.mic, speaker: audio.speaker, latency_ms }, options))
                     }
-                    Request::EndCall => backbone.send(Cmd::EndCall),
+                    Request::EndCall { call, token } => {
+                        let which = match (call.and_then(|c| c.parse().ok()), token) {
+                            (Some(id), _) => Which::Call(id),
+                            (None, Some(t)) => Which::Token(t),
+                            (None, None) => continue,
+                        };
+                        backbone.send(Cmd::EndCall(which));
+                    }
                     Request::Enroll { pcm } => enroll(&backbone, |tx| Cmd::Enroll(pcm, tx)),
                     Request::ForgetVoice => enroll(&backbone, Cmd::ForgetVoice),
                     Request::AddFiller { text } => backbone.send(Cmd::AddFiller(text)),
@@ -191,10 +233,28 @@ pub async fn open(
                             let _ = reply.send(done);
                         });
                     }
-                    Request::CheckModel { id, provider, model, settings, preview } => {
+                    Request::AgentMessage { id, messages } => {
+                        let (backbone, tx) = (backbone.clone(), agent_tx.clone());
+                        tokio::spawn(crate::maker::agent(backbone, id, messages, move |v| { let _ = tx.send(v); }));
+                    }
+                    Request::ToolOp { id, action, args } => {
+                        let (backbone, tx) = (backbone.clone(), agent_tx.clone());
+                        tokio::spawn(async move {
+                            let (text, failed) = crate::maker::run(&backbone, &action, &args).await;
+                            let _ = tx.send(serde_json::json!({ "id": id, "tool_op": true, "text": text, "failed": failed }));
+                        });
+                    }
+                    Request::ProviderOp { id, action, args } => {
+                        let (backbone, tx) = (backbone.clone(), agent_tx.clone());
+                        tokio::spawn(crate::providers::op(backbone, id, action, args, move |mut v| {
+                            v["provider_op"] = true.into();
+                            let _ = tx.send(v);
+                        }));
+                    }
+                    Request::CheckModel { id, provider, model, settings, preview, text } => {
                         let (config, checked) = (current.read().unwrap_or_else(|p| p.into_inner()).clone(), checked.clone());
                         tokio::spawn(async move {
-                            let mut found = if preview { crate::check::preview(&config, &settings, &provider, model).await } else { crate::check::model(&config, &settings, &provider, model).await };
+                            let mut found = if preview { crate::check::preview(&config, &settings, &provider, model, &text).await } else { crate::check::model(&config, &settings, &provider, model).await };
                             found["id"] = id.into();
                             let _ = checked.send(found);
                         });
@@ -218,6 +278,14 @@ fn settings(config: &vesper_link::AppConfig) -> serde_json::Value {
     s["tts_guides"] = crate::factory::tts_guides(config).into_iter().map(|(model, guide)| serde_json::json!({ "model": model, "guide": guide })).collect();
     s["flow_example"] = serde_json::to_value(vesper::conversation::ConversationDef::example()).unwrap_or_default();
     s["variables"] = vesper::context::source::VARIABLES.iter().map(|(name, about)| serde_json::json!({ "name": name, "about": about })).collect();
+    s["media"] = serde_json::to_value(vesper::media::NAMES).unwrap_or_default();
+    s["mcp_token"] = crate::maker::token().into();
+    // What the editors suggest after `@x.` and in `@( )`.
+    s["template_methods"] = vesper::template::METHODS.iter().map(|(on, name, about)| serde_json::json!({ "on": on, "name": name, "about": about })).collect();
+    s["template_settings"] = vesper::context::source::MODULES.iter().map(|(name, about)| serde_json::json!({ "name": name, "about": about })).collect();
+    // Each module's values now, for its settings page to show.
+    s["module_values"] = config.module_values(None);
+    s["module_built_ins"] = vesper_link::config::MODULE_BUILT_INS.iter().map(|(m, b)| (m.to_string(), serde_json::json!(b))).collect::<serde_json::Map<_, _>>().into();
     s
 }
 
@@ -294,7 +362,7 @@ fn timeline(rows: &[serde_json::Value]) -> Vec<serde_json::Value> {
 /// pipeline timeline (without the per-frame ones the recording shows).
 /// `/api/calls/live`: the live call's latency and usage;
 /// `/api/calls/live/events?after=N`: its events after N, in plain words.
-fn api(traces: Option<Arc<Store>>, live: tokio::sync::watch::Receiver<Option<crate::backbone::Live>>, learn: Option<Learn>, tokens: Arc<crate::tokens::Tokens>, phone: Arc<crate::phone::Phone>) -> vesper_observe::Api {
+fn api(traces: Option<Arc<Store>>, live: tokio::sync::watch::Receiver<Vec<crate::backbone::Live>>, learn: Option<Learn>, tokens: Arc<crate::tokens::Tokens>, phone: Arc<crate::phone::Phone>) -> vesper_observe::Api {
     let log = crate::event_log::EventLog::new().map_err(|e| tracing::warn!(target: "vesperd", "no event log templates: {e:#}")).ok();
     Arc::new(move |full: &str| {
         let (path, query) = full.split_once('?').unwrap_or((full, ""));
@@ -315,10 +383,12 @@ fn api(traces: Option<Arc<Store>>, live: tokio::sync::watch::Receiver<Option<cra
         // One insight fact per call, for the lists.
         let fact = |id: &str| learn.as_ref().and_then(|l| l.insight.fact(id).ok().flatten());
         let all = arg("all").is_some_and(|v| v == "1");
-        let stats = |call: Option<&str>| match &traces {
-            Some(t) => serde_json::json!({ "latency": t.latency(call).ok(), "usage": t.usage(call).ok() }),
+        // One call's, or (`among`: a JSON list of call ids) those calls'.
+        let stats_of = |call: Option<&str>, among: Option<&str>| match &traces {
+            Some(t) => serde_json::json!({ "latency": t.latency(call, among).ok(), "usage": t.usage(call, among).ok() }),
             None => serde_json::json!({ "latency": null, "usage": null }),
         };
+        let stats = |call: Option<&str>| stats_of(call, None);
         // Call `id`'s events after `after`, in plain words (the quiet ones with `all`).
         let events = |id: &str, after: u64| -> serde_json::Value {
             let (Some(t), Some(log)) = (&traces, &log) else { return serde_json::json!({ "events": [], "last": after }) };
@@ -328,13 +398,21 @@ fn api(traces: Option<Arc<Store>>, live: tokio::sync::watch::Receiver<Option<cra
             let shown: Vec<serde_json::Value> = log.render(&rows, before).into_iter().filter(|r| all || r["quiet"] != true).collect();
             serde_json::json!({ "events": shown, "last": last })
         };
-        let live_id = || live.borrow().as_ref().map(|c| c.call_id.to_string());
+        // `?call=<id>`: that live call; else the oldest.
+        let live_id = || {
+            let calls = live.borrow();
+            match arg("call") {
+                Some(id) => calls.iter().find(|c| c.call_id.to_string() == id).map(|c| c.call_id.to_string()),
+                None => calls.first().map(|c| c.call_id.to_string()),
+            }
+        };
         let history = vesper_link::HistoryStore::open_default().ok()?;
         match path.strip_prefix("/api/calls")?.trim_end_matches('/') {
+            // `?agent=<id>`: only that agent's calls, and their latency and usage.
             "" => {
-                let calls: Vec<serde_json::Value> = history
-                    .list()
-                    .ok()?
+                let agent = arg("agent").filter(|a| !a.is_empty());
+                let records: Vec<vesper_link::CallRecord> = history.list().ok()?.into_iter().filter(|r| agent.as_ref().is_none_or(|a| &r.agent == a)).collect();
+                let calls: Vec<serde_json::Value> = records
                     .iter()
                     .map(|r| {
                         let first = r.transcript.iter().find(|e| matches!(e.speaker, vesper_link::history::Speaker::User)).map(|e| e.text.chars().take(80).collect::<String>());
@@ -342,13 +420,15 @@ fn api(traces: Option<Arc<Store>>, live: tokio::sync::watch::Receiver<Option<cra
                         let f = fact(&r.id.to_string());
                         serde_json::json!({
                             "id": r.id, "started_at": r.started_at, "ended_at": r.ended_at, "secs": r.duration_secs(), "preview": first, "turns": turns,
+                            "agent": r.agent, "agent_name": r.agent_name,
                             "channel": r.channel, "direction": r.direction, "peer": r.peer, "requested_by": r.requested_by,
                             "quality": f.as_ref().map(|f| f.quality), "sentiment": f.as_ref().and_then(|f| f.sentiment_avg), "emotion": f.as_ref().and_then(|f| f.dominant_emotion.clone()),
                             "outcome": f.as_ref().and_then(|f| f.outcome.clone()), "summary": f.as_ref().and_then(|f| f.summary.clone()),
                         })
                     })
                     .collect();
-                let mut all = stats(None);
+                let among = agent.as_ref().map(|_| serde_json::to_string(&records.iter().map(|r| r.id.to_string()).collect::<Vec<_>>()).unwrap_or_default());
+                let mut all = stats_of(None, among.as_deref());
                 all["calls"] = calls.into();
                 Some(all)
             }
@@ -437,19 +517,19 @@ async fn next_job(rx: Option<&mut broadcast::Receiver<vesper_jobs::JobEvent>>) -
     }
 }
 
-/// What the web app shows under Settings → Agents: the endpoints, how to
+/// What the web app shows under Settings → Agent access: the endpoints, how to
 /// connect each agent, and the tokens (never their secrets).
 fn agents_view(hub: &Hub, cfg: &vesper_link::AppConfig) -> serde_json::Value {
-    let base = cfg.agents.public_url.trim().trim_end_matches('/').to_string();
+    let base = cfg.interop.public_url.trim().trim_end_matches('/').to_string();
     serde_json::json!({
-        "enabled": cfg.agents.enabled,
+        "enabled": cfg.interop.enabled,
         "public_url": base,
         "mcp_path": "/mcp",
         "a2a_path": "/a2a",
         "card_path": "/.well-known/agent-card.json",
         "tokens": hub.tokens.list().iter().map(|t| t.public()).collect::<Vec<_>>(),
         "scopes": crate::tokens::SCOPES,
-        "peers": cfg.agents.peers.iter().map(|p| serde_json::json!({ "name": p.name, "url": p.url, "enabled": p.enabled })).collect::<Vec<_>>(),
+        "peers": cfg.interop.peers.iter().map(|p| serde_json::json!({ "name": p.name, "url": p.url, "enabled": p.enabled })).collect::<Vec<_>>(),
     })
 }
 
@@ -486,7 +566,7 @@ async fn host_op(hub: &Hub, op: &str, a: &serde_json::Value) -> Result<serde_jso
         }
         "agents.token.revoke" => hub.tokens.revoke(&s("id")).map(|ok| serde_json::json!({ "revoked": ok })).map_err(|e| format!("{e:#}")),
         "phone.dial" => {
-            let req = crate::phone::DialRequest { to: s("to"), instructions: Some(s("instructions")), greeting: Some(s("greeting")), flow: Some(s("flow")), requested_by: None };
+            let req = crate::phone::DialRequest { to: s("to"), instructions: Some(s("instructions")), greeting: Some(s("greeting")), flow: Some(s("flow")), requested_by: None, agent: Some(s("agent")) };
             hub.dial(req).await
         }
         "phone.hangup" => hub.phone.hang_up(Some(&s("token")).filter(|t| !t.is_empty()).map(|t| t.as_str())).await.map(|()| serde_json::json!({ "hung_up": true })),

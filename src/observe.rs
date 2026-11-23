@@ -283,6 +283,7 @@ impl Snapshot {
             SessionEvent::FillerHeard { text, score } => self.notice(t_ms, false, format!("filler “{text}” ({score:.2}) — kept talking")),
             SessionEvent::TranscriptEmpty | SessionEvent::StateInspected { .. } | SessionEvent::StateVariableSet { .. } | SessionEvent::StateChanged { .. }
             | SessionEvent::StateWork { .. }
+            | SessionEvent::StateShown { .. }
             | SessionEvent::StateVariableRefused { .. }
             | SessionEvent::StateVariableCleared { .. }
             | SessionEvent::StateCorrected { .. }

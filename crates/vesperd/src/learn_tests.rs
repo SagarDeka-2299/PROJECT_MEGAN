@@ -36,19 +36,19 @@ fn brains_need_a_key_or_a_server_on_this_machine() {
 
     // [insight]'s own models win; a server on this machine needs no key.
     let mut own = AppConfig::default();
-    own.insight.system2 = Route { provider: "local".into(), model: "qwen".into(), voice: String::new() };
+    own.insight.system2 = Route { provider: "local".into(), model: "qwen".into(), voice: String::new(), ..Default::default() };
     assert_eq!(names(&own), (None, Some("local:qwen".into())));
 
     // A provider that serves no LLM, an empty model or an unknown provider: none.
     for route in [("fish", "s1"), ("local", " "), ("nobody", "m")] {
         let mut cfg = AppConfig::default();
-        cfg.insight.system2 = Route { provider: route.0.into(), model: route.1.into(), voice: String::new() };
+        cfg.insight.system2 = Route { provider: route.0.into(), model: route.1.into(), voice: String::new(), ..Default::default() };
         cfg.providers.get_mut("fish").unwrap().api_key = "k".into();
         assert_eq!(names(&cfg).1, None, "{route:?}");
     }
     // System 1 without System 2 still serves where a deep model is wanted.
     let mut fast = AppConfig::default();
-    fast.insight.system1 = Route { provider: "local".into(), model: "tiny".into(), voice: String::new() };
+    fast.insight.system1 = Route { provider: "local".into(), model: "tiny".into(), voice: String::new(), ..Default::default() };
     let b = brains_untraced(&fast);
     assert_eq!(b.deep().map(|b| b.name()).as_deref(), Some("local:tiny"));
 }

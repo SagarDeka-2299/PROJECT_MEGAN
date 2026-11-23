@@ -346,11 +346,12 @@ pub struct Isolated {
 
 impl Isolated {
     /// `voice`: the enrolled recording (16 kHz mono); without one it finds the caller by itself.
+    /// `isolate`: keep only the caller's voice (off: the mic, cleaned or not, passes on).
     /// `hush`: clean the mic with Hush first.
-    pub fn new(vad: Arc<dyn VoiceActivation>, voice: Option<&[f32]>, hush: bool) -> anyhow::Result<Self> {
-        let isolator = Isolator::new(voice)?;
+    pub fn new(vad: Arc<dyn VoiceActivation>, voice: Option<&[f32]>, isolate: bool, hush: bool) -> anyhow::Result<Self> {
+        let isolator = if isolate { Isolator::new(voice)? } else { Isolator::with(Mode::Off) };
         let hush = hush.then(Hush::new).transpose().map_err(|e| warn!(target: "vad_gate", "no Hush this call: {e:#}")).ok().flatten();
-        info!(target: "vad_gate", enrolled = voice.is_some(), hush = hush.is_some(), "✅ voice isolation ready (VoxLock)");
+        info!(target: "vad_gate", enrolled = voice.is_some(), isolate, hush = hush.is_some(), "✅ voice clean-up ready");
         Ok(Self::around(vad, hush, isolator))
     }
 

@@ -59,7 +59,7 @@ async fn a_webrtc_call_carries_audio_both_ways() {
     ws.send(Message::text(start.to_string())).await.unwrap();
     assert_eq!(next_kind(&mut ws, "ack").await["op"], "start_call");
     let answer = next_kind(&mut ws, "webrtc_answer").await;
-    let Some(vesper_observe::Request::StartCall { mut audio, transport, .. }) = requests.recv().await else { panic!("no start") };
+    let Some(vesper_observe::Request::StartCall { mut audio, transport, token, .. }) = requests.recv().await else { panic!("no start") };
     assert_eq!(transport, "webrtc");
     rtc.sdp_api().accept_answer(pending, SdpAnswer::from_sdp_string(answer["sdp"].as_str().unwrap()).unwrap()).unwrap();
 
@@ -68,7 +68,7 @@ async fn a_webrtc_call_carries_audio_both_ways() {
     let context = ContextEngine::spawn(ContextConfig::default(), llm.clone()).unwrap();
     let backends = Backends { vad: std::sync::Arc::new(EnergyVad::default()), stt: vec![std::sync::Arc::new(EchoStt)], llm: vec![llm], tts: vec![std::sync::Arc::new(SineSynth::default())], turn_judge: None, embedder: None, answer_check: None, store: None, fillers: None };
     let (session, io) = NexusSession::awaken(Spec::default(), backends, context).unwrap();
-    server.attach(Observer::spawn(io.events_rx), io.director, Some(vesper_observe::Rates { input_rate: 16_000, output_rate: 16_000 }));
+    server.attach("c1", "VESPER", token, Observer::spawn(io.events_rx), io.director, Some(vesper_observe::Rates { input_rate: 16_000, output_rate: 16_000 }));
     assert_eq!(next_kind(&mut ws, "call_started").await["audio"]["input_rate"], 16_000);
 
     // The browser's loop: connect, send a tone from its mic, collect what it hears.

@@ -422,6 +422,11 @@ text = "{{ data.name }} changed from “{{ data.old }}” to “{{ data.new }}�
 module = "State"
 role = "progress"
 
+["event.state_shown"]
+text = "{{ data.step }}: its instruction, filled anew"
+module = "State"
+role = "progress"
+
 ["event.state_read_back"]
 text = "Read back: {{ data.text }}"
 module = "State"

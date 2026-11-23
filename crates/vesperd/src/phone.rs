@@ -72,6 +72,8 @@ pub struct DialRequest {
     pub greeting: Option<String>,
     pub flow: Option<String>,
     pub requested_by: Option<String>,
+    /// The agent that holds the call, by id (none: the first).
+    pub agent: Option<String>,
 }
 
 /// A placed call: follow it with [`Phone::status`] by `token`.
@@ -140,6 +142,11 @@ impl Phone {
         p.retain(|_, v| v.created.elapsed() < PENDING_FOR);
     }
 
+    /// Whether a phone call is live (the line carries one at a time).
+    fn on_the_line(&self) -> bool {
+        self.backbone.live.borrow().iter().any(|l| l.channel == "phone")
+    }
+
     /// Ring `req.to`; the call starts when they answer.
     pub async fn dial(&self, req: DialRequest) -> Result<Dialed, String> {
         let provider = self.provider()?;
@@ -147,14 +154,15 @@ impl Phone {
         if !vesper_link::sections::is_e164(&to) {
             return Err(format!("`{to}` is not a phone number like +14155550123"));
         }
-        if self.backbone.live.borrow().is_some() {
-            return Err("A call is already running: end it first".into());
+        if self.on_the_line() {
+            return Err("A phone call is already running: end it first".into());
         }
         self.sweep();
         let cfg = self.config();
         let token = vesper_telephony::stream_token();
         let (stream_url, status_url) = self.urls();
         let options = CallOptions {
+            agent: req.agent.filter(|a| !a.trim().is_empty()),
             flow: req.flow.filter(|f| !f.trim().is_empty()),
             channel: "phone".into(),
             direction: "outbound".into(),
@@ -164,6 +172,7 @@ impl Phone {
             requested_by: req.requested_by,
             max_duration: (cfg.telephony.max_minutes > 0).then(|| Duration::from_secs(u64::from(cfg.telephony.max_minutes) * 60)),
             tag: Some(token.clone()),
+            ..Default::default()
         };
         let (status, _) = watch::channel(PhoneStatus { state: "dialing".into(), provider_call_id: None, detail: None });
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), Pending { options, created: Instant::now(), status: status.clone() });
@@ -247,7 +256,7 @@ async fn voice(State(phone): State<Arc<Phone>>, uri: axum::http::Uri, headers: H
         info!(target: "vesperd", %from, "📵 a call from a number not allowed was refused");
         return xml(provider.reject(false));
     }
-    if phone.backbone.live.borrow().is_some() {
+    if phone.on_the_line() {
         return xml(provider.reject(true));
     }
     phone.sweep();
@@ -376,16 +385,16 @@ async fn bridge(phone: Arc<Phone>, socket: WebSocket) -> anyhow::Result<()> {
             }
             r = live.changed() => {
                 if r.is_err() { break Ok(()) }
-                let now = live.borrow_and_update().clone();
-                match now {
-                    Some(l) if l.tag == tag => if !seen_live {
+                let ours = live.borrow_and_update().iter().find(|l| l.tag == tag).cloned();
+                match ours {
+                    Some(l) => if !seen_live {
                         seen_live = true;
                         events = Some(l.observer.events());
                         director = Some(l.director.clone());
                     },
-                    // Our call ended (or another took its place): close the stream.
-                    _ if seen_live => break Ok(()),
-                    _ => {}
+                    // Our call ended: close the stream.
+                    None if seen_live => break Ok(()),
+                    None => {}
                 }
             }
             ev = next_event(events.as_mut()) => if matches!(ev.event, vesper::SessionEvent::BargeIn | vesper::SessionEvent::PlaybackHeld) {

@@ -21,6 +21,8 @@ export interface BrowserCallState {
   transport: Transport | null;
   /** The flow the call was started with ('' : an open conversation). */
   flow: string | null;
+  /** The agent the call is, by id ('' : the first). */
+  agent: string | null;
   /** WebRTC did not work out this call: it went over the WebSocket instead. */
   fellBack: boolean;
 }
@@ -28,7 +30,7 @@ export interface BrowserCallState {
 type Listener = () => void;
 
 export class BrowserCall {
-  state: BrowserCallState = { stage: 'idle', transport: null, flow: null, fellBack: false };
+  state: BrowserCallState = { stage: 'idle', transport: null, flow: null, agent: null, fellBack: false };
   private listeners = new Set<Listener>();
   private stream: MediaStream | null = null;
   private ctx: AudioContext | null = null;
@@ -57,12 +59,13 @@ export class BrowserCall {
     for (const l of this.listeners) l();
   }
 
-  /** Start a call (`flow`: a saved flow's name, or '' for an open conversation). */
-  async start(flow: string, preferWebrtc = readWebrtcPref()) {
+  /** Start a call (`flow`: a saved flow's name, or '' for the agent's own;
+   * `agent`: an agent's id, or '' for the first). */
+  async start(flow: string, preferWebrtc = readWebrtcPref(), agent = '') {
     if (this.state.stage !== 'idle') return;
     if (connection.state.status !== 'connected') return connection.notify('Not connected to vesperd', 'error');
     this.told = false;
-    this.set({ stage: 'mic', transport: null, flow, fellBack: false });
+    this.set({ stage: 'mic', transport: null, flow, agent, fellBack: false });
     try {
       await this.openMic();
     } catch (e) {
@@ -185,7 +188,7 @@ export class BrowserCall {
   private startWebsocket() {
     this.attempt = { transport: 'websocket', connected: false };
     this.set({ stage: 'starting', transport: 'websocket' });
-    if (!connection.send({ op: 'start_call', flow: this.state.flow || undefined })) this.cleanup();
+    if (!connection.send({ op: 'start_call', flow: this.state.flow || undefined, agent: this.state.agent || undefined })) this.cleanup();
   }
 
   /** Stream the mic at the call's input rate (40 ms frames); play the reply at its output rate. */
@@ -283,7 +286,7 @@ export class BrowserCall {
         this.later(resolve, GATHER_TIMEOUT_MS);
       });
       if (this.attempt !== attempt || this.state.stage !== 'starting') return;
-      if (!connection.send({ op: 'start_call', flow: this.state.flow || undefined, webrtc: { sdp: pc.localDescription!.sdp } })) return this.cleanup();
+      if (!connection.send({ op: 'start_call', flow: this.state.flow || undefined, agent: this.state.agent || undefined, webrtc: { sdp: pc.localDescription!.sdp } })) return this.cleanup();
       this.later(() => this.attempt === attempt && !attempt.connected && this.signal({ kind: 'timeout' }), CONNECT_TIMEOUT_MS);
     } catch (e) {
       if (this.attempt === attempt) this.signal({ kind: 'error', message: `webrtc: ${(e as Error).message}` });

@@ -1,5 +1,5 @@
 // Tools: HTTP endpoints the LLM can call during a reply (classic toolsForm),
-// and the A2A agents VESPER can ask (`agents.peers`, each an `ask_<name>` tool).
+// and the A2A agents VESPER can ask (`interop.peers`, each an `ask_<name>` tool).
 
 import { Plug, Plus, Robot, Trash } from '@phosphor-icons/react';
 import { Badge, Button, Card, CardBody, EmptyState, Field, IconButton, Input, Segmented, Switch, Textarea } from '../../../components/ui';
@@ -46,9 +46,9 @@ export function peerErrors(p: any, all: any[], i: number): Record<string, string
 export default function ToolsSection() {
   const { cfg } = useSettings();
   const tools: any[] = cfg.tools;
-  const peers: any[] = cfg.agents.peers;
+  const peers: any[] = cfg.interop.peers;
   const editTool = (i: number, k: string, v: unknown) => draft.edit((c) => (c.tools[i][k] = v));
-  const editPeer = (i: number, k: string, v: unknown) => draft.edit((c) => (c.agents.peers[i][k] = v));
+  const editPeer = (i: number, k: string, v: unknown) => draft.edit((c) => (c.interop.peers[i][k] = v));
   return (
     <>
       <SectionHead title="Tools">What VESPER can use during a reply: HTTP endpoints it calls, and other agents it asks.</SectionHead>
@@ -109,7 +109,7 @@ export default function ToolsSection() {
             title="Agents VESPER can ask"
             subtitle="Other agents over A2A (Agent2Agent). Each becomes a tool the LLM can call during a call: ask_<name>."
             actions={
-              <Button size="sm" variant="primary" icon={<Plus size={14} />} onClick={() => draft.edit((c) => c.agents.peers.push({ enabled: true, name: '', url: '', description: '', bearer_token: '' }))}>
+              <Button size="sm" variant="primary" icon={<Plus size={14} />} onClick={() => draft.edit((c) => c.interop.peers.push({ enabled: true, name: '', url: '', description: '', bearer_token: '' }))}>
                 Add an agent
               </Button>
             }
@@ -126,7 +126,7 @@ export default function ToolsSection() {
                     </span>
                     <span className="min-w-0 flex-1 truncate font-mono text-sm text-ink">{p.name ? `ask_${p.name}` : 'new agent'}</span>
                     <Switch checked={!!p.enabled} onChange={(v) => editPeer(i, 'enabled', v)} label={<span className="sr-only">Let VESPER ask this agent</span>} />
-                    <IconButton label={`Delete ${p.name || 'this agent'}`} icon={<Trash size={14} />} onClick={() => draft.edit((c) => c.agents.peers.splice(i, 1))} />
+                    <IconButton label={`Delete ${p.name || 'this agent'}`} icon={<Trash size={14} />} onClick={() => draft.edit((c) => c.interop.peers.splice(i, 1))} />
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <Field label="Name" hint={p.name ? `The LLM sees the tool ask_${p.name}.` : 'Letters, digits, _ or -.'} error={p.name ? e.name : undefined}>

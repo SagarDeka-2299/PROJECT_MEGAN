@@ -43,8 +43,6 @@ pub trait ContextSource: Send + Sync {
 /// A section the template names goes there, and is not added again elsewhere.
 pub const VARIABLES: &[(&str, &str)] = &[
     ("charter", "VESPER's built-in identity and limits (added first if not named)"),
-    ("tts_guide", "How to write for the current voice: its tags and rules (added after the prompt if not named)"),
-    ("tools", "The tools the LLM can call, with what each does"),
     ("session", "The instruction for this session"),
     ("context", "The current context: summary, recalled turns and the interruption note"),
     ("summary", "Summary of the earlier conversation"),
@@ -52,9 +50,34 @@ pub const VARIABLES: &[(&str, &str)] = &[
     ("interruption", "What the user heard before interrupting the last reply"),
 ];
 
-/// `template` with each known `@name` replaced. Anything else stays as it is
-/// (an email address: `@` after a letter or digit is not a variable).
+/// `template` filled (see [`crate::template`]): `@name`s, `@( )?{…}:{…}`,
+/// `for_each` and methods. A name `value` doesn't know stays as it is. A
+/// template that doesn't parse (or fails) fills only its plain `@name`s.
+pub fn expand_values(template: &str, value: &dyn Fn(&str) -> Option<serde_json::Value>) -> String {
+    match crate::template::render(template, value) {
+        Ok(text) => text,
+        Err(e) => {
+            tracing::warn!(target: "context", "template: {e}");
+            plain(template, &|path| {
+                let mut parts = path.split('.');
+                let mut v = value(parts.next()?)?;
+                for p in parts {
+                    v = v.get(p)?.clone();
+                }
+                Some(crate::template::as_text(&v))
+            })
+        }
+    }
+}
+
+/// [`expand_values`] with text values.
 pub fn expand(template: &str, value: &dyn Fn(&str) -> Option<String>) -> String {
+    expand_values(template, &|n| value(n).map(serde_json::Value::String))
+}
+
+/// Each known `@name` (or `@name.field`) replaced, nothing more. Anything else
+/// stays as it is (an email address: `@` after a letter or digit is not a variable).
+fn plain(template: &str, value: &dyn Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(at) = rest.find('@') {
@@ -94,14 +117,103 @@ fn tidy(text: &str) -> String {
 
 /// Whether the template names `@name` (so that section goes there).
 fn named(v: &ContextView<'_>, name: &str) -> bool {
-    let found = std::cell::Cell::new(false);
-    expand(&v.config.system_instruction, &|n| {
-        if n == name {
-            found.set(true);
-        }
-        None
+    crate::template::names(&v.config.system_instruction).iter().any(|n| n == name)
+}
+
+/// The modules a template can read, all alike: each has a `name` and a
+/// `guide` (what the LLM should know about it; the module on its own reads as
+/// its guide), and its own fields.
+pub const MODULES: &[(&str, &str)] = &[
+    ("tts", "The text to speech model: name, guide, provider, model"),
+    ("voice", "VESPER's voice: name, guide, id"),
+    ("llm", "The LLM: name, guide, provider, model"),
+    ("stt", "The transcriber: name, guide, provider, model"),
+    ("judge", "System 1: name, guide, provider, model; true in {@judge ? …} while it is on"),
+    ("flow", "The call flow the call follows: name, guide; true in {@flow ? …} while a call follows one"),
+    ("tools", "The tools: name, guide, list, names, count; true in {@tools ? …} while any is on"),
+    ("now", "The time: name, guide, iso, date, time, weekday, timezone"),
+];
+/// How to write for the voice: the model's `@tts.guide` and the voice's own `@voice.guide`.
+fn voice_writing(v: &ContextView<'_>, depth: usize) -> String {
+    let field = |m: &str, f: &str| prompt_value(v, m, depth).and_then(|x| x.get(f).map(crate::template::as_text)).unwrap_or_default();
+    [field("tts", "guide"), field("voice", "guide")].into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
+/// `text` filled once per item of a list (`@item`, `@index` from 1), as a
+/// loop's preview shows it: `1 → …` a line.
+pub fn preview_each(config: &ContextConfig, text: &str, items: &[serde_json::Value]) -> Result<String, String> {
+    let (turns, recall) = (VecDeque::new(), Recall::default());
+    let v = ContextView { query: "", turns: &turns, summary: "", recall: &recall, config };
+    let lines = items.iter().enumerate().map(|(i, item)| {
+        crate::template::preview(text, &|n| match n {
+            "item" => Some(item.clone()),
+            "index" => Some(serde_json::json!(i + 1)),
+            _ => prompt_value(&v, n, 0),
+        })
+        .map(|t| format!("{} → {t}", i + 1))
     });
-    found.get()
+    lines.collect::<Result<Vec<_>, _>>().map(|l| l.join("\n"))
+}
+
+/// What each of the user's variables and each module stands for now (for
+/// prompts filled elsewhere, like System 1's).
+pub fn values(config: &ContextConfig) -> serde_json::Map<String, serde_json::Value> {
+    let (turns, recall) = (VecDeque::new(), Recall::default());
+    let v = ContextView { query: "", turns: &turns, summary: "", recall: &recall, config };
+    let names = config.variables.iter().map(|x| x.name.as_str()).chain(MODULES.iter().map(|(n, _)| *n));
+    names.filter_map(|n| Some((n.to_string(), prompt_value(&v, n, 0)?))).collect()
+}
+
+/// `text` filled as the system prompt fills it, before a call (empty history):
+/// what the editors preview.
+pub fn preview(config: &ContextConfig, text: &str) -> Result<String, String> {
+    let (turns, recall) = (VecDeque::new(), Recall::default());
+    let v = ContextView { query: "", turns: &turns, summary: "", recall: &recall, config };
+    crate::template::preview(text, &|n| prompt_value(&v, n, 0))
+}
+
+/// A name in the system prompt: a built-in section, the user's variable
+/// (text ones filled as templates themselves), or a setting.
+fn prompt_value(v: &ContextView<'_>, name: &str, depth: usize) -> Option<serde_json::Value> {
+    let text = |s: Option<String>| Some(serde_json::Value::String(s.unwrap_or_default()));
+    match name {
+        "charter" => return text(Some(Charter::default().0)),
+        "session" => return text(Some(v.config.session_instruction.trim().to_string())),
+        "summary" => return text(summary_section(v)),
+        "recall" => return text(recall_section(v)),
+        "interruption" => return text(interruption_section(v)),
+        "context" => return text(Some([summary_section(v), recall_section(v), interruption_section(v)].into_iter().flatten().collect::<Vec<_>>().join("\n\n"))),
+        _ => {}
+    }
+    if let Some(var) = v.config.variables.iter().find(|x| x.name == name) {
+        return Some(match var.typed() {
+            serde_json::Value::String(s) if depth < 4 && s.contains('@') => serde_json::Value::String(expand_values(&s, &|n| prompt_value(v, n, depth + 1))),
+            other => other,
+        });
+    }
+    if name == "tts_guide" {
+        return Some(serde_json::Value::String(voice_writing(v, depth))); // the old name of @tts.tags with @voice.guide
+    }
+    if name == "now" {
+        let now = chrono::Local::now();
+        let date = now.format("%A %-d %B %Y, %H:%M").to_string();
+        return Some(serde_json::json!({ "name": "now", "guide": format!("It is {date}."), "iso": now.to_rfc3339(), "date": now.format("%Y-%m-%d").to_string(), "time": now.format("%H:%M").to_string(), "weekday": now.format("%A").to_string(), "timezone": now.format("%:z").to_string() }));
+    }
+    // A module: its values, each text one that names others (`@voice.name`)
+    // filled — its own fields by the module as it is.
+    let module = v.config.settings.get(name)?.clone();
+    let serde_json::Value::Object(fields) = &module else { return Some(module) };
+    if depth >= 4 || !fields.values().any(|x| x.as_str().is_some_and(|s| s.contains('@'))) {
+        return Some(module);
+    }
+    let filled = fields
+        .iter()
+        .map(|(k, x)| match x.as_str() {
+            Some(s) if s.contains('@') => (k.clone(), serde_json::Value::String(expand_values(s, &|n| if n == name { Some(module.clone()) } else { prompt_value(v, n, depth + 1) }))),
+            _ => (k.clone(), x.clone()),
+        })
+        .collect();
+    Some(serde_json::Value::Object(filled))
 }
 
 fn summary_section(v: &ContextView<'_>) -> Option<String> {
@@ -168,22 +280,10 @@ impl ContextSource for SystemPrompt {
         "system_prompt"
     }
     async fn render(&self, v: &ContextView<'_>) -> Option<String> {
-        let prompt = expand(&v.config.system_instruction, &|name| {
-            let or_empty = |s: Option<String>| Some(s.unwrap_or_default());
-            match name {
-                "charter" => Some(Charter::default().0),
-                "tts_guide" => Some(v.config.tts_guide.trim().to_string()),
-                "tools" => Some(v.config.tools_guide.trim().to_string()),
-                "session" => Some(v.config.session_instruction.trim().to_string()),
-                "summary" => or_empty(summary_section(v)),
-                "recall" => or_empty(recall_section(v)),
-                "interruption" => or_empty(interruption_section(v)),
-                "context" => Some([summary_section(v), recall_section(v), interruption_section(v)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")),
-                other => v.config.variables.iter().find(|x| x.name == other).map(|x| x.value.trim().to_string()),
-            }
-        });
-        let guide = if named(v, "tts_guide") { "" } else { v.config.tts_guide.trim() };
-        non_empty(tidy(&format!("{}\n\n{guide}", prompt.trim())))
+        let prompt = expand_values(&v.config.system_instruction, &|name| prompt_value(v, name, 0));
+        // The voice's guide follows the prompt unless the prompt places it.
+        let guide = if named(v, "tts") || named(v, "voice") || named(v, "tts_guide") { String::new() } else { voice_writing(v, 0) };
+        non_empty(tidy(&format!("{}\n\n{}", prompt.trim(), guide.trim())))
     }
 }
 
@@ -267,24 +367,35 @@ mod tests {
     #[tokio::test]
     async fn a_named_section_goes_there_and_only_there() {
         let recall = Recall::default();
-        let (turns, mut config) = (VecDeque::new(), ContextConfig { tts_guide: "\n\nGUIDE".into(), ..Default::default() });
+        let (turns, mut config) = (VecDeque::new(), ContextConfig { settings: serde_json::json!({ "tts": { "guide": "\n\nGUIDE" }, "voice": { "guide": "" } }), ..Default::default() });
         config.system_instruction = "Be kind.".into();
         let v = ContextView { query: "", turns: &turns, summary: "they like tea", recall: &recall, config: &config };
         assert_eq!(SystemPrompt.render(&v).await.unwrap(), "Be kind.\n\nGUIDE", "not named: the guide follows the prompt");
         assert!(RollingSummary.render(&v).await.is_some(), "not named: its own section");
 
         let mut named_cfg = config.clone();
-        named_cfg.system_instruction = "@tts_guide\nBe kind.\n@context".into();
+        named_cfg.system_instruction = "@tts.guide\nBe kind.\n@context".into();
+        named_cfg.settings = serde_json::json!({ "tts": { "guide": "GUIDE" } });
         let v = ContextView { config: &named_cfg, ..v };
         let got = SystemPrompt.render(&v).await.unwrap();
         assert_eq!(got, "GUIDE\nBe kind.\nSummary of the earlier conversation: they like tea");
         assert!(RollingSummary.render(&v).await.is_none(), "named: not added again");
 
         let mut own = config.clone();
-        own.tts_guide = String::new();
-        own.variables = vec![crate::context::config::PromptVariable { name: "shop".into(), value: "Bean Street Coffee".into() }];
+        own.settings = serde_json::Value::Null;
+        own.variables = vec![crate::context::config::PromptVariable { name: "shop".into(), value: "Bean Street Coffee".into(), ..Default::default() }];
         own.system_instruction = "You work at @shop.\n\n@session\n\n\n@interruption\n\nBe kind.".into();
         let v = ContextView { config: &own, ..v };
         assert_eq!(SystemPrompt.render(&v).await.unwrap(), "You work at Bean Street Coffee.\n\nBe kind.", "the user's own, and empty ones leave no gaps");
+
+        // Conditions on the settings; a variable may itself be a template, and override the guide.
+        let mut cond = config.clone();
+        cond.tts_guide = "BUILT-IN".into();
+        cond.settings = serde_json::json!({ "tts": { "model": "s2.1-pro", "guide": "BUILT-IN" }, "flow": "" });
+        cond.settings = serde_json::json!({ "tts": { "name": "s2.1-pro", "model": "s2.1-pro", "guide": "BUILT-IN" }, "voice": { "name": "Puck", "guide": "Warm." }, "flow": { "name": "", "guide": "" }, "tools": { "name": "tools", "list": "- weather: today", "guide": "Call tools well.", "count": 1 } });
+        cond.variables = vec![crate::context::config::PromptVariable { name: "menu".into(), kind: "list".into(), value: "[\"tea\", \"cake\"]".into() }];
+        cond.system_instruction = "We sell @menu.length() things: @menu.for_each(i, m){@m.upper()@(i < menu.length() - 1)?{, }}.\n@(flow.name)?{Follow the flow.}:{Just chat.}\n@(tts.model == \"drama-3\")?{Drama rules.}:{@voice.guide plus mine}\n@tools".into();
+        let v = ContextView { config: &cond, ..v };
+        assert_eq!(SystemPrompt.render(&v).await.unwrap(), "We sell 2 things: TEA, CAKE.\nJust chat.\nWarm. plus mine\nCall tools well.", "a module on its own reads as its guide");
     }
 }

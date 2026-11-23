@@ -3,7 +3,7 @@ import fixture from './settings.fixture.json';
 import voiceFixture from './voice.fixture.json';
 import { connection } from '../../lib/connection';
 import { applySettings, changedSections, clone, draft, editProvider, getPath, isDefault, savePayload, setPath } from './draft';
-import { guides } from './sections/Agents';
+import { guides } from './sections/Interop';
 import { isE164, phoneErrors } from './sections/Phone';
 import { peerErrors, schemaError, toolErrors } from './sections/Tools';
 import SettingsPage from './SettingsPage';
@@ -35,7 +35,7 @@ describe('the settings draft', () => {
   it('saves every section as edited, and secrets only when typed', () => {
     const c = base();
     const p = savePayload(c);
-    expect(Object.keys(p)).toEqual(['blueprint', 'context', 'vad', 'stt', 'judge', 'llm', 'tts', 'cache', 'fillers', 'tools', 'flows', 'insight', 'agents', 'telephony']);
+    expect(Object.keys(p)).toEqual(['blueprint', 'context', 'vad', 'stt', 'judge', 'llm', 'tts', 'cache', 'fillers', 'tools', 'flows', 'insight', 'interop', 'telephony']);
     expect(p).not.toHaveProperty('provider_edits');
     expect(p).not.toHaveProperty('defaults');
     c.provider_edits = { groq: { api_key: 'k' } };
@@ -148,8 +148,8 @@ describe('the Settings page', () => {
   });
 
   it('opens on the section in the address, with a select for small screens', () => {
-    render(<SettingsPage parts={['agents']} />);
-    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Agents');
-    expect(screen.getByLabelText('Settings section')).toHaveValue('agents');
+    render(<SettingsPage parts={['interop']} />);
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Agent access');
+    expect(screen.getByLabelText('Settings section')).toHaveValue('interop');
   });
 });

@@ -49,12 +49,15 @@ pub struct Ctx {
     pub spec: Arc<Spec>,
     pub halt: Arc<Halt>,
     pub events: Events,
+    /// The recent past of the mic and the camera, for prompts that name it.
+    pub media: Arc<crate::media::Media>,
     failures: Arc<AtomicU32>,
 }
 
 impl Ctx {
     pub fn new(spec: Arc<Spec>, halt: Arc<Halt>, events: Events) -> Self {
-        Self { spec, halt, events, failures: Arc::new(AtomicU32::new(0)) }
+        let media = Arc::new(crate::media::Media::new(spec.input_sample_rate_hz));
+        Self { spec, halt, events, media, failures: Arc::new(AtomicU32::new(0)) }
     }
 
     /// A turn succeeded — reset the consecutive-failure budget.

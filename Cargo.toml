@@ -18,6 +18,7 @@ members = [
     "crates/vesper-telephony",
     "crates/vesper-trace",
     "crates/vesper-web",
+    "crates/vesper-wire",
     "crates/vesperd",
 ]
 default-members = ["crates/vesperd", "crates/vesper-cli", "crates/vesper-portal"]
@@ -84,6 +85,9 @@ anyhow    = { workspace = true }
 
 # Structured logging — every stage announces itself on its own target
 tracing = { workspace = true }
+
+# The time templates can read (`@now`)
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 # Band-limited resampling (TTS rate → output rate, fallback TTS rate matching)
 rubato = { workspace = true }

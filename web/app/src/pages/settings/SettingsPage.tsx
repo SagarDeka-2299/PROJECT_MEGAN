@@ -5,7 +5,7 @@ import { navigate } from '../../lib/router';
 import { changedSections, draft, useSettings } from './draft';
 import { Waiting } from './parts';
 import AboutSection from './sections/About';
-import AgentsSection from './sections/Agents';
+import InteropSection from './sections/Interop';
 import FlowsSection from './sections/Flows';
 import LearningSection from './sections/Learning';
 import ModelsSection from './sections/Models';
@@ -27,7 +27,7 @@ const SECTIONS: { id: string; title: string; icon: ReactNode; about: string; Com
   { id: 'tools', title: 'Tools', icon: <Wrench size={16} />, about: 'HTTP tools and agents to ask', Component: ToolsSection },
   { id: 'flow', title: 'Call flows', icon: <FlowArrow size={16} />, about: 'What calls follow, step by step', Component: FlowsSection },
   { id: 'pipeline', title: 'Pipeline', icon: <Gauge size={16} />, about: 'Timing, listening, cache', Component: PipelineSection },
-  { id: 'agents', title: 'Agents', icon: <Robot size={16} />, about: 'Other agents using VESPER (MCP, A2A)', Component: AgentsSection },
+  { id: 'interop', title: 'Agent access', icon: <Robot size={16} />, about: 'Other agents using VESPER (MCP, A2A)', Component: InteropSection },
   { id: 'phone', title: 'Phone', icon: <Phone size={16} />, about: 'Phone calls through Twilio', Component: PhoneSection },
   { id: 'learning', title: 'Learning', icon: <Brain size={16} />, about: 'What VESPER learns from calls', Component: LearningSection },
   { id: 'about', title: 'About', icon: <Info size={16} />, about: 'Connection and WebRTC', Component: AboutSection },
@@ -47,7 +47,7 @@ const CHANGE_WORDS: Record<string, string> = {
   tools: 'Tools',
   flows: 'Call flows',
   insight: 'Learning',
-  agents: 'Agents',
+  interop: 'Agent access',
   telephony: 'Phone',
   provider_edits: 'Secrets',
 };

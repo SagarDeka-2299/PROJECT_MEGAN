@@ -108,18 +108,37 @@ async fn dispatch(hub: &Hub, caller: &Caller, method: &str, params: &Value, tz: 
             Ok(json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false }, "resources": { "subscribe": false, "listChanged": false }, "prompts": { "listChanged": false } },
-                "serverInfo": { "name": "vesper", "title": format!("{} voice agent", cfg.agents.name), "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "vesper", "title": format!("{} voice agent", cfg.interop.name), "version": env!("CARGO_PKG_VERSION") },
                 "instructions": "VESPER is a real-time voice agent. Use it to place phone calls that hold a conversation toward a goal (place_phone_call), \
 to steer the call in progress (say_in_call, tell_call, interrupt_call, end_call), and to learn how calls went: list_calls, get_call (transcript, \
 summary, mood, quality), get_analytics (trends by day/week/month), get_playbook (lessons VESPER follows) and get_decisions (what it changed and why). \
 Phone numbers are E.164, e.g. +14155550123.",
-            }))
+            })).map(|mut v| {
+                // A token that may make tools learns how they are made.
+                if caller.allows("tools") {
+                    v["instructions"] = format!("{}\n\nIt can also make its own tools (list_tools, test_tool, save_tool, delete_tool, add_mcp_server). {}", v["instructions"].as_str().unwrap_or_default(), crate::maker::ABOUT).into();
+                }
+                v
+            })
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools().into_iter().filter(|t| caller.allows(t.scope)).map(|t| t.describe()).collect::<Vec<_>>() })),
+        "tools/list" => {
+            let mut listed: Vec<Value> = tools().into_iter().filter(|t| caller.allows(t.scope)).map(|t| t.describe()).collect();
+            if caller.allows("tools") {
+                listed.extend(maker_tools());
+            }
+            Ok(json!({ "tools": listed }))
+        }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if is_maker_tool(name) {
+                if !caller.allows("tools") {
+                    return Ok(tool_error(&format!("this token may not use {name} (it needs the `tools` scope)")));
+                }
+                let (text, failed) = crate::maker::run(&hub.backbone, name, &args).await;
+                return Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": failed }));
+            }
             let Some(tool) = tools().into_iter().find(|t| t.name == name) else { return Err((-32602, format!("unknown tool `{name}`"))) };
             if !caller.allows(tool.scope) {
                 return Ok(tool_error(&format!("this token may not use {name} (it needs the `{}` scope)", tool.scope)));
@@ -194,6 +213,29 @@ fn tool_error(message: &str) -> Value {
     json!({ "content": [{ "type": "text", "text": message }], "isError": true })
 }
 
+/// The tool-making actions ([`crate::maker`]), described like the others.
+fn maker_tools() -> Vec<Value> {
+    let mut all = crate::maker::declarations().as_array().cloned().unwrap_or_default();
+    for t in &mut all {
+        let name = t["name"].as_str().unwrap_or_default().to_string();
+        let (read_only, destructive, open_world) = match name.as_str() {
+            "list_tools" => (true, false, false),
+            "delete_tool" => (false, true, false),
+            "save_tool" => (false, false, false),
+            _ => (false, false, true), // test_tool and add_mcp_server reach out
+        };
+        let title = name.replace('_', " ");
+        t["annotations"] = json!({ "title": title, "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": read_only, "openWorldHint": open_world });
+        t["title"] = title.into();
+    }
+    all
+}
+
+/// Whether `name` is one of the tool-making actions ([`crate::maker`]).
+fn is_maker_tool(name: &str) -> bool {
+    crate::maker::declarations().as_array().is_some_and(|d| d.iter().any(|t| t["name"] == name))
+}
+
 struct Tool {
     name: &'static str,
     title: &'static str,
@@ -222,6 +264,8 @@ fn obj(props: Value, required: &[&str]) -> Value {
 }
 
 fn tools() -> Vec<Tool> {
+    // Steering tools act on this live call (none: the newest; see vesper_status).
+    let call_id = json!({ "type": "string", "description": "The live call (from vesper_status); empty: the newest" });
     let t = |name, title, description, scope, schema, read_only, destructive, open_world| Tool { name, title, description, scope, schema, read_only, destructive, open_world };
     vec![
         t("vesper_status", "Status", "The call in progress (phase, who said what lately, latency) and whether phone calls are set up.", "read", obj(json!({}), &[]), true, false, false),
@@ -231,12 +275,12 @@ fn tools() -> Vec<Tool> {
         t("get_playbook", "Playbook", "The lessons from earlier calls that VESPER follows in every call, and the exact text added to its prompt.", "read", obj(json!({}), &[]), true, false, false),
         t("get_decisions", "Decisions", "VESPER's decision history: every lesson or setting change, why it was made, from which call, how later calls judged it, and its status.", "read", obj(json!({ "status": { "type": "string", "enum": ["proposed", "active", "superseded", "reverted", "rejected"] }, "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 } }), &[]), true, false, false),
         t("get_decision_graph", "Decision graph", "The decision history as a graph (a mind map): decisions as nodes, how they refine, extend, supersede or revert each other, the calls that prompted them, and how later calls judged them.", "read", obj(json!({ "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 300 } }), &[]), true, false, false),
-        t("place_phone_call", "Place a phone call", "Call a phone number; VESPER holds the conversation by itself following `instructions` (the goal, what to ask, what to confirm). Returns at once with the call's token; with wait=true it returns when the call ends, with the transcript and outcome.", "phone", obj(json!({ "to": { "type": "string", "description": "E.164 number, e.g. +14155550123" }, "instructions": { "type": "string", "description": "What the call is for and how to handle it" }, "greeting": { "type": "string", "description": "VESPER's first words when they answer" }, "flow": { "type": "string", "description": "A configured call flow to follow (optional)" }, "wait": { "type": "boolean", "default": false, "description": "Wait for the call to end (up to wait_minutes)" }, "wait_minutes": { "type": "integer", "minimum": 1, "maximum": 30, "default": 10 } }), &["to", "instructions"]), false, false, true),
-        t("end_call", "End the call", "End the call in progress (a phone call is hung up).", "calls", obj(json!({}), &[]), false, true, false),
-        t("say_in_call", "Say in the call", "Speak this text verbatim in the call in progress, right after what VESPER is saying now.", "calls", obj(json!({ "text": { "type": "string" } }), &["text"]), false, false, false),
-        t("tell_call", "Tell the call", "Give VESPER a piece of news during the call (e.g. 'The taxi has arrived'); it answers it in its own words as a turn.", "calls", obj(json!({ "text": { "type": "string" } }), &["text"]), false, false, false),
-        t("interrupt_call", "Interrupt", "Cut VESPER off mid-sentence in the call in progress, as if the caller had spoken.", "calls", obj(json!({}), &[]), false, false, false),
-        t("teach_answer", "Teach an answer", "Teach the live call an answer to a likely question; when the caller asks something that means the same, VESPER can say it at once.", "calls", obj(json!({ "question": { "type": "string" }, "answer": { "type": "string", "description": "Written to be spoken" } }), &["question", "answer"]), false, false, false),
+        t("place_phone_call", "Place a phone call", "Call a phone number; VESPER holds the conversation by itself following `instructions` (the goal, what to ask, what to confirm). Returns at once with the call's token; with wait=true it returns when the call ends, with the transcript and outcome.", "phone", obj(json!({ "to": { "type": "string", "description": "E.164 number, e.g. +14155550123" }, "instructions": { "type": "string", "description": "What the call is for and how to handle it" }, "greeting": { "type": "string", "description": "VESPER's first words when they answer" }, "flow": { "type": "string", "description": "A configured call flow to follow (optional)" }, "agent": { "type": "string", "description": "The agent (by id, see vesper_status) that holds the call (optional: the first)" }, "wait": { "type": "boolean", "default": false, "description": "Wait for the call to end (up to wait_minutes)" }, "wait_minutes": { "type": "integer", "minimum": 1, "maximum": 30, "default": 10 } }), &["to", "instructions"]), false, false, true),
+        t("end_call", "End the call", "End a call in progress (a phone call is hung up): `call_id`, else the newest.", "calls", obj(json!({ "call_id": call_id }), &[]), false, true, false),
+        t("say_in_call", "Say in the call", "Speak this text verbatim in a call in progress, right after what VESPER is saying now.", "calls", obj(json!({ "text": { "type": "string" }, "call_id": call_id }), &["text"]), false, false, false),
+        t("tell_call", "Tell the call", "Give VESPER a piece of news during the call (e.g. 'The taxi has arrived'); it answers it in its own words as a turn.", "calls", obj(json!({ "text": { "type": "string" }, "call_id": call_id }), &["text"]), false, false, false),
+        t("interrupt_call", "Interrupt", "Cut VESPER off mid-sentence in a call in progress, as if the caller had spoken.", "calls", obj(json!({ "call_id": call_id }), &[]), false, false, false),
+        t("teach_answer", "Teach an answer", "Teach the live call an answer to a likely question; when the caller asks something that means the same, VESPER can say it at once.", "calls", obj(json!({ "question": { "type": "string" }, "answer": { "type": "string", "description": "Written to be spoken" }, "call_id": call_id }), &["question", "answer"]), false, false, false),
         t("add_playbook_note", "Add a lesson", "Add a note VESPER follows in every future call (a short instruction for live voice conversations).", "learn", obj(json!({ "note": { "type": "string", "maxLength": 400 }, "category": { "type": "string", "enum": ["tone", "brevity", "accuracy", "turn_taking", "latency", "knowledge", "flow", "empathy", "clarity", "other"], "default": "other" }, "priority": { "type": "integer", "minimum": 1, "maximum": 3, "default": 2 }, "why": { "type": "string" } }), &["note"]), false, false, false),
         t("decide", "Decide", "Accept or reject a proposed decision, revert an active one, or restore a retired one. Accepting a setting proposal changes that setting.", "learn", obj(json!({ "decision_id": { "type": "string" }, "action": { "type": "string", "enum": ["accept", "reject", "revert", "restore"] }, "why": { "type": "string" } }), &["decision_id", "action"]), false, true, false),
         t("reflect_on_call", "Reflect on a call", "Ask VESPER to reflect on a past call again (in the background); see get_decisions afterwards.", "learn", obj(json!({ "call_id": { "type": "string" } }), &["call_id"]), false, false, false),
@@ -262,7 +306,7 @@ async fn call_tool(hub: &Hub, caller: &Caller, name: &str, args: &Value, tz: i32
         "get_decision_graph" => hub.graph(n("limit", 300) as usize).await,
         "get_decisions" => hub.decisions(Some(s(args, "status")).filter(|x| !x.is_empty()), n("limit", 50) as usize).await,
         "place_phone_call" => {
-            let req = DialRequest { to: s(args, "to"), instructions: Some(s(args, "instructions")), greeting: Some(s(args, "greeting")), flow: Some(s(args, "flow")), requested_by: Some(who) };
+            let req = DialRequest { to: s(args, "to"), instructions: Some(s(args, "instructions")), greeting: Some(s(args, "greeting")), flow: Some(s(args, "flow")), requested_by: Some(who), agent: Some(s(args, "agent")) };
             let dialed = hub.phone.dial(req).await?;
             if !args.get("wait").and_then(|v| v.as_bool()).unwrap_or(false) {
                 return Ok(json!({ "status": "dialing", "token": dialed.token, "provider_call_id": dialed.provider_call_id, "to": dialed.to, "next": "use vesper_status to follow it and get_call once it ends" }));
@@ -270,11 +314,11 @@ async fn call_tool(hub: &Hub, caller: &Caller, name: &str, args: &Value, tz: i32
             let budget = Duration::from_secs(n("wait_minutes", 10).clamp(1, 30) * 60);
             follow_call(hub, &dialed.token, budget).await
         }
-        "end_call" => hub.end_call().await,
-        "say_in_call" => hub.say(&s(args, "text")).await,
-        "tell_call" => hub.tell(&s(args, "text")).await,
-        "interrupt_call" => hub.interrupt(),
-        "teach_answer" => hub.teach(&s(args, "question"), &s(args, "answer")).await,
+        "end_call" => hub.end_call(Some(&s(args, "call_id"))).await,
+        "say_in_call" => hub.say(Some(&s(args, "call_id")), &s(args, "text")).await,
+        "tell_call" => hub.tell(Some(&s(args, "call_id")), &s(args, "text")).await,
+        "interrupt_call" => hub.interrupt(Some(&s(args, "call_id"))),
+        "teach_answer" => hub.teach(Some(&s(args, "call_id")), &s(args, "question"), &s(args, "answer")).await,
         "add_playbook_note" => hub.add_note(&s(args, "note"), &Some(s(args, "category")).filter(|c| !c.is_empty()).unwrap_or_else(|| "other".into()), n("priority", 2) as u8, &s(args, "why"), &who).await,
         "decide" => hub.decide(&s(args, "decision_id"), &s(args, "action"), &s(args, "why"), &who).await,
         "reflect_on_call" => hub.reflect(&s(args, "call_id")),

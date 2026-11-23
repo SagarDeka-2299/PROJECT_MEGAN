@@ -9,7 +9,7 @@
 //!
 //! The web app uses the same hub through its WebSocket ops. Every remote
 //! caller proves itself with a token ([`crate::tokens`]); a client on this
-//! machine with no proxy in between may skip it (`[agents] allow_loopback`).
+//! machine with no proxy in between may skip it (`[interop] allow_loopback`).
 
 pub mod a2a;
 pub mod mcp;
@@ -27,7 +27,7 @@ use uuid::Uuid;
 use vesper_insight::trends::{Bucket, Range};
 use vesper_link::{AppConfig, CallRecord, HistoryStore, Speaker};
 
-use crate::backbone::{Backbone, Cmd, Learn};
+use crate::backbone::{Backbone, Cmd, Learn, Live, Which};
 use crate::phone::{DialRequest, Phone};
 use crate::tokens::{Token, Tokens};
 
@@ -80,11 +80,15 @@ impl Hub {
     #[allow(clippy::result_large_err)] // the error is the response itself, returned at once
     pub fn caller(&self, headers: &HeaderMap, peer: SocketAddr) -> Result<Caller, Response> {
         let cfg = self.config();
-        if !cfg.agents.enabled {
-            return Err((StatusCode::NOT_FOUND, "agent access is off ([agents] enabled)").into_response());
+        if !cfg.interop.enabled {
+            return Err((StatusCode::NOT_FOUND, "agent access is off ([interop] enabled)").into_response());
         }
         if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
             let secret = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")).unwrap_or("").trim();
+            // The machine's own MCP token (shown in the web app) may do everything.
+            if crate::maker::is_token(secret) {
+                return Ok(Caller::Local);
+            }
             return match self.tokens.check(secret) {
                 Some(t) => Ok(Caller::Token(t)),
                 None => Err(unauthorized("unknown or revoked token")),
@@ -92,18 +96,18 @@ impl Hub {
         }
         // Directly from this machine (no proxy has forwarded it).
         let proxied = headers.contains_key("x-forwarded-for") || headers.contains_key("x-vesper-proxy") || headers.contains_key("forwarded");
-        if cfg.agents.allow_loopback && peer.ip().is_loopback() && !proxied {
+        if cfg.interop.allow_loopback && peer.ip().is_loopback() && !proxied {
             return Ok(Caller::Local);
         }
-        Err(unauthorized("send a VESPER agent token: Authorization: Bearer vsp_… (make one in the web app: Settings → Agents)"))
+        Err(unauthorized("send a VESPER agent token: Authorization: Bearer vsp_… (make one in the web app: Settings → Agent access)"))
     }
 
-    /// The base URL agents reach this vesperd at: `[agents] public_url`,
+    /// The base URL agents reach this vesperd at: `[interop] public_url`,
     /// else from the request (the portal's forwarded host and prefix).
     pub fn base_url(&self, headers: &HeaderMap) -> String {
         let cfg = self.config();
-        if !cfg.agents.public_url.trim().is_empty() {
-            return cfg.agents.public_url.trim().trim_end_matches('/').to_string();
+        if !cfg.interop.public_url.trim().is_empty() {
+            return cfg.interop.public_url.trim().trim_end_matches('/').to_string();
         }
         let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(|v| v.split(',').next().unwrap_or("").trim().to_string()).filter(|v| !v.is_empty());
         let proto = h("x-forwarded-proto").unwrap_or_else(|| "http".into());
@@ -118,15 +122,16 @@ impl Hub {
 
     // ── Reading ──────────────────────────────────────────────────────────
 
-    /// The live call (if any) and what VESPER can do right now.
+    /// The live calls (`call`: the newest) and what VESPER can do right now.
     pub fn status(&self) -> Value {
         let cfg = self.config();
         let live = self.backbone.live.borrow().clone();
-        let call = live.map(|l| {
+        let calls: Vec<Value> = live.iter().map(|l| {
             let snap = l.observer.snapshot().borrow().clone();
             let record = l.record.lock().unwrap_or_else(|p| p.into_inner()).clone();
             json!({
                 "id": l.call_id,
+                "agent": l.agent_name,
                 "channel": l.channel,
                 "peer": l.peer,
                 "phase": snap.phase,
@@ -135,10 +140,12 @@ impl Hub {
                 "seconds": record.duration_secs(),
                 "transcript_tail": record.transcript.iter().rev().take(8).rev().map(line).collect::<Vec<_>>(),
             })
-        });
+        }).collect();
         json!({
-            "agent": cfg.agents.name,
-            "call": call,
+            "agent": cfg.interop.name,
+            "call": calls.last(),
+            "calls": calls,
+            "agents": cfg.agents().iter().map(|a| json!({ "id": a.id, "name": a.name, "flow": a.flow })).collect::<Vec<_>>(),
             "phone": self.phone.readiness(),
             "llm": vesper_link::route(&cfg.llm.provider, &cfg.llm.model),
             "voice": vesper_link::route(&cfg.tts.provider, &cfg.tts.model),
@@ -257,38 +264,45 @@ impl Hub {
 
     // ── The live call ────────────────────────────────────────────────────
 
-    fn director(&self) -> Result<vesper::Director, String> {
-        self.backbone.live.borrow().as_ref().map(|l| l.director.clone()).ok_or_else(|| "no call is running".to_string())
+    /// Live call `id`, or (none given) the newest.
+    fn live_call(&self, id: Option<&str>) -> Result<Live, String> {
+        let live = self.backbone.live.borrow();
+        match id.map(str::trim).filter(|i| !i.is_empty()) {
+            Some(id) => live.iter().find(|l| l.call_id.to_string() == id).cloned().ok_or_else(|| format!("no live call `{id}`")),
+            None => live.last().cloned().ok_or_else(|| "no call is running".to_string()),
+        }
     }
 
-    /// Speak `text` verbatim in the live call (after what is being said).
-    pub async fn say(&self, text: &str) -> Outcome {
-        self.director()?.insert_speech(text.to_string()).await.map_err(|e| e.to_string())?;
+    fn director(&self, call: Option<&str>) -> Result<vesper::Director, String> {
+        self.live_call(call).map(|l| l.director)
+    }
+
+    /// Speak `text` verbatim in a live call (after what is being said).
+    pub async fn say(&self, call: Option<&str>, text: &str) -> Outcome {
+        self.director(call)?.insert_speech(text.to_string()).await.map_err(|e| e.to_string())?;
         Ok(json!({ "queued": "speech" }))
     }
 
-    /// Tell the live call's LLM something; it answers it as a turn.
-    pub async fn tell(&self, text: &str) -> Outcome {
-        self.director()?.insert_event(text.to_string()).await.map_err(|e| e.to_string())?;
+    /// Tell a live call's LLM something; it answers it as a turn.
+    pub async fn tell(&self, call: Option<&str>, text: &str) -> Outcome {
+        self.director(call)?.insert_event(text.to_string()).await.map_err(|e| e.to_string())?;
         Ok(json!({ "queued": "event" }))
     }
 
-    pub fn interrupt(&self) -> Outcome {
-        let cut = self.director()?.interrupt();
+    pub fn interrupt(&self, call: Option<&str>) -> Outcome {
+        let cut = self.director(call)?.interrupt();
         Ok(json!({ "interrupted": cut }))
     }
 
-    pub async fn teach(&self, question: &str, answer: &str) -> Outcome {
-        self.director()?.cache_answer(question.to_string(), answer.to_string()).await.map_err(|e| e.to_string())?;
+    pub async fn teach(&self, call: Option<&str>, question: &str, answer: &str) -> Outcome {
+        self.director(call)?.cache_answer(question.to_string(), answer.to_string()).await.map_err(|e| e.to_string())?;
         Ok(json!({ "taught": question }))
     }
 
-    pub async fn end_call(&self) -> Outcome {
-        let phone = self.backbone.live.borrow().as_ref().is_some_and(|l| l.channel == "phone");
-        if self.backbone.live.borrow().is_none() {
-            return Err("no call is running".into());
-        }
-        self.backbone.send(Cmd::EndCall);
+    pub async fn end_call(&self, call: Option<&str>) -> Outcome {
+        let l = self.live_call(call)?;
+        let phone = l.channel == "phone";
+        self.backbone.send(Cmd::EndCall(Which::Call(l.call_id)));
         if phone {
             // The session ends either way; this makes sure the line does too.
             let _ = self.phone.hang_up(None).await;
@@ -308,7 +322,7 @@ impl Hub {
         let mut live = self.backbone.live.clone();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if let Some(l) = live.borrow_and_update().as_ref().filter(|l| l.tag.as_deref() == Some(tag)) {
+            if let Some(l) = live.borrow_and_update().iter().find(|l| l.tag.as_deref() == Some(tag)) {
                 return Some(l.call_id);
             }
             tokio::select! {
@@ -323,7 +337,7 @@ impl Hub {
         let mut live = self.backbone.live.clone();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let still = live.borrow_and_update().as_ref().is_some_and(|l| l.call_id == id);
+            let still = live.borrow_and_update().iter().any(|l| l.call_id == id);
             if !still {
                 // Saved off the actor: give it a moment.
                 for _ in 0..20 {

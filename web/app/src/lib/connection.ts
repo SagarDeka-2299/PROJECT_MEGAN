@@ -7,7 +7,7 @@
 
 import { useSyncExternalStore } from 'react';
 import { httpBase, initialAddress, isPortal, remember, wsUrl } from './backbone';
-import type { DirectorCommand, HostCommand, Rates, RpcOp, ServerFrame, Snapshot, Stamped } from './protocol';
+import type { DirectorCommand, HostCommand, LiveCall, Rates, RpcOp, ServerFrame, Snapshot, Stamped } from './protocol';
 
 export type ConnStatus = 'connecting' | 'connected' | 'reconnecting' | 'offline';
 
@@ -19,8 +19,11 @@ export interface Notice {
 }
 
 export interface CallState {
-  /** A call is attached (any client's). */
+  /** This client follows a call (its own, or one it watches). */
   active: boolean;
+  /** The followed call's id and agent name. */
+  id?: string | null;
+  agent?: string | null;
   /** This browser's call: the PCM rates it streams at (null: watching only). */
   own: Rates | null;
   /** When it was attached here (ms, local clock). */
@@ -36,6 +39,8 @@ export interface ConnState {
   /** Calls may use WebRTC. */
   webrtc: boolean;
   call: CallState;
+  /** Every live call (any client's, phone calls too), oldest first. */
+  calls: LiveCall[];
   /** A start_call was sent and no call (or error) came back yet. */
   starting: boolean;
   snapshot: Snapshot | null;
@@ -48,6 +53,8 @@ export interface ConnState {
   notices: Notice[];
   /** The last model check's result (`checked` frame). */
   checked: any;
+  /** The tool-making agent's latest news (`agent` frame). */
+  agent: any;
 }
 
 type Listener = () => void;
@@ -97,6 +104,7 @@ export class Connection {
       control: false,
       webrtc: false,
       call: { active: false, own: null, since: null },
+      calls: [],
       starting: false,
       snapshot: null,
       eventsVersion: 0,
@@ -106,6 +114,7 @@ export class Connection {
       topics: {},
       notices: [],
       checked: null,
+      agent: null,
     };
   }
 
@@ -198,7 +207,8 @@ export class Connection {
         p.reject(new Error('the connection to vesperd closed'));
       }
       this.pending.clear();
-      this.set({ status: 'reconnecting', call: { active: false, own: null, since: null }, starting: false });
+      this.set({ status: 'reconnecting', call: { active: false, own: null, since: null }, calls: [], starting: false });
+      this.seen.clear();
       if (this.state.portal) this.checkSession();
       if (!this.stopped) this.scheduleReconnect();
     };
@@ -253,9 +263,13 @@ export class Connection {
       case 'idle':
         this.set({ call: { active: false, own: null, since: null } });
         break;
+      case 'calls':
+        this.set({ calls: frame.calls });
+        this.followNew(frame.calls);
+        break;
       case 'call_started':
         this.events = [];
-        this.set({ call: { active: true, own: frame.audio, since: Date.now() }, starting: false, eventsVersion: this.state.eventsVersion + 1 });
+        this.set({ call: { active: true, own: frame.audio, since: Date.now(), id: frame.id ?? null, agent: frame.agent ?? null }, starting: false, eventsVersion: this.state.eventsVersion + 1 });
         break;
       case 'call_ended':
         this.set({ call: { active: false, own: null, since: null } });
@@ -283,6 +297,9 @@ export class Connection {
         break;
       case 'checked':
         this.set({ checked: frame.check });
+        break;
+      case 'agent':
+        this.set({ agent: frame.agent });
         break;
       case 'topic':
         this.set({ topics: { ...this.state.topics, [frame.topic]: frame.data } });
@@ -351,6 +368,24 @@ export class Connection {
 
   dismiss(id: number) {
     if (this.state.notices.some((n) => n.id === id)) this.set({ notices: this.state.notices.filter((n) => n.id !== id) });
+  }
+
+  /** Follow live call `id` (null: stop following the one watched). */
+  watch(id: string | null) {
+    this.send({ op: 'watch', call: id });
+  }
+
+  /** Calls already offered to follow (each is followed by itself once). */
+  private seen = new Set<string>();
+
+  /** A call that just went live is followed when this client follows none
+   * and starts none (as before several calls could run at once). */
+  private followNew(calls: LiveCall[]) {
+    const fresh = calls.filter((c) => !this.seen.has(c.id));
+    for (const c of calls) this.seen.add(c.id);
+    for (const id of [...this.seen]) if (!calls.some((c) => c.id === id)) this.seen.delete(id);
+    const following = calls.some((c) => c.own || c.watching);
+    if (!following && !this.state.starting && fresh.length && this.ws?.readyState === WebSocket.OPEN) this.watch(fresh[fresh.length - 1].id);
   }
 
   /** Mark the start of a call this browser asked for as over (e.g. its WebRTC failed). */

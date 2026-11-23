@@ -1,4 +1,4 @@
-import { FlowArrow, HandPalm, Phone, PhoneDisconnect, WifiHigh } from '@phosphor-icons/react';
+import { Eye, FlowArrow, HandPalm, Phone, PhoneDisconnect, Robot, WifiHigh } from '@phosphor-icons/react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Badge, Button, Card, cn, Select, Switch } from '../../components/ui';
 import { connection, useConnection } from '../../lib/connection';
@@ -7,6 +7,7 @@ import type { Snapshot } from '../../lib/protocol';
 import { browserCall, useBrowserCall } from '../../features/audio/browserCall';
 import { readWebrtcPref, writeWebrtcPref } from '../../features/audio/fallback';
 import { reducedMotion } from '../../features/timeline/theme';
+import { agentChoices, pickAgent, usePickedAgent } from './agents';
 import { flowChoices, pickFlow, usePickedFlow } from './flows';
 import { liveStore } from './liveStore';
 
@@ -103,6 +104,9 @@ export function CallBar({ hadCall }: { hadCall: boolean }) {
   const call = useBrowserCall();
   const choices = flowChoices(settings);
   const flow = usePickedFlow(choices);
+  const agents = agentChoices(settings);
+  const agent = usePickedAgent(agents);
+  const followed = useConnection((s) => s.call.agent);
   const view = callView({ status, active, stage: call.stage, hadCall });
   const phase = snapshot?.phase ?? 'listening';
   const orb = useRef<HTMLDivElement>(null);
@@ -143,7 +147,8 @@ export function CallBar({ hadCall }: { hadCall: boolean }) {
               ? 'Press Start call and allow the microphone.'
               : '';
   const busy = call.stage !== 'idle';
-  const canStart = control && status === 'connected' && !active && !busy;
+  // Several calls may run at once: watching another's does not stop this browser starting its own.
+  const canStart = control && status === 'connected' && !own && !busy;
   const transport = own || busy ? call.transport : null;
   const counters = snapshot?.counters;
   const notice = snapshot?.notice && (snapshot.t_ms ?? 0) - snapshot.notice.t_ms < 8000 ? snapshot.notice : null;
@@ -181,7 +186,7 @@ export function CallBar({ hadCall }: { hadCall: boolean }) {
             {call.fellBack && ' (fallback)'}
           </Badge>
         )}
-        {active && !own && !busy && <Badge title="A call started elsewhere: this browser watches it">Watching</Badge>}
+        {active && !own && !busy && <Badge title="A call started elsewhere: this browser watches it">Watching{followed ? ` ${followed}` : ''}</Badge>}
         {notice && (
           <Badge tone={notice.error ? 'error' : 'neutral'} dot>
             <span className="max-w-60 truncate">{notice.text}</span>
@@ -190,12 +195,25 @@ export function CallBar({ hadCall }: { hadCall: boolean }) {
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
+        {control && agents.length > 1 && (
+          <label className="flex items-center gap-1.5" title="Which agent the next call is">
+            <Robot size={16} className="text-muted" aria-hidden />
+            <span className="sr-only">Agent</span>
+            <Select value={agent} onChange={(e) => pickAgent(e.target.value)} disabled={busy || own} className="h-9 w-auto max-w-44 rounded-full text-[13px]">
+              {agents.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </Select>
+          </label>
+        )}
         {control && (
           <label className="flex items-center gap-1.5" title="What the next call follows">
             <FlowArrow size={16} className="text-muted" aria-hidden />
             <span className="sr-only">Call flow</span>
-            <Select value={flow} onChange={(e) => pickFlow(e.target.value)} disabled={busy || active} className="h-9 w-auto max-w-52 rounded-full text-[13px]">
-              <option value="">Open conversation</option>
+            <Select value={flow} onChange={(e) => pickFlow(e.target.value)} disabled={busy || own} className="h-9 w-auto max-w-52 rounded-full text-[13px]">
+              <option value="">{agentFlowLabel(agents.find((a) => a.id === agent))}</option>
               {choices.map((c) => (
                 <option key={c.name} value={c.name}>
                   {c.label}
@@ -210,17 +228,51 @@ export function CallBar({ hadCall }: { hadCall: boolean }) {
             Interrupt
           </Button>
         )}
-        {control && (active || busy) ? (
+        {control && (own || busy) ? (
           <Button variant="danger" icon={<PhoneDisconnect size={16} weight="fill" />} onClick={() => (busy ? browserCall.end() : connection.send({ op: 'end_call' }))} loading={call.stage === 'ending'}>
             End call
           </Button>
         ) : (
-          <Button variant="primary" icon={<Phone size={16} weight="fill" />} disabled={!canStart} onClick={() => void browserCall.start(flow, webrtc && offered)}>
+          <Button variant="primary" icon={<Phone size={16} weight="fill" />} disabled={!canStart} onClick={() => void browserCall.start(flow, webrtc && offered, agent)}>
             Start call
           </Button>
         )}
       </div>
     </Card>
+  );
+}
+
+/** The flow choice that leaves it to the agent, in words. */
+function agentFlowLabel(a?: { flow: string }): string {
+  return a?.flow ? `The agent’s flow (${a.flow})` : 'Open conversation';
+}
+
+/** Every live call (phone calls and other browsers’ too): follow one to see it. */
+export function LiveCalls() {
+  const calls = useConnection((s) => s.calls);
+  if (calls.length < 2 && !calls.some((c) => !c.own && !c.watching)) return null;
+  return (
+    <nav aria-label="Live calls" className="flex flex-wrap items-center gap-2">
+      <span className="text-xs font-medium uppercase tracking-wide text-muted">Live calls</span>
+      {calls.map((c) => {
+        const on = c.own || c.watching;
+        return (
+          <button
+            key={c.id}
+            type="button"
+            aria-pressed={on}
+            disabled={c.own}
+            onClick={() => connection.watch(on ? null : c.id)}
+            title={c.own ? 'This browser’s own call' : on ? 'Stop watching it' : 'Watch this call'}
+            className={cn('inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[13px] transition-colors', on ? 'border-accent bg-accent-soft text-ink' : 'border-hairline bg-surface text-ink-2 hover:bg-surface-2')}
+          >
+            {c.own ? <Phone size={14} weight="fill" aria-hidden /> : <Eye size={14} aria-hidden />}
+            <span className="max-w-40 truncate">{c.agent || 'VESPER'}</span>
+            <span className="font-mono text-[11px] text-muted">{c.id.slice(0, 6)}</span>
+          </button>
+        );
+      })}
+    </nav>
   );
 }
 

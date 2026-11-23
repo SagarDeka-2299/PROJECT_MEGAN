@@ -1,0 +1,25 @@
+[package]
+name        = "vesper-wire"
+version     = "0.1.0"
+edition     = "2021"
+rust-version.workspace = true
+description = "VESPER speech backends driven by config alone: WebSocket or HTTP, JSON or MessagePack, templates in, JSON pointers out"
+license     = "MIT"
+
+[dependencies]
+vesper      = { path = "../.." }
+vesper-http = { path = "../vesper-http" }
+vesper-link = { path = "../vesper-link" }
+
+async-trait = { workspace = true }
+anyhow      = { workspace = true }
+base64      = "0.22"
+serde_json  = { workspace = true }
+futures     = { workspace = true }
+tokio       = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tracing     = { workspace = true }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+rmpv        = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

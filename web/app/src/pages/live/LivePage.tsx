@@ -13,7 +13,7 @@ import { UsagePanel } from '../../features/events/UsagePanel';
 import StateView from '../../features/flows/StateView';
 import { PipelineTimeline } from '../../features/timeline/PipelineTimeline';
 import { AgentTools } from './AgentTools';
-import { CallBar } from './CallBar';
+import { CallBar, LiveCalls } from './CallBar';
 import { flowChoices } from './flows';
 import { liveStore, useLiveStore } from './liveStore';
 import { VoicesCard } from './VoicesCard';
@@ -77,6 +77,7 @@ export default function LivePage() {
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
       <CallBar hadCall={hadCall} />
+      <LiveCalls />
       <div className="grid grid-cols-[minmax(0,1fr)] gap-4 lg:grid-cols-2 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.3fr)_minmax(0,1fr)]">
         <Card className="order-1 flex h-[520px] flex-col xl:order-2 xl:h-[600px]">
           <CardHeader

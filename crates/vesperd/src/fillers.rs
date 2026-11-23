@@ -245,6 +245,66 @@ impl FillerBank for Fillers {
     }
 }
 
+/// The filler bank, judged by ear: System 1's audio model hears the sound,
+/// is given the user's fillers as text, and says which (or none). What it
+/// rules a filler stands: no second check by its words. The bank keeps the
+/// fillers (and their sounds, for the Voices page).
+pub struct ByEar {
+    pub bank: Fillers,
+    /// The model, then its fallbacks: the first that answers rules.
+    pub judges: Vec<openai_compat::DecisionJudge>,
+}
+
+#[async_trait]
+impl FillerBank for ByEar {
+    async fn matches(&self, pcm: &[f32]) -> anyhow::Result<Option<FillerMatch>> {
+        let phrases = self.bank.phrases().await?;
+        if phrases.is_empty() {
+            info!(target: "fillers", "🫧 no filler (none in the list)");
+            return Ok(None);
+        }
+        let started = std::time::Instant::now();
+        let words: Vec<String> = phrases.iter().map(|(_, t)| t.clone()).collect();
+        let clip = vesper::audio::wav(pcm, RATE);
+        let mut pick = Err(anyhow::anyhow!("no model to hear it"));
+        for judge in &self.judges {
+            pick = judge.filler_by_sound(&clip, &words).await;
+            match &pick {
+                Err(e) => tracing::warn!(target: "fillers", "by ear: {e:#} — trying the next"),
+                Ok(_) => break,
+            }
+        }
+        let pick = pick?;
+        let ms = started.elapsed().as_millis() as u64;
+        Ok(match pick {
+            Some(i) => {
+                info!(target: "fillers", text = %phrases[i].1, ms, "🫧 matched by ear");
+                Some(FillerMatch { id: phrases[i].0, text: phrases[i].1.clone(), score: 1.0 })
+            }
+            None => {
+                info!(target: "fillers", ms, "🫧 no filler, by ear");
+                None
+            }
+        })
+    }
+
+    async fn phrases(&self) -> anyhow::Result<Vec<(u64, String)>> {
+        self.bank.phrases().await
+    }
+
+    async fn learn(&self, pcm: &[f32], text: &str, phrase: Option<u64>) -> anyhow::Result<()> {
+        self.bank.learn(pcm, text, phrase).await
+    }
+
+    async fn confirm(&self, _matched: &FillerMatch, _pcm: &[f32], _said: &str) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    fn longest_ms(&self) -> Option<u32> {
+        self.bank.longest_ms()
+    }
+}
+
 /// Whether the bank has its presets (presets the user removed stay removed).
 pub async fn has_presets(store: &Arc<dyn VectorStore>) -> bool {
     store.list(CENTROIDS).await.is_ok_and(|items| items.iter().any(|(_, p)| p["source"] == "preset"))
@@ -362,6 +422,57 @@ pub async fn make_presets(cfg: &AppConfig, store: Arc<dyn VectorStore>) -> anyho
         }
     }
     info!(target: "fillers", made, "🫧 preset fillers in the user's voice");
+    offered_save(&cfg.fillers.presets);
+    Ok(made)
+}
+
+/// The presets already put in the bank once: one the user removed stays removed.
+fn offered_path() -> PathBuf {
+    voice_dir().join("fillers").join("presets_offered.json")
+}
+fn offered() -> Vec<String> {
+    std::fs::read(offered_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+fn offered_save(all: &[String]) {
+    let _ = std::fs::create_dir_all(voice_dir().join("fillers"));
+    let _ = std::fs::write(offered_path(), serde_json::to_vec(all).unwrap_or_default());
+}
+
+/// Presets new since the bank was made (e.g. other languages): spoken in the
+/// user's voice and added once. A bank made before this record: what it
+/// already has counts as offered.
+pub async fn add_new_presets(cfg: &AppConfig, store: Arc<dyn VectorStore>) -> anyhow::Result<usize> {
+    if !cfg.fillers.enabled {
+        return Ok(0);
+    }
+    let have: Vec<String> = store.list(CENTROIDS).await?.into_iter().filter_map(|(_, p)| p["text"].as_str().map(String::from)).collect();
+    let mut seen = offered();
+    if seen.is_empty() {
+        seen = cfg.fillers.presets.iter().filter(|t| have.iter().any(|h| same_words(h, t))).cloned().collect();
+        // ponytail: an old bank's removed presets aren't known; the original 15 count as offered.
+        seen.extend(["Mm-hmm.", "Uh-huh.", "Yeah.", "Okay.", "Right.", "Sure.", "Hmm.", "I see.", "Got it.", "Go on.", "Yes.", "Oh, okay.", "Alright.", "Haan.", "Theek hai."].map(String::from));
+    }
+    let new: Vec<&String> = cfg.fillers.presets.iter().filter(|t| !seen.contains(t) && !have.iter().any(|h| h == *t)).collect();
+    if new.is_empty() {
+        offered_save(&seen);
+        return Ok(0);
+    }
+    let cloner = Cloner::new(cfg).await?;
+    let bank = Fillers::new(store, cfg.fillers.threshold)?;
+    let mut made = 0;
+    for text in new {
+        match cloner.say(text).await {
+            Ok(audio) => {
+                let v = bank.vector_of(&audio).await?;
+                bank.new_phrase(text, "preset", &audio, &v).await?;
+                made += 1;
+            }
+            Err(e) => warn!(target: "fillers", %text, "preset not made: {e:#}"),
+        }
+        seen.push(text.clone());
+    }
+    offered_save(&seen);
+    info!(target: "fillers", made, "🫧 new preset fillers in the user's voice");
     Ok(made)
 }
 

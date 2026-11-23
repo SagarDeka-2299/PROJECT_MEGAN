@@ -195,6 +195,11 @@ async fn serve(p: &Arc<Portal>, mut stream: TcpStream, peer: std::net::SocketAdd
     if req.route().starts_with("/u/") {
         return machine(p, stream, req).await;
     }
+    // A coding agent's MCP at `/mcp/<user>`: the same as `/u/<route>/mcp`.
+    if let Some(rest) = req.route().strip_prefix("/mcp/") {
+        let name = rest.split('/').next().unwrap_or("").replace("%40", "@");
+        return mcp_alias(p, stream, req, &name).await;
+    }
     if req.method == "GET" && req.route() == "/healthz" {
         return send(stream, Response::json(200, &json!({ "status": "ok", "running": p.fleet.count() }))).await;
     }
@@ -269,6 +274,21 @@ async fn machine(p: &Arc<Portal>, stream: TcpStream, req: Request) -> Result<()>
     };
     let _in_use = p.fleet.machine(&user);
     forward(p, stream, &req, &user, rest, Some(&format!("/u/{route}"))).await
+}
+
+/// `/mcp/<user>`: that account's vesperd answers at `/mcp`, as through its
+/// public route.
+async fn mcp_alias(p: &Arc<Portal>, stream: TcpStream, req: Request, name: &str) -> Result<()> {
+    let user = auth::canonical(name);
+    let known = auth::valid_name(&user) && {
+        let (p, u) = (p.clone(), user.clone());
+        tokio::task::spawn_blocking(move || p.auth.names().is_ok_and(|l| l.contains(&u))).await?
+    };
+    if !known {
+        return send(stream, Response::json(404, &json!({ "error": "no such VESPER" }))).await;
+    }
+    let _in_use = p.fleet.machine(&user);
+    forward(p, stream, &req, &user, "/mcp", Some(&format!("/u/{}", public::route_of(&user)))).await
 }
 
 /// The account whose route is `route` (few accounts: all are checked).

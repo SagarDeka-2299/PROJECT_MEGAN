@@ -40,10 +40,22 @@ export interface Rates {
   output_rate: number;
 }
 
+/** A live call as this client sees it (`calls` frame). */
+export interface LiveCall {
+  id: string;
+  /** Its agent's name. */
+  agent: string;
+  /** Started by this client. */
+  own: boolean;
+  /** Followed by this client (not its own). */
+  watching: boolean;
+}
+
 export type ServerFrame =
   | { kind: 'hello'; control: boolean; webrtc?: boolean }
   | { kind: 'idle' }
-  | { kind: 'call_started'; audio: Rates | null }
+  | { kind: 'calls'; calls: LiveCall[] }
+  | { kind: 'call_started'; audio: Rates | null; id?: string; agent?: string }
   | { kind: 'webrtc_answer'; sdp: string }
   | { kind: 'snapshot'; snapshot: Snapshot }
   | ({ kind: 'event' } & Stamped)
@@ -52,6 +64,7 @@ export type ServerFrame =
   | { kind: 'voice'; voice: any }
   | { kind: 'settings'; settings: any }
   | { kind: 'checked'; check: any }
+  | { kind: 'agent'; agent: any }
   | { kind: 'topic'; topic: string; data: any }
   | { kind: 'reply'; id: any; op: string; ok: boolean; data?: any; error?: string }
   | { kind: 'ack'; op: string }
@@ -64,18 +77,23 @@ export type DirectorCommand =
   | { op: 'insert_speech'; text: string }
   | { op: 'insert_sound'; pcm_base64: string; sample_rate: number }
   | { op: 'cache_answer'; question: string; answer: string }
-  | { op: 'clear_cache' };
+  | { op: 'clear_cache' }
+  | { op: 'camera_frame'; jpeg_base64: string };
 
 /** Commands the host runs (answered by ack/error, or a later frame). */
 export type HostCommand =
-  | { op: 'start_call'; flow?: string | null; webrtc?: { sdp: string } }
+  | { op: 'start_call'; agent?: string | null; flow?: string | null; webrtc?: { sdp: string } }
   | { op: 'end_call' }
+  | { op: 'watch'; call: string | null }
   | { op: 'enroll'; pcm: string }
   | { op: 'forget_voice' }
   | { op: 'add_filler'; text: string }
   | { op: 'remove_filler'; id: number }
   | { op: 'save_settings'; settings: any }
-  | { op: 'check_model'; id: string; provider: string; model: any; settings: any; preview?: boolean };
+  | { op: 'check_model'; id: string; provider: string; model: any; settings: any; preview?: boolean; text?: string }
+  | { op: 'agent_message'; id: string; messages: { role: string; content: string }[] }
+  | { op: 'tool_op'; id: string; action: string; args: any }
+  | { op: 'provider_op'; id: string; action: string; args: any };
 
 /**
  * Host ops answered by a `reply` frame (see Connection.rpc):

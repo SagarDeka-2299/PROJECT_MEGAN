@@ -28,6 +28,11 @@ mod tools;
 mod tts;
 
 pub use decide::DecisionJudge;
+
+/// Call one of `tools` as a flow or the LLM would (public internet only).
+pub async fn call_tool(tools: &[vesper::traits::ToolSpec], runner: Option<&dyn vesper::traits::ToolRunner>, name: &str, arguments: &str) -> String {
+    tools::call(tools, runner, name, arguments, false).await
+}
 pub use embed::{EmbedConfig, OpenAiEmbedder};
 pub use endpoint::Endpoint;
 pub use judge::{default_fillers, JudgeConfig, OpenAiJudge};

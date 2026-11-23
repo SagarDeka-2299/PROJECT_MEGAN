@@ -1,6 +1,6 @@
 //! The config sections for what VESPER does beyond a single call: learning
 //! from calls (`[insight]`), browser calls over WebRTC (`[webrtc]`), other
-//! agents using it (`[agents]`) and phone calls (`[telephony]`).
+//! agents using it (`[interop]`) and phone calls (`[telephony]`).
 
 use serde::{Deserialize, Serialize};
 
@@ -65,7 +65,7 @@ impl Default for WebRtcConfig {
 /// call (`peers`).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct AgentsConfig {
+pub struct InteropConfig {
     pub enabled: bool,
     /// A client on this machine, with no proxy in between, needs no token.
     pub allow_loopback: bool,
@@ -78,7 +78,7 @@ pub struct AgentsConfig {
     pub peers: Vec<AgentPeer>,
 }
 
-impl Default for AgentsConfig {
+impl Default for InteropConfig {
     fn default() -> Self {
         Self {
             enabled: true,
@@ -189,14 +189,14 @@ impl WebRtcConfig {
     }
 }
 
-impl AgentsConfig {
+impl InteropConfig {
     pub fn check(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.public_url.is_empty() || self.public_url.starts_with("https://") || self.public_url.starts_with("http://"), "agents.public_url must start with https:// or http://");
+        anyhow::ensure!(self.public_url.is_empty() || self.public_url.starts_with("https://") || self.public_url.starts_with("http://"), "interop.public_url must start with https:// or http://");
         for (i, p) in self.peers.iter().enumerate() {
             let n = &p.name;
-            anyhow::ensure!(!n.is_empty() && n.len() <= 40 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "agents.peers: `{n}`: a name is 1 to 40 letters, digits, _ or -");
-            anyhow::ensure!(p.url.starts_with("https://") || p.url.starts_with("http://"), "agents.peers: `{n}`: url must start with https:// or http://");
-            anyhow::ensure!(!self.peers[..i].iter().any(|o| o.name == *n), "agents.peers: two agents are named `{n}`");
+            anyhow::ensure!(!n.is_empty() && n.len() <= 40 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "interop.peers: `{n}`: a name is 1 to 40 letters, digits, _ or -");
+            anyhow::ensure!(p.url.starts_with("https://") || p.url.starts_with("http://"), "interop.peers: `{n}`: url must start with https:// or http://");
+            anyhow::ensure!(!self.peers[..i].iter().any(|o| o.name == *n), "interop.peers: two agents are named `{n}`");
         }
         Ok(())
     }
@@ -260,7 +260,7 @@ mod tests {
         assert!(t.ready().unwrap_err().contains("https"));
         t.public_url = "https://vesper.example.com".into();
         assert!(t.ready().is_ok());
-        let peers = AgentsConfig { peers: vec![AgentPeer { name: "bad name".into(), url: "https://x".into(), ..Default::default() }], ..Default::default() };
+        let peers = InteropConfig { peers: vec![AgentPeer { name: "bad name".into(), url: "https://x".into(), ..Default::default() }], ..Default::default() };
         assert!(peers.check().is_err());
     }
 }

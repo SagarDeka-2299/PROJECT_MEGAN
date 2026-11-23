@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const SCOPES: &[&str] = &["read", "calls", "phone", "learn"];
+pub const SCOPES: &[&str] = &["read", "calls", "phone", "learn", "tools"];
 /// What every token starts with.
 pub const PREFIX: &str = "vsp_";
 

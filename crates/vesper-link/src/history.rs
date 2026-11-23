@@ -65,6 +65,11 @@ pub struct CallRecord {
     /// Each answered turn's latency (ms), in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub latencies: Vec<vesper::observe::Latency>,
+    /// The agent it was: its id and name then.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_name: String,
     /// The call flow it followed (none: an open conversation), as it was then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<serde_json::Value>,
@@ -86,6 +91,9 @@ pub struct CallRecord {
     /// When the user began speaking (the next user line starts there).
     #[serde(skip)]
     hearing_from: Option<u64>,
+    /// The flow's variables as the call has filled them so far (tools read them).
+    #[serde(skip)]
+    pub state: std::collections::BTreeMap<String, String>,
 }
 
 
@@ -106,6 +114,8 @@ impl CallRecord {
             vad_backend: vad,
             transcript: Vec::new(),
             latencies: Vec::new(),
+            agent: String::new(),
+            agent_name: String::new(),
             flow: None,
             channel: String::new(),
             direction: String::new(),
@@ -113,6 +123,7 @@ impl CallRecord {
             requested_by: None,
             seen: vesper::Snapshot::default(),
             hearing_from: None,
+            state: Default::default(),
         }
     }
 
@@ -219,6 +230,12 @@ impl CallRecord {
         }
         let t_ms = t_ms as u64;
         match ev {
+            SessionEvent::StateVariableSet { name, value } => {
+                self.state.insert(name.clone(), value.clone());
+            }
+            SessionEvent::StateVariableCleared { name, .. } => {
+                self.state.remove(name);
+            }
             // When each line was heard, for the recording's timeline.
             SessionEvent::State(Phase::HearingUser) => {
                 self.hearing_from.get_or_insert(t_ms);

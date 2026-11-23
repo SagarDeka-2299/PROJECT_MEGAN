@@ -175,8 +175,11 @@ pub enum SessionEvent {
     StateInspected { mentioned: Vec<String>, off_topic: bool, held: Vec<String> },
     /// The LLM set a conversation variable.
     StateVariableSet { name: String, value: String },
-    /// One piece of a fork's work finished (`reused`: its inputs had not changed).
-    StateWork { name: String, ok: bool, reused: bool, ms: u64 },
+    /// One piece of a step's work finished (`reused`: its inputs had not
+    /// changed): in `step`, what it was given (filled) and what came out.
+    StateWork { name: String, ok: bool, reused: bool, ms: u64, step: String, input: String, output: String },
+    /// A talking step's instruction, filled, as the LLM is given it now.
+    StateShown { step: String, text: String },
     /// The user would not give a variable, or does not know it.
     StateVariableRefused { name: String, status: String, required: bool },
     /// A variable's value no longer applies.
