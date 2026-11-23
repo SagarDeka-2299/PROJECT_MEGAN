@@ -43,11 +43,15 @@ async fn a_client_sees_the_call_as_json_and_can_steer_it() {
     let mut ws = connect(&server).await;
     let hello = next(&mut ws).await;
     assert_eq!((hello["kind"].as_str(), hello["control"].as_bool()), (Some("hello"), Some(true)));
-    assert_eq!(next(&mut ws).await["kind"], "idle");
+    next_kind(&mut ws, "idle").await;
 
     let (session, io) = session();
-    server.attach(Observer::spawn(io.events_rx), io.director, None);
-    assert_eq!(next(&mut ws).await["kind"], "call_started");
+    server.attach("c1", "Sales", 0, Observer::spawn(io.events_rx), io.director, None);
+    let listed = next_kind(&mut ws, "calls").await;
+    assert_eq!((listed["calls"][0]["id"].as_str(), listed["calls"][0]["own"].as_bool()), (Some("c1"), Some(false)), "a call it didn't start is listed, not followed");
+    ws.send(Message::text(r#"{"op":"watch","call":"c1"}"#)).await.unwrap();
+    let started = next_kind(&mut ws, "call_started").await;
+    assert_eq!((started["id"].as_str(), started["agent"].as_str()), (Some("c1"), Some("Sales")));
     assert_eq!(next(&mut ws).await["kind"], "snapshot");
 
     ws.send(Message::text(r#"{"op":"insert_speech","text":"Your order is confirmed."}"#)).await.unwrap();
@@ -62,7 +66,7 @@ async fn a_client_sees_the_call_as_json_and_can_steer_it() {
     ws.send(Message::text(r#"{"op":"insert_speech","text":"  "}"#)).await.unwrap();
     assert!(next_kind(&mut ws, "error").await["message"].as_str().unwrap().contains("text"));
 
-    server.detach();
+    server.detach("c1");
     next_kind(&mut ws, "call_ended").await;
     session.decommission().await;
 }
@@ -72,7 +76,8 @@ async fn commands_are_refused_unless_control_is_on() {
     let server = vesper_observe::Server::bind("127.0.0.1:0", false).await.unwrap();
     let mut ws = connect(&server).await;
     let (session, io) = session();
-    server.attach(Observer::spawn(io.events_rx), io.director, None);
+    server.attach("c1", "Sales", 0, Observer::spawn(io.events_rx), io.director, None);
+    ws.send(Message::text(r#"{"op":"watch","call":"c1"}"#)).await.unwrap();
     next_kind(&mut ws, "call_started").await;
     ws.send(Message::text(r#"{"op":"interrupt"}"#)).await.unwrap();
     assert!(next_kind(&mut ws, "error").await["message"].as_str().unwrap().contains("control is off"));
@@ -95,11 +100,12 @@ async fn a_late_viewer_gets_the_conversation_so_far_exactly_once() {
     let server = vesper_observe::Server::bind("127.0.0.1:0", false).await.unwrap();
     let (events, rx) = vesper::events::Events::channel(64);
     let (session, io) = session();
-    server.attach(Observer::spawn(rx), io.director, None);
+    server.attach("c1", "Sales", 0, Observer::spawn(rx), io.director, None);
     events.emit(vesper::SessionEvent::UserTranscript("said before you came".into()));
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let mut ws = connect(&server).await;
+    ws.send(Message::text(r#"{"op":"watch","call":"c1"}"#)).await.unwrap();
     next_kind(&mut ws, "call_started").await;
     events.emit(vesper::SessionEvent::UserTranscript("said after".into()));
     let mut said = vec![];
@@ -123,16 +129,24 @@ async fn a_browser_call_streams_audio_both_ways_and_only_to_its_owner() {
 
     owner.send(Message::text(r#"{"op":"start_call"}"#)).await.unwrap();
     assert_eq!(next_kind(&mut owner, "ack").await["op"], "start_call");
-    let Some(vesper_observe::Request::StartCall { mut audio, flow: None }) = requests.recv().await else { panic!("no start") };
+    let Some(vesper_observe::Request::StartCall { mut audio, agent: None, token }) = requests.recv().await else { panic!("no start") };
 
     server.notice("heads up");
     assert_eq!(next_kind(&mut viewer, "error").await["message"], "heads up");
 
     let (_session, io) = session();
     let rates = vesper_observe::Rates { input_rate: 16000, output_rate: 24000 };
-    server.attach(Observer::spawn(io.events_rx), io.director, Some(rates));
+    server.attach("c1", "Sales", token, Observer::spawn(io.events_rx), io.director, Some(rates));
     assert_eq!(next_kind(&mut owner, "call_started").await["audio"]["output_rate"], 24000);
-    assert!(next_kind(&mut viewer, "call_started").await["audio"].is_null());
+    loop {
+        let l = next_kind(&mut viewer, "calls").await;
+        if let Some(c) = l["calls"].get(0) {
+            assert_eq!(c["own"], false, "another's call is listed for the viewer, not its own");
+            break;
+        }
+    }
+    viewer.send(Message::text(r#"{"op":"watch","call":"c1"}"#)).await.unwrap();
+    assert!(next_kind(&mut viewer, "call_started").await["audio"].is_null(), "a watcher gets no audio");
 
     owner.send(Message::binary(vec![1u8, 2, 3, 4])).await.unwrap();
     assert_eq!(audio.mic.recv().await.unwrap(), [1, 2, 3, 4]);
@@ -145,9 +159,9 @@ async fn a_browser_call_streams_audio_both_ways_and_only_to_its_owner() {
         }
     }
 
-    viewer.send(Message::text(r#"{"op":"end_call"}"#)).await.unwrap();
-    assert_eq!(next_kind(&mut viewer, "ack").await["op"], "end_call");
-    assert!(matches!(requests.recv().await, Some(vesper_observe::Request::EndCall)));
+    owner.send(Message::text(r#"{"op":"end_call"}"#)).await.unwrap();
+    assert_eq!(next_kind(&mut owner, "ack").await["op"], "end_call");
+    assert!(matches!(requests.recv().await, Some(vesper_observe::Request::EndCall { call: Some(c), .. }) if c == "c1"));
 
     drop(owner); // the browser leaves: its mic closes
     assert!(tokio::time::timeout(Duration::from_secs(2), audio.mic.recv()).await.unwrap().is_none());

@@ -14,7 +14,7 @@ use tracing::info;
 use vesper::{Snapshot, Stamped};
 use vesper_link::local::{line, FromDaemon, Origin, ToDaemon};
 
-use crate::backbone::{Backbone, Cmd, Live, Update};
+use crate::backbone::{Backbone, Cmd, Live, Update, Which};
 use crate::session_runtime::AudioSource;
 
 /// Snapshot + levels rate (the TUI redraws at ~30 fps).
@@ -84,7 +84,13 @@ async fn client(stream: UnixStream, backbone: Backbone, remote: Option<String>) 
         tokio::select! {
             r = live.changed() => {
                 r?;
-                watching = live.borrow_and_update().clone().map(|live| Watching { events: live.observer.events(), snapshot: live.observer.snapshot(), live });
+                // The call on this machine, else the oldest.
+                let calls = live.borrow_and_update().clone();
+                let next = calls.iter().find(|c| c.origin == Origin::Local).or(calls.first()).cloned();
+                if next.as_ref().map(|c| c.call_id) == watching.as_ref().map(|w| w.live.call_id) {
+                    continue;
+                }
+                watching = next.map(|live| Watching { events: live.observer.events(), snapshot: live.observer.snapshot(), live });
                 if let Some(w) = &watching {
                     let record = w.live.record.lock().unwrap_or_else(|p| p.into_inner()).clone();
                     send(&mut wr, &FromDaemon::CallStarted { origin: w.live.origin, judge_armed: w.live.judge_armed, t_ms: w.live.observer.now_ms(), record: Box::new(record) }).await?;
@@ -132,8 +138,8 @@ async fn command(backbone: &Backbone, wr: &mut OwnedWriteHalf, cmd: ToDaemon) ->
             }
         }
         ToDaemon::DeleteHistory { id } => backbone.send(Cmd::DeleteHistory(id)),
-        ToDaemon::StartCall => backbone.send(Cmd::StartCall(Origin::Local, AudioSource::Device, None)),
-        ToDaemon::EndCall => backbone.send(Cmd::EndCall),
+        ToDaemon::StartCall => backbone.send(Cmd::StartCall(Origin::Local, AudioSource::Device, None, 0)),
+        ToDaemon::EndCall => backbone.send(Cmd::EndCall(Which::Local)),
         // The result reaches every TUI as an update; only a failure is answered here.
         ToDaemon::EnrollVoice { seconds } => {
             let (tx, rx) = oneshot::channel();

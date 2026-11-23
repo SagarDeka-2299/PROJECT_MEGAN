@@ -59,6 +59,7 @@ impl Insert {
 /// Cheap to clone; every clone steers the same session.
 #[derive(Clone)]
 pub struct Director {
+    media: Arc<crate::media::Media>,
     tx: mpsc::Sender<Insert>,
     halt: Arc<Halt>,
     events: Events,
@@ -66,8 +67,14 @@ pub struct Director {
 }
 
 impl Director {
-    pub(crate) fn new(tx: mpsc::Sender<Insert>, halt: Arc<Halt>, events: Events, cache: Option<Arc<SemanticCache>>) -> Self {
-        Self { tx, halt, events, cache }
+    pub(crate) fn new(tx: mpsc::Sender<Insert>, halt: Arc<Halt>, events: Events, cache: Option<Arc<SemanticCache>>, media: Arc<crate::media::Media>) -> Self {
+        Self { media, tx, halt, events, cache }
+    }
+
+    /// A picture from the user's camera (JPEG), for prompts that name it
+    /// ([`crate::media::NAMES`]).
+    pub fn camera_frame(&self, jpeg: Vec<u8>) {
+        self.media.camera(jpeg);
     }
 
     /// Prepare an answer: when the user later asks `question` — or anything

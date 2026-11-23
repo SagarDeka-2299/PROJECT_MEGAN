@@ -16,3 +16,5 @@ temp/
 # macOS junk
 .DS_Store
 **/.DS_Store
+
+/mcp_token

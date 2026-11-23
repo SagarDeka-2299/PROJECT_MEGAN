@@ -26,8 +26,11 @@ pub struct JudgeConfig {
     /// Phrases it may pick to ask the user to repeat words that made no sense
     /// (empty = never asks).
     pub repairs: Vec<String>,
-    /// What system 1 is asked (the decisions endpoints).
+    /// What system 1 is asked (the decisions endpoints): templates.
     pub prompts: vesper::traits::JudgePrompts,
+    /// What the prompts' `@names` stand for besides the call's own
+    /// (`@context`, `@said`…): the user's variables and the modules.
+    pub vars: serde_json::Map<String, serde_json::Value>,
     /// Provider-specific fields merged into every request body.
     pub extra: Extra,
 }
@@ -39,7 +42,7 @@ pub fn default_fillers() -> Vec<String> {
 
 impl Default for JudgeConfig {
     fn default() -> Self {
-        Self { base_url: OPENAI_BASE_URL.into(), api_key: String::new(), model: "gpt-4o-mini".into(), fillers: default_fillers(), nudges: Vec::new(), repairs: Vec::new(), prompts: Default::default(), extra: Extra::new() }
+        Self { base_url: OPENAI_BASE_URL.into(), api_key: String::new(), model: "gpt-4o-mini".into(), fillers: default_fillers(), nudges: Vec::new(), repairs: Vec::new(), prompts: Default::default(), vars: Default::default(), extra: Extra::new() }
     }
 }
 

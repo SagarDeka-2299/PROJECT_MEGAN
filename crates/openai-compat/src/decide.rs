@@ -29,6 +29,7 @@ pub struct DecisionJudge {
     nudges: Vec<String>,
     repairs: Vec<String>,
     prompts: vesper::traits::JudgePrompts,
+    vars: serde_json::Map<String, Value>,
 }
 
 impl DecisionJudge {
@@ -53,7 +54,70 @@ impl DecisionJudge {
             nudges: phrases(&cfg.nudges),
             repairs: phrases(&cfg.repairs),
             prompts: cfg.prompts.clone(),
+            vars: cfg.vars.clone(),
         })
+    }
+
+    /// A prompt filled: `call`'s values first (`@said`…), then the variables
+    /// and modules. One that doesn't fill goes as written.
+    fn fill(&self, template: &str, call: &[(&str, Value)]) -> String {
+        vesper::template::render(template, &|n| call.iter().find(|(k, _)| *k == n).map(|(_, v)| v.clone()).or_else(|| self.vars.get(n).cloned())).unwrap_or_else(|_| template.to_string())
+    }
+
+    /// One option per phrase, keyed by its place (from 1), meaning `template`
+    /// filled with it (`@item`, `@index`), plus `extra` (filled too).
+    fn options(&self, phrases: &[String], field: &str, template: &str, extra: &[(&str, &str, &str)]) -> Value {
+        let mut criteria: serde_json::Map<String, Value> = phrases.iter().enumerate().map(|(i, p)| ((i + 1).to_string(), self.crit(field, template, &[("item", json!(p)), ("index", json!(i + 1))]))).collect();
+        criteria.extend(extra.iter().map(|(k, field, v)| (k.to_string(), self.crit(field, v, &[]))));
+        Value::Object(criteria)
+    }
+
+    /// What answer `field` means, filled; with its guidance when it has some
+    /// (what it doesn't cover, examples), as the flow's options send theirs.
+    fn crit(&self, field: &str, text: &str, call: &[(&str, Value)]) -> Value {
+        let means = self.fill(text, call);
+        let Some(g) = self.prompts.guides.get(field).filter(|g| !g.not.trim().is_empty() || !g.examples.is_empty()) else { return json!(means) };
+        let mut c = serde_json::Map::new();
+        c.insert("description".into(), json!(means));
+        if !g.not.trim().is_empty() {
+            c.insert("does not cover".into(), json!(self.fill(&g.not, call)));
+        }
+        if !g.examples.is_empty() {
+            c.insert("examples".into(), json!(g.examples.iter().map(|e| self.fill(e, call)).collect::<Vec<_>>()));
+        }
+        Value::Object(c)
+    }
+
+    /// A call's state from its template: the call so far (`@context`) and its own values.
+    fn state(&self, template: &str, history: &ChatPrompt, call: &[(&str, Value)]) -> String {
+        let convo = transcript(history);
+        let mut all = vec![("context", json!(if convo.is_empty() { "(none)".to_string() } else { convo }))];
+        all.extend(call.iter().cloned());
+        self.fill(template, &all)
+    }
+
+    /// The flow's own typed questions about `state` (text, or text and media parts).
+    async fn typed(&self, state: &[vesper::media::Part], questions: &Value) -> anyhow::Result<BTreeMap<String, Value>> {
+        let state = if state.iter().all(vesper::media::Part::is_text) { json!(vesper::media::text_of(state)) } else { json!(crate::llm::content_parts(state)) };
+        let body = json!({ "model": self.endpoint.model, "state": state, "questions": questions });
+        let raw = self.endpoint.call(vesper::trace::Task::Judge, "flow question", self.path).json(&body)?.send().await?;
+        let resp: TypedAnswers = serde_json::from_slice(&raw).map_err(|e| transient(anyhow::anyhow!("flow question: bad response: {e}")))?;
+        Ok(resp.answers)
+    }
+
+    /// Which of the user's `fillers` (their words) `clip` (a WAV) says, by
+    /// ear. `None`: no filler. Needs a model that hears (e.g.
+    /// `cloudflare/clef-omni`).
+    pub async fn filler_by_sound(&self, clip: &[u8], fillers: &[String]) -> anyhow::Result<Option<usize>> {
+        let p = &self.prompts;
+        let listed = fillers.iter().map(|w| format!("- {w}")).collect::<Vec<_>>().join("\n");
+        let questions = json!({ "sound": choice(&self.fill(&p.sound, &[]), self.options(fillers, "sound_option", &p.sound_option, &[(NO_FILLER, "sound_none", &p.sound_none)])) });
+        // The audio as a part of the state: a top-level `audio` list is not heard over OpenRouter.
+        let state = [vesper::media::Part::Text(self.fill(&p.sound_state, &[("fillers", json!(listed))])), vesper::media::Part::Audio(clip.to_vec())];
+        let body = json!({ "model": self.endpoint.model, "state": crate::llm::content_parts(&state), "questions": questions });
+        let raw = self.endpoint.call(vesper::trace::Task::Judge, "filler by sound", self.path).json(&body)?.send().await?;
+        let resp: Decisions = serde_json::from_slice(&raw).map_err(|e| transient(anyhow::anyhow!("filler by sound: bad response: {e}")))?;
+        Ok(resp.answers.get("sound").and_then(|a| a.choice.trim().parse::<usize>().ok()).and_then(|i| i.checked_sub(1)).filter(|i| *i < fillers.len()))
     }
 
     /// Ask `questions` about `state`; each answer's chosen option by name.
@@ -63,6 +127,11 @@ impl DecisionJudge {
         let resp: Decisions = serde_json::from_slice(&raw).map_err(|e| transient(anyhow::anyhow!("{task}: bad response: {e}")))?;
         Ok(resp.answers.into_iter().map(|(k, a)| (k, a.choice)).collect())
     }
+}
+
+#[derive(Deserialize)]
+struct TypedAnswers {
+    answers: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -77,20 +146,6 @@ struct Answer {
 
 fn choice(instructions: &str, criteria: Value) -> Value {
     json!({ "type": "choice", "instructions": instructions, "criteria": criteria })
-}
-
-fn state(history: &ChatPrompt, rest: &str) -> String {
-    let convo = transcript(history);
-    format!("Voice call.\nConversation so far:\n{}\n\n{rest}", if convo.is_empty() { "(none)" } else { &convo })
-}
-
-/// One option per phrase, keyed by its id (its 1-based place in the list;
-/// the phrases stay here): `{"1": "if you prefer saying \"…\"", …}`, plus `extra`.
-fn options(phrases: &[String], extra: &[(&str, &str)]) -> Value {
-    let mut criteria: serde_json::Map<String, Value> =
-        phrases.iter().enumerate().map(|(i, p)| ((i + 1).to_string(), json!(format!("if you prefer saying \"{p}\"")))).collect();
-    criteria.extend(extra.iter().map(|(k, v)| (k.to_string(), json!(v))));
-    Value::Object(criteria)
 }
 
 /// The phrase an option id stands for.
@@ -148,25 +203,30 @@ fn state_answers(q: &Questions, answers: &BTreeMap<String, String>) -> Verdict {
 
 #[async_trait]
 impl TurnJudge for DecisionJudge {
+    async fn ask(&self, state: &[vesper::media::Part], questions: &Value) -> anyhow::Result<BTreeMap<String, Value>> {
+        self.typed(state, questions).await
+    }
+
     async fn judge(&self, history: &ChatPrompt, user_said: &str) -> anyhow::Result<TurnVerdict> {
         self.judge_with(history, user_said, &Questions::default()).await
     }
 
     async fn judge_with(&self, history: &ChatPrompt, user_said: &str, q: &Questions) -> anyhow::Result<TurnVerdict> {
         let p = &self.prompts;
-        let mut questions = json!({ "complete": choice(&p.complete, json!({ "yes": p.complete_yes, "no": p.complete_no })) });
+        let f = |t: &str| self.fill(t, &[]);
+        let mut questions = json!({ "complete": choice(&f(&p.complete), json!({ "yes": self.crit("complete_yes", &p.complete_yes, &[]), "no": self.crit("complete_no", &p.complete_no, &[]) })) });
         if !self.fillers.is_empty() {
-            questions["filler"] = choice(&p.filler, options(&self.fillers, &[(NO_FILLER, &p.filler_none)]));
+            questions["filler"] = choice(&f(&p.filler), self.options(&self.fillers, "filler_option", &p.filler_option, &[(NO_FILLER, "filler_none", &p.filler_none)]));
         }
         if !self.repairs.is_empty() {
-            questions["repair"] = choice(&p.repair, options(&self.repairs, &[(PASS, &p.repair_pass)]));
+            questions["repair"] = choice(&f(&p.repair), self.options(&self.repairs, "repair_option", &p.repair_option, &[(PASS, "repair_pass", &p.repair_pass)]));
         }
         if !self.nudges.is_empty() {
-            questions["nudge"] = choice(&p.nudge, options(&self.nudges, &[]));
+            questions["nudge"] = choice(&f(&p.nudge), self.options(&self.nudges, "nudge_option", &p.nudge_option, &[]));
         }
         state_questions(q, &mut questions);
-        let earlier = if q.earlier.is_empty() { String::new() } else { format!("Said just before, over the assistant: \"{}\"\n", q.earlier) };
-        let answers = self.decide("turn judge", state(history, &format!("{earlier}The user's words up to a pause: \"{user_said}\"")), questions).await?;
+        let state = self.state(&p.turn_state, history, &[("said", json!(user_said)), ("earlier", json!(q.earlier))]);
+        let answers = self.decide("turn judge", state, questions).await?;
         let mut ruling = verdict(&answers, self)?;
         ruling.state = (!q.is_empty()).then(|| state_answers(q, &answers));
         Ok(ruling)
@@ -181,21 +241,18 @@ impl TurnJudge for DecisionJudge {
 impl AnswerCheck for DecisionJudge {
     async fn fits(&self, history: &ChatPrompt, user_said: &str, question: &str, answer: &str) -> anyhow::Result<bool> {
         let p = &self.prompts;
-        let questions = json!({ "use": choice(&p.answer_check, json!({ "yes": p.answer_check_yes, "no": p.answer_check_no })) });
-        let rest = format!("The user asked: \"{user_said}\"\nPrepared for: \"{question}\"\nPrepared answer: \"{answer}\"");
-        Ok(self.decide("answer check", state(history, &rest), questions).await?.get("use").is_some_and(|c| c == "yes"))
+        let f = |t: &str| self.fill(t, &[]);
+        let questions = json!({ "use": choice(&f(&p.answer_check), json!({ "yes": self.crit("answer_check_yes", &p.answer_check_yes, &[]), "no": self.crit("answer_check_no", &p.answer_check_no, &[]) })) });
+        let state = self.state(&p.answer_state, history, &[("said", json!(user_said)), ("question", json!(question)), ("answer", json!(answer))]);
+        Ok(self.decide("answer check", state, questions).await?.get("use").is_some_and(|c| c == "yes"))
     }
 
     async fn resume(&self, history: &ChatPrompt, heard: &str, unspoken: &str, user_said: &str, fillers: &[String]) -> anyhow::Result<Resume> {
-        let mut criteria: serde_json::Map<String, Value> =
-            fillers.iter().enumerate().map(|(i, f)| ((i + 1).to_string(), json!(format!("it is the filler \"{f}\" (however it was written down)")))).collect();
         let p = &self.prompts;
-        criteria.insert("new".into(), json!(p.resume_new));
-        criteria.insert("continue".into(), json!(p.resume_continue));
-        criteria.insert("answer".into(), json!(p.resume_answer));
-        let questions = json!({ "said": choice(&p.resume, Value::Object(criteria)) });
-        let rest = format!("The paused answer, already spoken: \"{heard}\"\nNot yet spoken: \"{unspoken}\"\nThe user said during the pause (as transcribed, spelling may differ): \"{user_said}\"");
-        let answers = self.decide("resume check", state(history, &rest), questions).await?;
+        let criteria = self.options(fillers, "resume_option", &p.resume_option, &[("new", "resume_new", &p.resume_new), ("continue", "resume_continue", &p.resume_continue), ("answer", "resume_answer", &p.resume_answer)]);
+        let questions = json!({ "said": choice(&self.fill(&p.resume, &[]), criteria) });
+        let state = self.state(&p.resume_state, history, &[("heard", json!(heard)), ("unspoken", json!(unspoken)), ("said", json!(user_said))]);
+        let answers = self.decide("resume check", state, questions).await?;
         Ok(resume_choice(answers.get("said").map(String::as_str).unwrap_or(""), fillers.len()))
     }
 }
@@ -243,13 +300,14 @@ mod tests {
 
     #[test]
     fn choices_map_to_a_verdict() {
-        let j = DecisionJudge {
+        let mut j = DecisionJudge {
             endpoint: Endpoint::new("t", "http://x", "k", "m", vesper_http::Http::untraced().unwrap()).unwrap(),
             path: "decisions",
             fillers: vec!["Go on.".into()],
             nudges: vec!["And then?".into()],
             repairs: vec!["Sorry?".into()],
             prompts: Default::default(),
+            vars: [("shop".to_string(), json!("Beans"))].into_iter().collect(),
         };
         let answers = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
         let v = verdict(&answers(&[("complete", "no"), ("filler", "1"), ("repair", PASS), ("nudge", "1")]), &j).unwrap();
@@ -260,7 +318,17 @@ mod tests {
         assert_eq!((v.repair.as_deref(), v.filler), (Some("Sorry?"), None), "mumbling: ask again, no backchannel");
         assert_eq!(verdict(&answers(&[("complete", "no"), ("filler", NO_FILLER)]), &j).unwrap().filler, None);
         assert_eq!(verdict(&answers(&[("complete", "no"), ("filler", "2"), ("nudge", "0")]), &j).unwrap(), TurnVerdict::default(), "unknown ids are ignored");
-        assert_eq!(options(&j.fillers, &[(NO_FILLER, "x")]), json!({ "1": "if you prefer saying \"Go on.\"", "none": "x" }));
+        assert_eq!(j.options(&j.fillers, "filler_option", &j.prompts.filler_option, &[(NO_FILLER, "filler_none", "x")]), json!({ "1": "if you prefer saying \"Go on.\"", "none": "x" }));
+        j.prompts.guides.insert("filler_none".into(), vesper::traits::OptionGuide { not: "a question".into(), examples: vec!["um".into()] });
+        assert_eq!(j.options(&[], "filler_option", "", &[(NO_FILLER, "filler_none", "x")]), json!({ "none": { "description": "x", "does not cover": "a question", "examples": ["um"] } }), "an answer's guidance goes with it");
+        // The state is a template: the call so far, its own values, the user's variables.
+        let history = ChatPrompt::single("sys", "hi");
+        let s = j.state(&j.prompts.turn_state, &history, &[("said", json!("book a table")), ("earlier", json!(""))]);
+        assert!(s.contains("Conversation so far:\nUser: hi") || s.contains("hi"), "{s}");
+        assert!(s.ends_with("The user's words up to a pause: \"book a table\"") && !s.contains("Said just before"), "{s}");
+        let s = j.state(&j.prompts.turn_state, &history, &[("said", json!("x")), ("earlier", json!("wait"))]);
+        assert!(s.contains("Said just before, over the assistant: \"wait\"\nThe user's"), "{s}");
+        assert_eq!(j.fill("At @shop, @missing stays.", &[]), "At Beans, @missing stays.");
         assert!(verdict(&answers(&[("complete", "maybe")]), &j).is_err());
     }
 }

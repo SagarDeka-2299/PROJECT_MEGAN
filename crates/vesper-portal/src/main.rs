@@ -154,6 +154,19 @@ async fn run(mut s: Settings) -> Result<()> {
 /// user's vesperd for the rest of the connection.
 async fn serve(p: &Arc<Portal>, mut stream: TcpStream, peer: std::net::SocketAddr) -> Result<()> {
     let Some(req) = Request::read(&mut stream, peer).await? else { return Ok(()) };
+    // A coding agent's MCP requests: no cookie, so no origin to check; the
+    // user's vesperd checks their bearer token.
+    if let Some(rest) = req.route().strip_prefix("/mcp/") {
+        let user = auth::canonical(&rest.split('/').next().unwrap_or("").replace("%40", "@"));
+        let known = auth::valid_name(&user) && {
+            let (p, u) = (p.clone(), user.clone());
+            tokio::task::spawn_blocking(move || p.auth.list().is_ok_and(|l| l.iter().any(|x| x.name == u))).await?
+        };
+        if !known {
+            return send(stream, Response::json(404, &json!({ "error": "no such VESPER" }))).await;
+        }
+        return proxy(p, stream, req, &user).await;
+    }
     if (req.method == "POST" || req.is_upgrade()) && !req.same_origin() {
         return send(stream, Response::new(403, "text/plain", "wrong origin")).await;
     }

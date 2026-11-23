@@ -220,14 +220,15 @@ impl Store {
     }
 
     /// Usage per task: one call's, or everything (`None`).
-    pub fn usage(&self, call_id: Option<&str>) -> anyhow::Result<UsageByTask> {
+    /// `among`: only these calls (a JSON list of ids).
+    pub fn usage(&self, call_id: Option<&str>, among: Option<&str>) -> anyhow::Result<UsageByTask> {
         let db = self.read.lock().unwrap_or_else(|p| p.into_inner());
         let mut q = db.prepare_cached(
             "SELECT task, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
                     COALESCE(SUM(cost_usd),0.0), COALESCE(SUM(audio_ms),0)
-             FROM v_request WHERE (?1 IS NULL OR call_id = ?1) GROUP BY task",
+             FROM v_request WHERE (?1 IS NULL OR call_id = ?1) AND (?2 IS NULL OR call_id IN (SELECT value FROM json_each(?2))) GROUP BY task",
         )?;
-        let rows = q.query_map(params![call_id], |r| {
+        let rows = q.query_map(params![call_id, among], |r| {
             Ok((r.get::<_, String>(0)?, TaskUsage {
                 requests: r.get::<_, i64>(1)? as u64,
                 input_tokens: r.get::<_, i64>(2)? as u64,
@@ -249,14 +250,15 @@ impl Store {
     }
 
     /// How fast each task's provider calls were (all calls, or one call's).
-    pub fn latency(&self, call_id: Option<&str>) -> anyhow::Result<LatencyByTask> {
+    /// `among`: only these calls (a JSON list of ids).
+    pub fn latency(&self, call_id: Option<&str>, among: Option<&str>) -> anyhow::Result<LatencyByTask> {
         let db = self.read.lock().unwrap_or_else(|p| p.into_inner());
         let mut q = db.prepare_cached(
             "SELECT task, duration_ms, first_byte_ms, COALESCE(output_tokens,0), COALESCE(audio_ms,0), COALESCE(input_tokens,0)
-             FROM v_request WHERE outcome = 'ok' AND (?1 IS NULL OR call_id = ?1)",
+             FROM v_request WHERE outcome = 'ok' AND (?1 IS NULL OR call_id = ?1) AND (?2 IS NULL OR call_id IN (SELECT value FROM json_each(?2)))",
         )?;
         let mut rows: std::collections::BTreeMap<String, Vec<(u64, Option<u64>, u64, u64, u64)>> = Default::default();
-        for r in q.query_map(params![call_id], |r| {
+        for r in q.query_map(params![call_id, among], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, Option<i64>>(2)?.map(|v| v as u64), r.get::<_, i64>(3)? as u64, r.get::<_, i64>(4)? as u64, r.get::<_, i64>(5)? as u64))
         })? {
             let (task, dur, first, tokens, audio, input) = r?;
@@ -562,14 +564,16 @@ mod tests {
         tracer.call_ended();
 
         std::thread::sleep(std::time::Duration::from_millis(300)); // the writer is async
-        let usage = store.usage(Some("call-a")).unwrap();
+        let usage = store.usage(Some("call-a"), None).unwrap();
         assert_eq!((usage["llm"].input_tokens, usage["llm"].output_tokens, usage["llm"].cost_usd), (100, 20, 0.001));
         assert_eq!(usage["tts"].requests, 1);
-        let latency = store.latency(Some("call-a")).unwrap();
+        let latency = store.latency(Some("call-a"), None).unwrap();
         assert_eq!((latency["llm"].requests, latency["llm"].output_tokens), (1, 20));
         assert!(latency["llm"].first_byte_ms.is_some(), "the first chunk marks the first byte");
         assert_eq!(latency["tts"].audio_ms, 0, "4 samples round to 0 ms");
-        assert!(store.latency(Some("no-such-call")).unwrap().is_empty());
+        assert!(store.latency(Some("no-such-call"), None).unwrap().is_empty());
+        assert_eq!(store.usage(None, Some(r#"["call-a"]"#)).unwrap(), usage, "among a list of calls");
+        assert!(store.usage(None, Some(r#"["other"]"#)).unwrap().is_empty());
         let calls = store.calls_since(0).unwrap();
         assert_eq!(calls.len(), 1, "the call, start and end");
         assert!(calls[0].1 >= calls[0].0);

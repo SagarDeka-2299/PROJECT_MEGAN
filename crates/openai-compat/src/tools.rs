@@ -25,11 +25,16 @@ pub(crate) fn declarations(tools: &[ToolSpec]) -> Vec<Value> {
 
 /// Call the tool named `name` with `arguments` (JSON text); what goes back to
 /// the LLM, failures included (it can then tell the user).
-pub(crate) async fn call(tools: &[ToolSpec], name: &str, arguments: &str, allow_local: bool) -> String {
+pub(crate) async fn call(tools: &[ToolSpec], runner: Option<&dyn vesper::traits::ToolRunner>, name: &str, arguments: &str, allow_local: bool) -> String {
     let Some(tool) = tools.iter().find(|t| t.name == name) else {
         return json!({ "error": format!("no tool named {name}") }).to_string();
     };
-    match request(tool, arguments, allow_local).await {
+    let reply = match (tool.is_http() && !(tool.background && runner.is_some()), runner) {
+        (true, _) => request(tool, arguments, allow_local).await,
+        (false, Some(r)) => r.run(tool, arguments).await,
+        (false, None) => Err(anyhow::anyhow!("nothing here runs {} tools", tool.kind)),
+    };
+    match reply {
         Ok(reply) => {
             tracing::info!(target: "llm_openai", tool = name, bytes = reply.len(), "🔧 tool called");
             reply

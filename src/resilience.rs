@@ -438,6 +438,16 @@ impl Llm {
         self.generate_with(prompt, None).await
     }
 
+    /// [`ThinkingEngine::generate_json`], whichever provider takes the call.
+    pub async fn generate_json(&self, system: &str, parts: &[crate::media::Part], schema: &serde_json::Value) -> anyhow::Result<TokenStream> {
+        self.chain.call(|_, p| async move { p.generate_json(system, parts, schema).await }).await
+    }
+
+    /// [`ThinkingEngine::generate_parts`], whichever provider takes the call.
+    pub async fn generate_parts(&self, system: &str, parts: &[crate::media::Part]) -> anyhow::Result<TokenStream> {
+        self.chain.call(|_, p| async move { p.generate_parts(system, parts).await }).await
+    }
+
     /// Run one of the tools, whichever provider takes the call. A tool's own
     /// failure comes back as its text: it says nothing about the provider.
     pub async fn run_tool(&self, name: &str, arguments: &str) -> anyhow::Result<String> {
@@ -544,6 +554,12 @@ impl Judge {
 
     pub fn fillers(&self) -> Vec<String> {
         self.inner.as_ref().map(|j| j.fillers()).unwrap_or_default()
+    }
+
+    /// Typed questions of the flow's own (see [`TurnJudge::ask`]).
+    pub async fn ask(&self, state: &[crate::media::Part], questions: &serde_json::Value) -> anyhow::Result<std::collections::BTreeMap<String, serde_json::Value>> {
+        let judge = self.inner.as_ref().ok_or_else(|| anyhow::anyhow!("System 1 is off"))?;
+        judge.ask(state, questions).await
     }
 
     pub async fn judge(&self, history: &ChatPrompt, user_said: &str, questions: &crate::conversation::Questions) -> anyhow::Result<TurnVerdict> {

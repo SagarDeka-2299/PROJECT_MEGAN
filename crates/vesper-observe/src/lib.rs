@@ -13,8 +13,9 @@
 //! | `kind` | when | payload |
 //! |---|---|---|
 //! | `hello` | first, on connect | `control`: whether commands are accepted |
-//! | `idle` | on connect / after a call, while no call runs | — |
-//! | `call_started` | a call was attached | `audio`: `{input_rate, output_rate}` to the client whose `start_call` it is, else `null` |
+//! | `idle` | on connect / after a call, while it follows no call | — |
+//! | `calls` | on connect and whenever calls start or end | `calls`: `[{id, agent, own, watching}]`, every live call |
+//! | `call_started` | it follows a call: its own (started by its `start_call`), or one it chose to `watch` | `id`, `agent`; `audio`: `{input_rate, output_rate}` when it is its own, else `null` |
 //! | `snapshot` | on attach, then at most every 100 ms while it changes | `snapshot`: [`vesper::Snapshot`] |
 //! | `event` | every session event (a late joiner first gets the call's lifecycle events so far) | `seq`, `t_ms`, `event`: `{type, data}` ([`vesper::SessionEvent`]) |
 //! | `call_ended` | the call was detached | — |
@@ -28,8 +29,9 @@
 //! Client → server commands (only with `control` on), tagged by `op`:
 //!
 //! ```json
-//! {"op": "start_call"}
+//! {"op": "start_call", "agent": "sales"}
 //! {"op": "end_call"}
+//! {"op": "watch", "call": "<id>"}
 //! {"op": "interrupt"}
 //! {"op": "insert_event",  "text": "The taxi has arrived."}
 //! {"op": "insert_speech", "text": "Your order is confirmed."}
@@ -63,6 +65,10 @@ use tracing::{info, warn};
 use vesper::audio::i16_bytes_to_f32;
 use vesper::{Director, Observer, Snapshot, Stamped};
 
+/// Answers `POST /mcp…` (an MCP client's JSON-RPC): its `Authorization` header
+/// and body in, a status and a JSON body out (empty: none).
+pub type Mcp = Arc<dyn Fn(Option<String>, Vec<u8>) -> futures::future::BoxFuture<'static, (u16, String)> + Send + Sync>;
+
 /// Answers `GET /api/…` (the path, query included) with JSON; `None`: 404.
 /// Runs off the async threads.
 pub type Api = Arc<dyn Fn(&str) -> Option<serde_json::Value> + Send + Sync>;
@@ -75,7 +81,8 @@ const SNAPSHOT_EVERY: Duration = Duration::from_millis(100);
 enum Frame<'a> {
     Hello { control: bool },
     Idle,
-    CallStarted { audio: Option<Rates> },
+    Calls { calls: &'a [CallInfo] },
+    CallStarted { audio: Option<Rates>, id: &'a str, agent: &'a str },
     Snapshot { snapshot: &'a Snapshot },
     Event(&'a Stamped),
     CallEnded,
@@ -86,6 +93,8 @@ enum Frame<'a> {
     Settings { settings: &'a serde_json::Value },
     /// What checking a model found.
     Checked { check: &'a serde_json::Value },
+    /// The tool-making agent's progress and reply.
+    Agent { agent: &'a serde_json::Value },
     Ack { op: &'a str },
     Error { message: String },
 }
@@ -98,6 +107,8 @@ enum Command {
     InsertSpeech { text: String },
     InsertSound { pcm_base64: String, sample_rate: u32 },
     CacheAnswer { question: String, answer: String },
+    /// A JPEG from the caller's camera, about one a second.
+    CameraFrame { jpeg_base64: String },
     ClearCache,
 }
 
@@ -106,9 +117,11 @@ enum Command {
 pub enum Request {
     /// Start a call on this client's audio. Keep `audio` for the call's
     /// lifetime; dropping it tells the client the call is not its own.
-    /// `flow`: the call flow it follows (none: an open conversation).
-    StartCall { audio: AudioLink, flow: Option<String> },
-    EndCall,
+    /// `agent`: the agent it is (none: the first). `token`: the call it
+    /// starts carries it ([`Server::attach`]), so the client knows its own.
+    StartCall { audio: AudioLink, agent: Option<String>, token: u64 },
+    /// End call `call`, or the one started with `token` (still starting too).
+    EndCall { call: Option<String>, token: Option<u64> },
     /// Enroll the user's voice from this recording (mono, 16 kHz).
     Enroll { pcm: Vec<f32> },
     ForgetVoice,
@@ -119,7 +132,16 @@ pub enum Request {
     SaveSettings { settings: serde_json::Value },
     /// Try this model with these unsaved settings (`preview`: only speak a
     /// sample in its voice); [`Server::checked`] answers.
-    CheckModel { id: String, provider: String, model: serde_json::Value, settings: serde_json::Value, preview: bool },
+    CheckModel { id: String, provider: String, model: serde_json::Value, settings: serde_json::Value, preview: bool, text: String },
+    /// A message to the tool-making agent: the conversation so far
+    /// (`[{role, content}]`); [`Server::agent`] answers.
+    AgentMessage { id: String, messages: serde_json::Value },
+    /// A tool action from the Tools page (`test_tool`, `mcp_tools`…);
+    /// [`Server::agent`] answers `{id, text, failed}`.
+    ToolOp { id: String, action: String, args: serde_json::Value },
+    /// A provider action from the Models page (`list_models`, `setup`);
+    /// [`Server::agent`] answers, as often as it has news, `{id, …}`.
+    ProviderOp { id: String, action: String, args: serde_json::Value },
 }
 
 #[derive(Deserialize)]
@@ -127,9 +149,14 @@ pub enum Request {
 enum HostOp {
     StartCall {
         #[serde(default)]
-        flow: Option<String>,
+        agent: Option<String>,
     },
     EndCall,
+    /// Follow this call (none: stop following one), when not on its own.
+    Watch {
+        #[serde(default)]
+        call: Option<String>,
+    },
     /// `pcm`: base64 of i16 LE mono at 16 kHz.
     Enroll { pcm: String },
     ForgetVoice,
@@ -143,7 +170,13 @@ enum HostOp {
         settings: serde_json::Value,
         #[serde(default)]
         preview: bool,
+        /// A preview of this text (empty: the usual sample).
+        #[serde(default)]
+        text: String,
     },
+    AgentMessage { id: String, messages: serde_json::Value },
+    ToolOp { id: String, action: String, args: serde_json::Value },
+    ProviderOp { id: String, action: String, args: serde_json::Value },
 }
 
 /// The browser's side of a call: its mic in (unbounded — never dropped or
@@ -171,18 +204,34 @@ struct Pipe {
 /// Reply frames buffered toward the browser (~2 s of 40 ms frames).
 const AUDIO_QUEUE: usize = 50;
 
-/// The call being streamed.
+/// A live call.
 #[derive(Clone)]
 struct Call {
+    id: String,
+    /// The agent's name.
+    agent: String,
+    token: u64,
     observer: Observer,
     director: Director,
     audio: Option<Rates>,
 }
 
+/// A live call as a client sees it in the list.
+#[derive(Serialize, PartialEq, Clone)]
+struct CallInfo {
+    id: String,
+    agent: String,
+    own: bool,
+    watching: bool,
+}
+
+/// Each `start_call`'s token.
+static TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// A running WebSocket endpoint. Dropping it stops accepting and closes
 /// every client.
 pub struct Server {
-    call: watch::Sender<Option<Call>>,
+    call: watch::Sender<Vec<Call>>,
     notices: broadcast::Sender<Notice>,
     usage: watch::Sender<Option<serde_json::Value>>,
     voice: watch::Sender<Option<serde_json::Value>>,
@@ -192,6 +241,7 @@ pub struct Server {
     /// Where the enrolled voice's recording is served from (`GET /voice/enroll.wav`).
     voice_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>,
     api: Arc<std::sync::OnceLock<Api>>,
+    mcp: Arc<std::sync::OnceLock<Mcp>>,
     requests: Option<mpsc::UnboundedReceiver<Request>>,
     addr: SocketAddr,
     accept: tokio::task::JoinHandle<()>,
@@ -206,7 +256,7 @@ impl Server {
         if !addr.ip().is_loopback() {
             warn!(target: "observe", %addr, control, "observability server is reachable from the network — it streams transcripts");
         }
-        let call = watch::Sender::new(None);
+        let call = watch::Sender::new(Vec::new());
         let (notices, _) = broadcast::channel(16);
         let usage = watch::Sender::new(None);
         let voice = watch::Sender::new(None);
@@ -214,35 +264,46 @@ impl Server {
         let audio_dir: Arc<std::sync::OnceLock<std::path::PathBuf>> = Arc::default();
         let voice_dir: Arc<std::sync::OnceLock<std::path::PathBuf>> = Arc::default();
         let api: Arc<std::sync::OnceLock<Api>> = Arc::default();
+        let mcp: Arc<std::sync::OnceLock<Mcp>> = Arc::default();
+        let mcps = mcp.clone();
         let (req_tx, requests) = mpsc::unbounded_channel();
         let (calls, notes, usages, voices, sets, dir, vdir, apis) = (call.clone(), notices.clone(), usage.clone(), voice.clone(), settings.clone(), audio_dir.clone(), voice_dir.clone(), api.clone());
         let accept = tokio::spawn(async move {
             while let Ok((stream, peer)) = listener.accept().await {
                 let client = Client { calls: calls.subscribe(), notices: notes.subscribe(), usage: usages.subscribe(), voice: voices.subscribe(), settings: sets.subscribe(), requests: req_tx.clone(), control };
-                let (dir, vdir, apis) = (dir.clone(), vdir.clone(), apis.clone());
+                let (dir, vdir, apis, mcps) = (dir.clone(), vdir.clone(), apis.clone(), mcps.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = route(stream, client, dir, vdir, apis).await {
+                    if let Err(e) = route(stream, client, dir, vdir, apis, mcps).await {
                         info!(target: "observe", %peer, "client left: {e:#}");
                     }
                 });
             }
         });
         info!(target: "observe", %addr, control, "🔭 observability server listening");
-        Ok(Self { call, notices, usage, voice, settings, audio_dir, voice_dir, api, requests: Some(requests), addr, accept })
+        Ok(Self { call, notices, usage, voice, settings, audio_dir, voice_dir, api, mcp, requests: Some(requests), addr, accept })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// Stream this call to every client (replaces any previous call).
-    /// `audio`: the call runs on the browser audio of the client that asked.
-    pub fn attach(&self, observer: Observer, director: Director, audio: Option<Rates>) {
-        self.call.send_replace(Some(Call { observer, director, audio }));
+    /// A call is live: `id`, its agent's name, the token of the `start_call`
+    /// that asked for it. `audio`: it runs on that client's browser audio.
+    pub fn attach(&self, id: &str, agent: &str, token: u64, observer: Observer, director: Director, audio: Option<Rates>) {
+        let call = Call { id: id.into(), agent: agent.into(), token, observer, director, audio };
+        self.call.send_modify(|calls| {
+            calls.retain(|c| c.id != id);
+            calls.push(call);
+        });
     }
 
-    pub fn detach(&self) {
-        self.call.send_replace(None);
+    /// Call `id` ended.
+    pub fn detach(&self, id: &str) {
+        self.call.send_if_modified(|calls| {
+            let n = calls.len();
+            calls.retain(|c| c.id != id);
+            calls.len() != n
+        });
     }
 
     /// Clients' `start_call` / `end_call` requests (only the first caller gets them).
@@ -287,6 +348,16 @@ impl Server {
         let _ = self.notices.send(Notice::Error(message.into()));
     }
 
+    /// Tell the clients how the tool-making agent is getting on.
+    pub fn agent(&self, agent: serde_json::Value) {
+        let _ = self.notices.send(Notice::Agent(agent));
+    }
+
+    /// Answer `POST /mcp…` with `mcp`.
+    pub fn serve_mcp(&self, mcp: Mcp) {
+        let _ = self.mcp.set(mcp);
+    }
+
     /// Tell the clients what checking a model found.
     pub fn checked(&self, check: serde_json::Value) {
         let _ = self.notices.send(Notice::Checked(check));
@@ -301,7 +372,7 @@ impl Drop for Server {
 
 /// One connection's view of the server.
 struct Client {
-    calls: watch::Receiver<Option<Call>>,
+    calls: watch::Receiver<Vec<Call>>,
     notices: broadcast::Receiver<Notice>,
     usage: watch::Receiver<Option<serde_json::Value>>,
     voice: watch::Receiver<Option<serde_json::Value>>,
@@ -313,19 +384,23 @@ struct Client {
 impl Client {
     /// Answer a `start_call` / `end_call`; `None` for any other command. A
     /// start leaves this client's ends of the audio link in `pipe`.
-    fn host(&self, json: &str, pipe: &mut Option<Pipe>) -> Option<Message> {
+    /// `following`: the call it follows now (what `end_call` ends).
+    fn host(&self, json: &str, pipe: &mut Option<(u64, Pipe)>, following: Option<&str>) -> Option<Message> {
         let op = serde_json::from_str::<HostOp>(json).ok()?;
         if !self.control {
             return Some(text(Frame::Error { message: CONTROL_OFF.into() }));
         }
         let (op, req) = match op {
-            HostOp::StartCall { flow } => {
+            HostOp::StartCall { agent } => {
                 let (mic_tx, mic) = mpsc::unbounded_channel();
                 let (speaker, speaker_rx) = mpsc::channel(AUDIO_QUEUE);
-                *pipe = Some(Pipe { mic: mic_tx, speaker: speaker_rx });
-                ("start_call", Request::StartCall { audio: AudioLink { mic, speaker }, flow })
+                let token = TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                *pipe = Some((token, Pipe { mic: mic_tx, speaker: speaker_rx }));
+                ("start_call", Request::StartCall { audio: AudioLink { mic, speaker }, agent, token })
             }
-            HostOp::EndCall => ("end_call", Request::EndCall),
+            // The call it follows, or its own still starting.
+            HostOp::EndCall => ("end_call", Request::EndCall { call: following.map(str::to_string), token: pipe.as_ref().map(|(t, _)| *t) }),
+            HostOp::Watch { .. } => return None, // the connection's own (see `serve`)
             HostOp::Enroll { pcm } => {
                 use base64::Engine;
                 match base64::engine::general_purpose::STANDARD.decode(pcm) {
@@ -337,7 +412,10 @@ impl Client {
             HostOp::AddFiller { text } => ("add_filler", Request::AddFiller { text }),
             HostOp::RemoveFiller { id } => ("remove_filler", Request::RemoveFiller { id }),
             HostOp::SaveSettings { settings } => ("save_settings", Request::SaveSettings { settings }),
-            HostOp::CheckModel { id, provider, model, settings, preview } => ("check_model", Request::CheckModel { id, provider, model, settings, preview }),
+            HostOp::CheckModel { id, provider, model, settings, preview, text } => ("check_model", Request::CheckModel { id, provider, model, settings, preview, text }),
+            HostOp::AgentMessage { id, messages } => ("agent_message", Request::AgentMessage { id, messages }),
+            HostOp::ToolOp { id, action, args } => ("tool_op", Request::ToolOp { id, action, args }),
+            HostOp::ProviderOp { id, action, args } => ("provider_op", Request::ProviderOp { id, action, args }),
         };
         Some(match self.requests.send(req) {
             Ok(()) => text(Frame::Ack { op }),
@@ -359,12 +437,14 @@ async fn speaker(pipe: Option<&mut Pipe>) -> Option<Vec<u8>> {
 enum Notice {
     Error(String),
     Checked(serde_json::Value),
+    Agent(serde_json::Value),
 }
 
 fn noted(note: Notice) -> Message {
     match note {
         Notice::Error(message) => text(Frame::Error { message }),
         Notice::Checked(check) => text(Frame::Checked { check: &check }),
+        Notice::Agent(agent) => text(Frame::Agent { agent: &agent }),
     }
 }
 
@@ -389,6 +469,7 @@ async fn route(
     audio_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>,
     voice_dir: Arc<std::sync::OnceLock<std::path::PathBuf>>,
     api: Arc<std::sync::OnceLock<Api>>,
+    mcp: Arc<std::sync::OnceLock<Mcp>>,
 ) -> anyhow::Result<()> {
     let mut head = [0u8; 4096];
     let n = stream.peek(&mut head).await?;
@@ -400,6 +481,9 @@ async fn route(
     stream.read_exact(&mut discard).await?; // the request we peeked
     // The request line keeps its case (ids, query); only the headers were lowered.
     let path = String::from_utf8_lossy(&discard).split_whitespace().nth(1).unwrap_or("/").to_string();
+    if let (true, Some(mcp)) = (path.starts_with("/mcp"), mcp.get().cloned()) {
+        return mcp_request(stream, discard, mcp).await;
+    }
     if let (true, Some(api)) = (path.starts_with("/api/"), api.get().cloned()) {
         let (status, body) = match tokio::task::spawn_blocking({ let path = path.clone(); move || api(&path) }).await? {
             Some(json) => ("200 OK", json.to_string()),
@@ -432,6 +516,42 @@ async fn route(
     Ok(stream.shutdown().await?)
 }
 
+/// One MCP request: read its headers and body, answer as `mcp` says.
+async fn mcp_request(mut stream: TcpStream, mut got: Vec<u8>, mcp: Mcp) -> anyhow::Result<()> {
+    const MAX: usize = 1 << 20;
+    let mut buf = [0u8; 8192];
+    let end = loop {
+        if let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        let n = stream.read(&mut buf).await?;
+        anyhow::ensure!(n > 0 && got.len() < MAX, "a cut-off request");
+        got.extend_from_slice(&buf[..n]);
+    };
+    let head = String::from_utf8_lossy(&got[..end]).to_string();
+    let method = head.split_whitespace().next().unwrap_or("").to_string();
+    let header = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
+    let length: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0).min(MAX);
+    let mut body = got[end..].to_vec();
+    while body.len() < length {
+        let n = stream.read(&mut buf).await?;
+        anyhow::ensure!(n > 0, "a cut-off body");
+        body.extend_from_slice(&buf[..n]);
+    }
+    body.truncate(length);
+    let (status, reply) = if method == "POST" { mcp(header("authorization"), body).await } else { (405, r#"{"error":"MCP here takes POST"}"#.into()) };
+    let reason = match status {
+        200 => "OK",
+        202 => "Accepted",
+        401 => "Unauthorized",
+        405 => "Method Not Allowed",
+        _ => "Bad Request",
+    };
+    let reply = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{reply}", reply.len());
+    stream.write_all(reply.as_bytes()).await?;
+    Ok(stream.shutdown().await?)
+}
+
 fn text(frame: Frame) -> Message {
     Message::text(serde_json::to_string(&frame).unwrap_or_default())
 }
@@ -457,6 +577,19 @@ fn audio_file(dir: Option<&std::path::PathBuf>, path: &str) -> Option<std::path:
     (ok(call) && ok(file) && file.ends_with(".wav")).then(|| dir.map(|d| d.join(call).join(file))).flatten().filter(|p| p.is_file())
 }
 
+/// The list of live calls as this client sees it.
+fn call_list(calls: &[Call], own: Option<&str>, watching: Option<&str>) -> Vec<CallInfo> {
+    calls.iter().map(|c| CallInfo { id: c.id.clone(), agent: c.agent.clone(), own: own == Some(c.id.as_str()), watching: watching == Some(c.id.as_str()) }).collect()
+}
+
+/// `{"op": "watch", "call": …}`: the call it names (`Some(None)`: none).
+fn watch_op(json: &str) -> Option<Option<String>> {
+    match serde_json::from_str::<HostOp>(json).ok()? {
+        HostOp::Watch { call } => Some(call),
+        _ => None,
+    }
+}
+
 async fn serve(stream: TcpStream, mut client: Client) -> anyhow::Result<()> {
     let ws = tokio_tungstenite::accept_async(stream).await?;
     let (mut tx, mut rx) = ws.split();
@@ -474,11 +607,33 @@ async fn serve(stream: TcpStream, mut client: Client) -> anyhow::Result<()> {
     if let Some(settings) = settings {
         tx.send(text(Frame::Settings { settings: &settings })).await?;
     }
-    // Our ends of the link from our last `start_call`, until a call starts.
-    let mut pending: Option<Pipe> = None;
+    // Our ends of the link from our last `start_call` (with its token), until its call goes live.
+    let mut pending: Option<(u64, Pipe)> = None;
+    // Our own call (its id and our ends of its audio), and the one we chose to watch.
+    let (mut own, mut owner): (Option<String>, Option<Pipe>) = (None, None);
+    let mut watching: Option<String> = None;
+    let mut listed: Option<Vec<CallInfo>> = None;
 
     loop {
-        let Some(call) = client.calls.borrow_and_update().clone() else {
+        let calls = client.calls.borrow_and_update().clone();
+        // Our call went live, or ended.
+        if let Some(c) = pending.as_ref().and_then(|(t, _)| calls.iter().find(|c| c.token == *t)) {
+            own = Some(c.id.clone());
+            owner = pending.take().map(|(_, p)| p).filter(|p| c.audio.is_some() && !p.mic.is_closed());
+        }
+        if own.as_ref().is_some_and(|id| !calls.iter().any(|c| &c.id == id)) {
+            (own, owner) = (None, None);
+        }
+        if watching.as_ref().is_some_and(|id| !calls.iter().any(|c| &c.id == id)) {
+            watching = None;
+        }
+        let list = call_list(&calls, own.as_deref(), watching.as_deref());
+        if listed.as_ref() != Some(&list) {
+            tx.send(text(Frame::Calls { calls: &list })).await?;
+            listed = Some(list);
+        }
+        let followed = own.as_ref().or(watching.as_ref()).and_then(|id| calls.iter().find(|c| &c.id == id)).cloned();
+        let Some(call) = followed else {
             tx.send(text(Frame::Idle)).await?;
             loop {
                 tokio::select! {
@@ -498,7 +653,12 @@ async fn serve(stream: TcpStream, mut client: Client) -> anyhow::Result<()> {
                     }
                     msg = rx.next() => match msg {
                         Some(Ok(Message::Text(cmd))) => {
-                            let reply = client.host(&cmd, &mut pending).unwrap_or_else(|| text(Frame::Error { message: "no call is running".into() }));
+                            if let Some(call) = watch_op(&cmd) {
+                                watching = call;
+                                tx.send(text(Frame::Ack { op: "watch" })).await?;
+                                break;
+                            }
+                            let reply = client.host(&cmd, &mut pending, None).unwrap_or_else(|| text(Frame::Error { message: "no call is running".into() }));
                             tx.send(reply).await?
                         }
                         Some(Ok(_)) => {}
@@ -510,9 +670,8 @@ async fn serve(stream: TcpStream, mut client: Client) -> anyhow::Result<()> {
         };
         // Subscribe before reading the history, then skip what it already had.
         let (mut events, mut snapshot) = (call.observer.events(), call.observer.snapshot());
-        // The call is ours if the host kept the link we asked with.
-        let mut owner = pending.take().filter(|p| call.audio.is_some() && !p.mic.is_closed());
-        tx.send(text(Frame::CallStarted { audio: if owner.is_some() { call.audio } else { None } })).await?;
+        let mine = own.as_deref() == Some(call.id.as_str());
+        tx.send(text(Frame::CallStarted { audio: if mine && owner.is_some() { call.audio } else { None }, id: &call.id, agent: &call.agent })).await?;
         let first = snapshot.borrow_and_update().clone();
         tx.send(text(Frame::Snapshot { snapshot: &first })).await?;
         let mut seen = 0;
@@ -524,9 +683,19 @@ async fn serve(stream: TcpStream, mut client: Client) -> anyhow::Result<()> {
         loop {
             tokio::select! {
                 r = client.calls.changed() => {
-                    tx.send(text(Frame::CallEnded)).await?;
                     if r.is_err() { return Ok(()) }
-                    break;
+                    let calls = client.calls.borrow().clone();
+                    // Ours started meanwhile, or this one ended: follow again.
+                    let ours_live = pending.as_ref().is_some_and(|(t, _)| calls.iter().any(|c| c.token == *t));
+                    if !calls.iter().any(|c| c.id == call.id) || (ours_live && !mine) {
+                        tx.send(text(Frame::CallEnded)).await?;
+                        break;
+                    }
+                    let list = call_list(&calls, own.as_deref(), watching.as_deref());
+                    if listed.as_ref() != Some(&list) {
+                        tx.send(text(Frame::Calls { calls: &list })).await?;
+                        listed = Some(list);
+                    }
                 }
                 ev = events.recv() => match ev {
                     Ok(stamped) if stamped.seq > seen => tx.send(text(Frame::Event(&stamped))).await?,
@@ -551,17 +720,30 @@ async fn serve(stream: TcpStream, mut client: Client) -> anyhow::Result<()> {
                     let settings = client.settings.borrow_and_update().clone().unwrap_or_default();
                     tx.send(text(Frame::Settings { settings: &settings })).await?
                 }
-                Some(pcm) = speaker(owner.as_mut()) => tx.send(Message::binary(pcm)).await?,
+                Some(pcm) = speaker(owner.as_mut().filter(|_| mine)) => tx.send(Message::binary(pcm)).await?,
                 msg = rx.next() => match msg {
-                    Some(Ok(Message::Binary(pcm))) => if let Some(p) = &owner {
+                    Some(Ok(Message::Binary(pcm))) => if let Some(p) = owner.as_ref().filter(|_| mine) {
                         let _ = p.mic.send(pcm.to_vec());
                     },
                     Some(Ok(Message::Text(cmd))) => {
-                        let reply = match client.host(&cmd, &mut pending) {
+                        if let Some(next) = watch_op(&cmd) {
+                            tx.send(text(Frame::Ack { op: "watch" })).await?;
+                            // Its own call stays followed; watching another starts after it.
+                            if !mine && next.as_deref() != Some(call.id.as_str()) {
+                                watching = next;
+                                tx.send(text(Frame::CallEnded)).await?;
+                                break;
+                            }
+                            watching = next;
+                            continue;
+                        }
+                        let reply = match client.host(&cmd, &mut pending, Some(&call.id)) {
                             Some(reply) => reply,
                             None => command(&call.director, control, &cmd).await,
                         };
-                        tx.send(reply).await?
+                        if !matches!(&reply, Message::Text(t) if t.is_empty()) {
+                            tx.send(reply).await?
+                        }
                     }
                     Some(Ok(_)) => {}
                     _ => return Ok(()),
@@ -596,6 +778,16 @@ async fn command(director: &Director, control: bool, json: &str) -> Message {
         }
         Command::CacheAnswer { question, answer } => ("cache_answer", director.cache_answer(question, answer).await.map_err(|e| e.to_string())),
         Command::ClearCache => ("clear_cache", director.clear_cache().await.map_err(|e| e.to_string())),
+        // Quiet: no ack for each picture.
+        Command::CameraFrame { jpeg_base64 } => {
+            return match base64::engine::general_purpose::STANDARD.decode(jpeg_base64.as_bytes()) {
+                Ok(jpeg) => {
+                    director.camera_frame(jpeg);
+                    Message::Text(String::new().into())
+                }
+                Err(e) => text(Frame::Error { message: format!("camera frame: {e}") }),
+            };
+        }
     };
     match result {
         Ok(()) => text(Frame::Ack { op }),

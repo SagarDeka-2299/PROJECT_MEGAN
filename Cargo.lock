@@ -1626,6 +1626,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64",
  "futures",
  "reqwest",
  "serde",
@@ -3097,6 +3098,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "futures",
  "rubato",
  "serde",
@@ -3226,6 +3228,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "vesper-wire"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64",
+ "futures",
+ "rmpv",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "vesper",
+ "vesper-http",
+ "vesper-link",
+]
+
+[[package]]
 name = "vesperd"
 version = "0.1.0"
 dependencies = [
@@ -3243,11 +3263,13 @@ dependencies = [
  "minijinja",
  "openai-compat",
  "reqwest",
+ "rmpv",
  "rtrb",
  "serde",
  "serde_json",
  "tar",
  "tokio",
+ "tokio-tungstenite",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -3261,6 +3283,7 @@ dependencies = [
  "vesper-observe",
  "vesper-store",
  "vesper-trace",
+ "vesper-wire",
  "webrtc-audio-processing",
  "zip",
 ]

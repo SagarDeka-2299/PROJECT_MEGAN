@@ -40,12 +40,40 @@ pub async fn model(config: &AppConfig, settings: &Value, provider: &str, model: 
 
 /// A short sample in the model's voice: `{ok: true, rate, pcm}` (base64 of i16
 /// LE mono) or `{ok: false, error}`.
-pub async fn preview(config: &AppConfig, settings: &Value, provider: &str, model: Value) -> Value {
+pub async fn preview(config: &AppConfig, settings: &Value, provider: &str, model: Value, text: &str) -> Value {
+    // Made once per provider, model, voice and text, then kept on disk: a sample costs credit.
+    let text = if text.trim().is_empty() { PREVIEW } else { text.trim() };
+    let voice = model["voice"].as_str().filter(|v| !v.is_empty()).unwrap_or(&config.tts.voice).to_string();
+    let saved = crate::samples::path(provider, model["id"].as_str().unwrap_or_default(), &voice, text);
+    if let Some(mut kept) = crate::samples::load(&saved).await {
+        kept["ok"] = true.into();
+        kept["preview"] = true.into();
+        kept["kept"] = true.into();
+        return kept;
+    }
+    let made = make_preview(config, settings, provider, model, text).await;
+    match (made["ok"] == true, made["rate"].as_u64(), made["pcm"].as_str()) {
+        (true, Some(_), Some(_)) => {
+            if let Err(e) = async {
+                tokio::fs::create_dir_all(saved.parent().expect("a folder")).await?;
+                tokio::fs::write(&saved, serde_json::json!({ "rate": made["rate"], "pcm": made["pcm"] }).to_string()).await
+            }
+            .await
+            {
+                tracing::warn!(target: "vesperd", "voice sample not kept: {e}");
+            }
+            made
+        }
+        _ => made,
+    }
+}
+
+async fn make_preview(config: &AppConfig, settings: &Value, provider: &str, model: Value, text: &str) -> Value {
     let sample = async {
         let m: ProviderModel = serde_json::from_value(model).context("the model")?;
         let cfg = config.with_settings(settings)?;
         let tts = build_tts(&Http::untraced()?, &cfg, provider, &m.id, &m.voice)?;
-        let pcm = tts.synthesize(PREVIEW).await?;
+        let pcm = tts.synthesize(text).await?;
         anyhow::ensure!(!pcm.is_empty(), "It sent no audio");
         anyhow::Ok((tts.sample_rate_hz(), pcm))
     };
@@ -78,6 +106,7 @@ async fn attempt(config: &AppConfig, settings: &Value, provider: &str, model: Va
         "llm" => llm(&http, cfg, provider, &m).await,
         "tts" => tts(&http, &cfg, provider, &m).await,
         "judge" => judge(&http, cfg, provider, &m).await,
+        "fillers" => ear(&http, cfg, provider, &m).await,
         kind => anyhow::bail!("Unknown kind of model: {kind}"),
     }
 }
@@ -158,6 +187,16 @@ async fn judge(http: &Http, mut cfg: AppConfig, provider: &str, m: &ProviderMode
     let verdict = judge.judge(&ChatPrompt::single("You are a helpful assistant on a call.", "Hello."), "What is the capital of France?").await?;
     let note = (!verdict.complete).then(|| "It took a finished question for an unfinished turn".to_string());
     Ok(Found { first_ms: start.elapsed().as_millis() as u32, streamed: false, note })
+}
+
+/// A model for fillers by ear: it must take audio and answer.
+async fn ear(http: &Http, mut cfg: AppConfig, provider: &str, m: &ProviderModel) -> anyhow::Result<Found> {
+    cfg.fillers.provider = provider.into();
+    cfg.fillers.model = m.id.clone();
+    let ear = crate::factory::build_ear(http, &cfg)?;
+    let start = Instant::now();
+    ear.filler_by_sound(CLIP, &["Okay.".into()]).await?;
+    Ok(Found { first_ms: start.elapsed().as_millis() as u32, streamed: false, note: None })
 }
 
 /// When the pieces of an answer came.

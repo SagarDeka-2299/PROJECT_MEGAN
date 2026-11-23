@@ -7,7 +7,41 @@ use crate::error::{Fault, VesperResult};
 #[serde(default, deny_unknown_fields)]
 pub struct PromptVariable {
     pub name: String,
+    /// `text` (or empty), `number`, `boolean`, `list` or `map` (JSON for the last two).
+    pub kind: String,
+    /// Text may itself be a template (conditions, other `@name`s).
     pub value: String,
+}
+
+impl PromptVariable {
+    /// Its value as its kind says; text as written (not filled).
+    pub fn typed(&self) -> serde_json::Value {
+        use serde_json::Value;
+        let raw = self.value.trim();
+        match self.kind.as_str() {
+            "number" => raw.parse::<f64>().map(|f| serde_json::json!(f)).unwrap_or(Value::Null),
+            "boolean" => Value::Bool(matches!(raw.to_lowercase().as_str(), "true" | "yes" | "1" | "on")),
+            "list" | "map" => serde_json::from_str(raw).unwrap_or(Value::Null),
+            _ => Value::String(raw.to_string()),
+        }
+    }
+
+    /// What is wrong with it, if anything.
+    pub fn check(&self) -> Result<(), String> {
+        let n = &self.name;
+        let raw = self.value.trim();
+        match self.kind.as_str() {
+            "" | "text" => crate::template::check(raw).map_err(|e| format!("@{n}: {e}")),
+            "number" if raw.is_empty() || raw.parse::<f64>().is_ok() => Ok(()),
+            "number" => Err(format!("@{n} must be a number")),
+            "boolean" => Ok(()),
+            "list" if raw.is_empty() || serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|v| v.is_array()) => Ok(()),
+            "list" => Err(format!("@{n} must be a JSON list, like [\"a\", \"b\"]")),
+            "map" if raw.is_empty() || serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|v| v.is_object()) => Ok(()),
+            "map" => Err(format!("@{n} must be a JSON map, like {{\"key\": \"value\"}}")),
+            k => Err(format!("@{n}: no kind `{k}` (text, number, boolean, list or map)")),
+        }
+    }
 }
 
 /// Configuration of the per-session [`ContextEngine`](crate::context::ContextEngine).
@@ -33,9 +67,14 @@ pub struct ContextConfig {
     pub channel_capacity: usize,
     /// The user's own `@name`s for the system prompt.
     pub variables: Vec<PromptVariable>,
-    /// How to write for the voice in use (`@tts_guide`), set for each call.
+    /// The built-in guide of the voice in use (`@tts.guide`; `@tts_guide`
+    /// when no variable of that name says otherwise), set for each call.
     #[serde(skip)]
     pub tts_guide: String,
+    /// The modules templates read (`@tts.guide`, `@llm.model`, `@flow.name`,
+    /// `@tools`, …: see `source::MODULES`), set for each call.
+    #[serde(skip)]
+    pub settings: serde_json::Value,
     /// The tools the LLM can call (`@tools`), set for each call.
     #[serde(skip)]
     pub tools_guide: String,
@@ -58,6 +97,7 @@ impl Default for ContextConfig {
             channel_capacity: 128,
             variables: Vec::new(),
             tts_guide: String::new(),
+            settings: serde_json::Value::Null,
             tools_guide: String::new(),
             conversation: None,
         }
@@ -75,12 +115,18 @@ impl ContextConfig {
             if !n.starts_with(|c: char| c.is_ascii_lowercase()) || !n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
                 return bad(&format!("variable `{n}`: a name is lowercase letters, digits or _, starting with a letter"));
             }
-            if crate::context::source::VARIABLES.iter().any(|(built_in, _)| built_in == n) {
+            if crate::context::source::VARIABLES.iter().chain(crate::context::source::MODULES).any(|(built_in, _)| built_in == n) {
                 return bad(&format!("variable `{n}`: that name is built in"));
+            }
+            if let Err(e) = v.check() {
+                return bad(&e);
             }
             if self.variables[..i].iter().any(|o| &o.name == n) {
                 return bad(&format!("two variables are named `{n}`"));
             }
+        }
+        if let Err(e) = crate::template::check(&self.system_instruction) {
+            return bad(&format!("the system prompt: {e}"));
         }
         if self.compose_budget_tokens < 256 {
             return bad("compose_budget_tokens must be >= 256");

@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use futures::stream::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use vesper::traits::{ChatPrompt, LocalTools, ThinkingEngine, TokenStream, ToolSpec};
+use vesper::traits::{ChatPrompt, LocalTools, ThinkingEngine, TokenStream, ToolRunner, ToolSpec};
 
 use crate::endpoint::{Endpoint, OPENAI_BASE_URL};
 use vesper::trace::Task;
@@ -145,6 +145,7 @@ pub struct OpenAiLlm {
     session_id: Option<String>,
     tools: Vec<ToolSpec>,
     declarations: Vec<Value>,
+    runner: Option<Arc<dyn ToolRunner>>,
     /// Tests call a local server; a tool's URL otherwise must be public.
     allow_local_tools: bool,
 }
@@ -157,6 +158,7 @@ impl OpenAiLlm {
             extra: cfg.extra.clone(),
             tools: cfg.tools.clone(),
             declarations: crate::tools::declarations(&cfg.tools),
+            runner: None,
             allow_local_tools: false,
             session_id: cfg.base_url.contains("openrouter.ai").then(|| {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -167,9 +169,19 @@ impl OpenAiLlm {
 }
 
 impl OpenAiLlm {
+    /// With `runner` for the tools that are not HTTP endpoints.
+    pub fn with_runner(mut self, runner: Arc<dyn ToolRunner>) -> Self {
+        self.runner = Some(runner);
+        self
+    }
+
     /// Tokens as they come; when the model calls tools instead, they run and it goes on.
     async fn reply(&self, prompt: &ChatPrompt, local: Option<Arc<dyn LocalTools>>) -> anyhow::Result<TokenStream> {
         let messages: Vec<Value> = messages(prompt).iter().map(serde_json::to_value).collect::<Result<_, _>>()?;
+        self.reply_to(messages, local).await
+    }
+
+    async fn reply_to(&self, messages: Vec<Value>, local: Option<Arc<dyn LocalTools>>) -> anyhow::Result<TokenStream> {
         let chunks = self.request(&messages, true, local.as_ref()).await?;
         let run = Run { llm: self.shallow(), messages, chunks, lines: SseLines::default(), ready: VecDeque::new(), rounds: 0, local, stopped: false };
         Ok(Box::pin(futures::stream::try_unfold(run, |mut run| async move {
@@ -191,7 +203,15 @@ impl OpenAiLlm {
 
     /// One streaming request, `offer_tools` or not.
     async fn request(&self, messages: &[Value], offer_tools: bool, local: Option<&Arc<dyn LocalTools>>) -> anyhow::Result<vesper_http::Chunks> {
-        let tools: Vec<Value> = if offer_tools { self.declarations.iter().cloned().chain(local.into_iter().flat_map(|l| l.declarations())).collect() } else { Vec::new() };
+        let mut tools: Vec<Value> = if offer_tools { self.declarations.iter().cloned().chain(local.into_iter().flat_map(|l| l.declarations())).collect() } else { Vec::new() };
+        // Code mode, beside the tools (hybrid): one `run_code` taking TypeScript against their typed API.
+        if let Some(api) = self.runner.as_ref().filter(|_| offer_tools).and_then(|r| r.code_api(&self.tools, local)) {
+            tools.push(json!({ "type": "function", "function": {
+                "name": "run_code",
+                "description": format!("{CODE_MODE}\n\n```ts\n{api}\n```"),
+                "parameters": { "type": "object", "properties": { "code": { "type": "string", "description": "The body of an async function: TypeScript statements; `return` what you want back." } }, "required": ["code"] },
+            } }));
+        }
         // One tool to force: by name. Several: any of them now, the rest next round.
         let forced = local.filter(|_| offer_tools).map(|l| l.forced()).unwrap_or_default();
         let tool_choice = match forced.as_slice() {
@@ -207,7 +227,7 @@ impl OpenAiLlm {
 
     /// What a reply needs after `generate` returns (it outlives the borrow).
     fn shallow(&self) -> Self {
-        Self { endpoint: self.endpoint.clone(), temperature: self.temperature, extra: self.extra.clone(), session_id: self.session_id.clone(), tools: self.tools.clone(), declarations: self.declarations.clone(), allow_local_tools: self.allow_local_tools }
+        Self { endpoint: self.endpoint.clone(), temperature: self.temperature, extra: self.extra.clone(), session_id: self.session_id.clone(), tools: self.tools.clone(), declarations: self.declarations.clone(), runner: self.runner.clone(), allow_local_tools: self.allow_local_tools }
     }
 }
 
@@ -238,7 +258,11 @@ impl Run {
                     self.stopped |= outcome.stop;
                     outcome.result
                 }
-                None => crate::tools::call(&self.llm.tools, &c.name, &c.arguments, self.llm.allow_local_tools).await,
+                None if c.name == "run_code" && self.llm.runner.is_some() => {
+                    let code = serde_json::from_str::<Value>(&c.arguments).ok().and_then(|a| a["code"].as_str().map(str::to_string)).unwrap_or_default();
+                    self.llm.runner.as_ref().expect("checked").run_code(&code, &self.llm.tools, self.local.clone()).await
+                }
+                None => crate::tools::call(&self.llm.tools, self.llm.runner.as_deref(), &c.name, &c.arguments, self.llm.allow_local_tools).await,
             };
             self.messages.push(json!({ "role": "tool", "tool_call_id": c.id, "content": result }));
         }
@@ -252,6 +276,12 @@ impl Run {
     }
 }
 
+/// How the LLM is told to use code mode.
+const CODE_MODE: &str = "Run TypeScript (strict, type-checked before it runs) when a task needs several tool calls, a loop, a calculation, a fuzzy choice or the call's state: \
+call `tools.<name>(args)` (each returns what the tool said), `decide(question, choices)` for a judgement, and read or set `state.<name>` (typed; a wrong type, an unknown name or a delete is refused; \
+set it only to what the caller really said). Write the body of an async function and `return` what you need back; `console.log` output comes back too. \
+For one simple lookup, call that tool directly instead. The API:";
+
 #[async_trait]
 impl ThinkingEngine for OpenAiLlm {
     async fn generate(&self, prompt: &ChatPrompt) -> anyhow::Result<TokenStream> {
@@ -263,7 +293,19 @@ impl ThinkingEngine for OpenAiLlm {
     }
 
     async fn run_tool(&self, name: &str, arguments: &str) -> anyhow::Result<String> {
-        Ok(crate::tools::call(&self.tools, name, arguments, self.allow_local_tools).await)
+        Ok(crate::tools::call(&self.tools, self.runner.as_deref(), name, arguments, self.allow_local_tools).await)
+    }
+
+    /// OpenAI's `response_format`: a JSON Schema the answer follows.
+    async fn generate_json(&self, system: &str, parts: &[vesper::media::Part], schema: &Value) -> anyhow::Result<TokenStream> {
+        let mut me = self.shallow();
+        me.extra.insert("response_format".into(), json!({ "type": "json_schema", "json_schema": { "name": "answer", "strict": true, "schema": schema } }));
+        me.reply_to(vec![json!({ "role": "system", "content": system }), json!({ "role": "user", "content": content_parts(parts) })], None).await
+    }
+
+    /// Audio as `input_audio` (WAV) and pictures as `image_url` parts.
+    async fn generate_parts(&self, system: &str, parts: &[vesper::media::Part]) -> anyhow::Result<TokenStream> {
+        self.reply_to(vec![json!({ "role": "system", "content": system }), json!({ "role": "user", "content": content_parts(parts) })], None).await
     }
 
     /// Providers with automatic prefix caching (OpenAI, DeepSeek, … — via
@@ -274,6 +316,18 @@ impl ThinkingEngine for OpenAiLlm {
         self.endpoint.call(Task::Warm, "LLM warm-up", "chat/completions").json(&body)?.send().await?;
         Ok(())
     }
+}
+
+/// Chat message content: text, then each clip or picture where it was named.
+pub(crate) fn content_parts(parts: &[vesper::media::Part]) -> Vec<Value> {
+    use base64::Engine;
+    use vesper::media::Part;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    parts.iter().map(|p| match p {
+        Part::Text(t) => json!({ "type": "text", "text": t }),
+        Part::Audio(wav) => json!({ "type": "input_audio", "input_audio": { "data": b64(wav), "format": "wav" } }),
+        Part::Image(jpeg) => json!({ "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{}", b64(jpeg)) } }),
+    }).collect()
 }
 
 /// `prompt` as chat messages: the system block first, then the turns.
@@ -409,7 +463,7 @@ mod tests {
         assert!(seen[2].contains("\"tool_call_id\":\"c1\"") && seen[2].contains("sunny") && seen[2].contains("\"tools\":["), "its result goes back");
 
         // A private address is refused unless allowed (a tool in the user's settings).
-        let reply = crate::tools::call(&llm.tools, "weather", "{}", false).await;
+        let reply = crate::tools::call(&llm.tools, None, "weather", "{}", false).await;
         assert!(reply.contains("not on the public internet"), "{reply}");
     }
 

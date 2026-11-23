@@ -37,7 +37,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::context::source::expand;
+use crate::context::source::expand_values;
 use crate::events::{Events, SessionEvent};
 use crate::traits::{LocalTools, ToolOutcome};
 
@@ -64,6 +64,9 @@ pub struct ConversationDef {
     pub forks: Vec<ForkDef>,
     pub gathers: Vec<GatherDef>,
     pub ais: Vec<AiDef>,
+    /// Function steps: a tool, text or a calculation, in silence.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub funcs: Vec<FuncDef>,
     /// Named structures that `custom` variables are shaped like.
     pub schemas: Vec<SchemaDef>,
 }
@@ -148,6 +151,21 @@ pub struct NodeDef {
     #[serde(alias = "through")]
     pub uninterruptible: bool,
     pub next: String,
+    /// What to do here when the caller goes off topic (empty: the flow's own
+    /// `off_topic` step decides).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub off_topic: String,
+    /// Off topic is not handled here: it is answered as any other turn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_off_topic: bool,
+    /// A Function step to run when the caller goes off topic, before coming
+    /// back here (empty: the off-topic default).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub off_topic_to: String,
+    /// Where the call goes when this step runs out of turns (empty or
+    /// `on_failure`: it ends, failed).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub on_fail: String,
     /// Where it sits in the flow editor: `[x, y]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<[f32; 2]>,
@@ -198,6 +216,17 @@ pub struct ForkDef {
     pub say: String,
     pub work: Vec<WorkDef>,
     pub gather: String,
+    /// What to do here when the caller goes off topic (empty: the flow's own
+    /// `off_topic` step decides).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub off_topic: String,
+    /// Off topic is not handled here: it is answered as any other turn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_off_topic: bool,
+    /// A Function step to run when the caller goes off topic, before coming
+    /// back here (empty: the off-topic default).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub off_topic_to: String,
     /// Where it sits in the flow editor: `[x, y]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<[f32; 2]>,
@@ -206,15 +235,54 @@ pub struct ForkDef {
     old_irreversible: bool,
 }
 
-/// One piece of silent work: a tool, or an LLM prompt. Writes one variable.
+/// One piece of silent work: an AI call (the LLM or System 1, as an AI step
+/// asks it), a calculation, or a tool called directly.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkDef {
+    /// `ai`, `calc` or `tool`. Empty (older flows): a tool without a prompt
+    /// is called directly, anything else is an AI call.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kind: String,
     pub writes: String,
+    /// `tool`: the tool. `ai`: one the LLM must call before it answers.
     pub tool: String,
     /// The tool's arguments: JSON, with `@name`.
     pub args: String,
+    /// A tool's arguments, each worked out from variables in its own type
+    /// (empty: `args`, the older JSON text).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<ArgDef>,
     pub prompt: String,
+    /// `calc`: number variables, numbers, + - * / and brackets.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub calc: String,
+    /// `ai`: as on [`AiDef`].
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub engine: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub state: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<AskDef>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub structured: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub schema: String,
+    /// What to do here when the caller goes off topic (empty: the flow's own
+    /// `off_topic` step decides).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub off_topic: String,
+    /// Off topic is not handled here: it is answered as any other turn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_off_topic: bool,
+    /// A Function step to run when the caller goes off topic, before coming
+    /// back here (empty: the off-topic default).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub off_topic_to: String,
+    /// Where the call goes if it fails (empty: on without its result;
+    /// `on_failure`: it ends, failed).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub on_fail: String,
     /// Where it sits in the flow editor, once dragged: `[x, y]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<[f32; 2]>,
@@ -231,6 +299,13 @@ pub struct GatherDef {
     pub writes: String,
     /// For the whole of the work of a fork that leads here (0: 10 s).
     pub timeout_ms: u64,
+    /// `any`: on as soon as one job succeeds. Empty or `all`: every job must.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub wait: String,
+    /// Where the call goes when the work fails or runs out of time (empty or
+    /// `on_failure`: it ends, failed).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub on_fail: String,
     pub next: String,
     /// Where it sits in the flow editor: `[x, y]`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -242,14 +317,41 @@ pub struct GatherDef {
     old_on_error: String,
 }
 
-/// One silent call to the model.
+/// One silent call to the model: the LLM answers `prompt`, or System 1
+/// answers `questions` about `state`.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AiDef {
     pub name: String,
+    /// `system1`, or empty: the LLM.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub engine: String,
     pub prompt: String,
+    /// System 1: what it judges, with @variables and media.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub state: String,
+    /// System 1: what it is asked.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<AskDef>,
     /// A tool the model must call before it answers (empty: none).
     pub tool: String,
+    /// The LLM answers in the exact shape of `writes` (JSON Schema), not in words.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub structured: bool,
+    /// A structured answer's schema: `writes` holds one of it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub schema: String,
+    /// What to do here when the caller goes off topic (empty: the flow's own
+    /// `off_topic` step decides).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub off_topic: String,
+    /// Off topic is not handled here: it is answered as any other turn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_off_topic: bool,
+    /// A Function step to run when the caller goes off topic, before coming
+    /// back here (empty: the off-topic default).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub off_topic_to: String,
     pub writes: String,
     /// 0: 10 s.
     pub timeout_ms: u64,
@@ -258,6 +360,332 @@ pub struct AiDef {
     /// Where it sits in the flow editor: `[x, y]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<[f32; 2]>,
+}
+
+/// A Function step: a tool called with arguments, text with `@name` filled
+/// in, or a calculation. Silent, like an AI call.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FuncDef {
+    pub name: String,
+    /// `tool`, `text` or `calc`.
+    pub mode: String,
+    pub tool: String,
+    /// The tool's arguments: JSON, with `@name`.
+    pub args: String,
+    /// A tool's arguments, each worked out from variables in its own type
+    /// (empty: `args`, the older JSON text).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<ArgDef>,
+    pub template: String,
+    pub calc: String,
+    pub writes: String,
+    /// 0: 10 s.
+    pub timeout_ms: u64,
+    pub next: String,
+    /// A function's failures are its own: its result stays unset and the
+    /// call goes on. Earlier builds gave it handlers: read and dropped.
+    #[serde(rename = "on_error", skip_serializing)]
+    old_on_error: String,
+    #[serde(rename = "off_topic", skip_serializing)]
+    old_off_topic: String,
+    #[serde(rename = "ignore_off_topic", skip_serializing)]
+    old_ignore_off_topic: bool,
+    #[serde(rename = "off_topic_to", skip_serializing)]
+    old_off_topic_to: String,
+    /// Where it sits in the flow editor: `[x, y]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<[f32; 2]>,
+}
+
+impl FuncDef {
+    fn reads(&self) -> Vec<String> {
+        if self.mode == "tool" && !self.arguments.is_empty() {
+            return self.arguments.iter().flat_map(ArgDef::reads).collect();
+        }
+        mentioned_in(self.given())
+    }
+
+    fn given(&self) -> &str {
+        match self.mode.as_str() {
+            "tool" => &self.args,
+            "calc" => &self.calc,
+            _ => &self.template,
+        }
+    }
+}
+
+/// One argument of a tool, in the type its schema gives it.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArgDef {
+    pub name: String,
+    /// `string` (text with `@name`), `number` and `integer` (a calculation),
+    /// `boolean` (a condition), `choice` (one of `choices`, or a label
+    /// variable), or `json` (JSON text with `@name`).
+    pub kind: String,
+    pub expr: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+}
+
+impl ArgDef {
+    fn reads(&self) -> Vec<String> {
+        mentioned_in(&self.expr)
+    }
+}
+
+/// A typed question for System 1 (OpenRouter's Decisions types).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AskDef {
+    /// `yes_no`, `choice`, `many` (each option its own yes or no: several may
+    /// hold), `score` or `box` (where a thing is in a picture).
+    pub kind: String,
+    pub question: String,
+    /// `choice`: each option and what it means. `score`: each level, lowest
+    /// first. `yes_no`: what yes means, then what no means.
+    pub options: Vec<AskOption>,
+    /// The variable its answer goes in: `yes`/`no`, the option's name, the
+    /// level's number (from 1), or the box as JSON.
+    pub writes: String,
+    /// `yes_no`: yes when the probability of yes is at least this (0: one half).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub yes_at: f64,
+    /// `choice`, `score`: an answer less sure than this counts as failed (0: any).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub min_confidence: f64,
+    /// `score`: the position between levels as it came (3.4), not the nearest level.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
+    /// Where how sure it was goes, from 0 to 1 (empty: nowhere): the
+    /// probability of yes, or the confidence of a choice or score.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sure_writes: String,
+    /// `choice`: also ask, in the same call, whether any option fits at all
+    /// (better than a "none" option); `yes`/`no` goes here, and when none
+    /// fits the choice is not written.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub any_writes: String,
+}
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AskOption {
+    /// A list (`@plans`): then this is one option per item, its name and
+    /// texts templates of `@item` and `@index` (from 1).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub each: String,
+    pub name: String,
+    pub means: String,
+    /// What it does not cover.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub not: String,
+    /// Examples of it, one a line.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub examples: String,
+    /// Made from a list: its texts are already filled.
+    #[serde(skip)]
+    pub filled: bool,
+}
+
+impl AskOption {
+    fn texts(&self) -> [&String; 3] {
+        [&self.means, &self.not, &self.examples]
+    }
+
+    /// The variables it reads (a list's own `@item` and `@index` aside).
+    fn reads(&self) -> Vec<String> {
+        if self.each.is_empty() {
+            return self.texts().into_iter().flat_map(|t| mentioned_in(t)).collect();
+        }
+        let mut out: Vec<String> = self.texts().into_iter().chain([&self.name]).flat_map(|t| mentioned_in(t)).filter(|n| n != "item" && n != "index").collect();
+        out.extend(mentioned_in(&self.each));
+        out
+    }
+
+    /// The options it stands for: itself, or one per item of its list.
+    fn expand(&self, lookup: &dyn Fn(&str) -> Option<Value>) -> Vec<AskOption> {
+        if self.each.trim().is_empty() {
+            return vec![self.clone()];
+        }
+        let items: Vec<Value> = match crate::template::value(&self.each, lookup) {
+            Ok(Value::Array(a)) => a,
+            Ok(Value::Object(m)) => m.into_values().collect(),
+            _ => Vec::new(),
+        };
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let fill = |t: &str| crate::template::render(t, &|n| match n {
+                    "index" => Some(json!(i + 1)),
+                    "item" => Some(item.clone()),
+                    _ => lookup(n),
+                }).unwrap_or_else(|_| t.to_string());
+                let name: String = fill(if self.name.trim().is_empty() { "@index" } else { &self.name }).trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c.to_ascii_lowercase() } else { '_' }).take(50).collect();
+                AskOption { each: String::new(), name, means: fill(&self.means), not: fill(&self.not), examples: fill(&self.examples), filled: true }
+            })
+            .collect()
+    }
+
+    /// Its description: plain text, or what it covers, what not and examples.
+    fn criterion(&self, render: &dyn Fn(&str) -> String) -> Value {
+        let same = |t: &str| t.to_string();
+        let render: &dyn Fn(&str) -> String = if self.filled { &same } else { render };
+        if self.not.trim().is_empty() && self.examples.trim().is_empty() {
+            return json!(render(&self.means));
+        }
+        let mut c = serde_json::Map::new();
+        c.insert("description".into(), json!(render(&self.means)));
+        if !self.not.trim().is_empty() {
+            c.insert("does not cover".into(), json!(render(&self.not)));
+        }
+        let examples: Vec<String> = self.examples.lines().map(str::trim).filter(|l| !l.is_empty()).map(render).collect();
+        if !examples.is_empty() {
+            c.insert("examples".into(), json!(examples));
+        }
+        Value::Object(c)
+    }
+}
+
+impl AskDef {
+    /// The text its variable takes, and how sure it was, from an answer of the
+    /// Decisions API.
+    /// Every variable this question writes from System 1's answers (its own
+    /// under `key`, `key_1`… for `many`, `key_any` for the guard).
+    pub fn answers(&self, key: &str, all: Result<&BTreeMap<String, Value>, &String>) -> Vec<(String, Result<String, String>)> {
+        let all = match all {
+            Ok(a) => a,
+            Err(e) => return self.written().into_iter().map(|w| (w, Err(e.clone()))).collect(),
+        };
+        let mut out = Vec::new();
+        if self.kind == "many" {
+            let at = if self.yes_at > 0.0 { self.yes_at } else { 0.5 };
+            let chosen: Result<Vec<String>, String> = self.options.iter().enumerate().map(|(j, o)| {
+                let p = all.get(&format!("{key}_{}", j + 1)).and_then(|a| a["noul"].as_f64()).ok_or("System 1 gave no answer")?;
+                Ok((p >= at).then(|| o.name.clone()))
+            }).filter_map(|r: Result<Option<String>, String>| r.transpose()).collect();
+            out.push((self.writes.clone(), chosen.map(|c| json!(c).to_string())));
+            return out;
+        }
+        let got = self.answer(all.get(key));
+        if !self.any_writes.is_empty() {
+            let fits = all.get(&format!("{key}_any")).and_then(|a| a["noul"].as_f64()).map(|p| p >= 0.5);
+            out.push((self.any_writes.clone(), fits.map(|f| if f { "yes" } else { "no" }.to_string()).ok_or_else(|| "System 1 gave no answer".to_string())));
+            if fits == Some(false) {
+                return out; // none fits: the choice stays as it was
+            }
+        }
+        if !self.sure_writes.is_empty() {
+            out.push((self.sure_writes.clone(), got.clone().map(|(_, p)| format!("{p:.2}"))));
+        }
+        out.push((self.writes.clone(), got.map(|(v, _)| v)));
+        out
+    }
+
+    /// The variables it writes.
+    pub fn written(&self) -> Vec<String> {
+        [&self.writes, &self.sure_writes, &self.any_writes].into_iter().filter(|w| !w.is_empty()).cloned().collect()
+    }
+
+    pub fn answer(&self, answer: Option<&Value>) -> Result<(String, f64), String> {
+        let a = answer.ok_or("System 1 gave no answer")?;
+        if a["type"] == "refusal" {
+            return Err("System 1 declined to answer".into());
+        }
+        let missing = || "System 1's answer was not of the asked kind".to_string();
+        let confidence = a["confidence"].as_f64().unwrap_or(1.0);
+        if matches!(self.kind.as_str(), "choice" | "score") && confidence < self.min_confidence {
+            return Err(format!("System 1 was not sure enough: {:.0}% sure, {:.0}% needed", confidence * 100.0, self.min_confidence * 100.0));
+        }
+        match self.kind.as_str() {
+            "yes_no" => {
+                let p = a["noul"].as_f64().ok_or_else(missing)?;
+                let at = if self.yes_at > 0.0 { self.yes_at } else { 0.5 };
+                Ok((if p >= at { "yes" } else { "no" }.into(), p))
+            }
+            "choice" => Ok((a["choice"].as_str().ok_or_else(missing)?.to_string(), confidence)),
+            "score" => {
+                // Its levels count from 1; Jev's count from 0 (its `legend` starts at "0").
+                let s = a["score"].as_f64().ok_or_else(missing)? + f64::from(u8::from(a["legend"].get("0").is_some()));
+                let s = if self.exact { (s * 100.0).round() / 100.0 } else { s.round() };
+                Ok((text(&json!(s)), confidence))
+            }
+            _ => Ok((a.get("box").filter(|b| b.is_object()).ok_or_else(missing)?.to_string(), confidence)),
+        }
+    }
+}
+
+impl AiDef {
+    fn system1(&self) -> bool {
+        self.engine == "system1"
+    }
+
+    /// The variables its answers go in.
+    fn outputs(&self) -> Vec<&str> {
+        if !self.system1() {
+            return vec![self.writes.as_str()];
+        }
+        self.questions.iter().flat_map(|q| std::iter::once(q.writes.as_str()).chain((!q.sure_writes.is_empty()).then_some(q.sure_writes.as_str()))).collect()
+    }
+
+    fn reads(&self) -> Vec<String> {
+        if !self.system1() {
+            return mentioned_in(&self.prompt);
+        }
+        let asked = self.questions.iter().flat_map(|q| mentioned_in(&q.question).into_iter().chain(q.options.iter().flat_map(AskOption::reads)));
+        mentioned_in(&self.state).into_iter().chain(asked).collect()
+    }
+
+    /// The questions as the Decisions API takes them, keyed `q1`, `q2`…, with
+    /// `@variables` filled in by `render`.
+    fn decisions(questions: &[AskDef], render: &dyn Fn(&str) -> String) -> Value {
+        let mut out = serde_json::Map::new();
+        for (n, q) in questions.iter().enumerate() {
+            let key = format!("q{}", n + 1);
+            if q.kind == "many" {
+                for (j, o) in q.options.iter().enumerate() {
+                    out.insert(format!("{key}_{}", j + 1), json!({ "type": "noul", "instructions": render(&q.question), "criteria": { "true": o.criterion(render), "false": if o.not.trim().is_empty() { json!("it does not hold") } else { json!(render(&o.not)) } } }));
+                }
+                continue;
+            }
+            if q.kind == "choice" && !q.any_writes.is_empty() {
+                let names: Vec<&str> = q.options.iter().map(|o| o.name.as_str()).collect();
+                out.insert(format!("{key}_any"), json!({ "type": "noul", "instructions": format!("{} Does any of these fit: {}?", render(&q.question), names.join(", ")), "criteria": { "true": "one of them fits", "false": "none of them fits" } }));
+            }
+            out.insert(key, Self::decision(q, render));
+        }
+        Value::Object(out)
+    }
+
+    fn decision(q: &AskDef, render: &dyn Fn(&str) -> String) -> Value {
+        let questions = std::iter::once(q).map(|q| {
+            let instructions = render(&q.question);
+            let asked = match q.kind.as_str() {
+                "yes_no" => {
+                    let mut criteria = serde_json::Map::new();
+                    for (key, o) in ["true", "false"].iter().zip(&q.options) {
+                        if !o.means.trim().is_empty() {
+                            criteria.insert(key.to_string(), o.criterion(render));
+                        }
+                    }
+                    json!({ "type": "noul", "instructions": instructions, "criteria": criteria })
+                }
+                "choice" => json!({ "type": "choice", "instructions": instructions, "criteria": q.options.iter().map(|o| (o.name.clone(), o.criterion(render))).collect::<serde_json::Map<_, _>>() }),
+                "score" => json!({ "type": "score", "instructions": instructions, "criteria": q.options.iter().map(|o| o.criterion(render)).collect::<Vec<_>>() }),
+                _ => json!({ "type": "box", "instructions": instructions }),
+            };
+            asked
+        });
+        questions.into_iter().next().unwrap_or(Value::Null)
+    }
 }
 
 /// Saved call flows, in today's shape whatever shape they were saved in.
@@ -274,6 +702,7 @@ enum Step<'a> {
     Fork(&'a ForkDef),
     Gather(&'a GatherDef),
     Ai(&'a AiDef),
+    Func(&'a FuncDef),
 }
 
 const OPS: [&str; 6] = [">=", "<=", "==", "!=", ">", "<"];
@@ -290,8 +719,13 @@ fn conditions(all: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The `@name`s in a template.
+/// The variables a template names (not the call's media: [`crate::media::NAMES`]).
 fn mentioned_in(template: &str) -> Vec<String> {
-    template.split('@').skip(1).map(|t| t.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect()).filter(|n: &String| !n.is_empty()).collect()
+    crate::template::names(template).into_iter().filter(|n| !crate::media::is_media(n)).collect()
+}
+
+fn names_media(template: &str) -> bool {
+    template.split('@').skip(1).any(|t| crate::media::is_media(&t.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>()))
 }
 
 fn valid_name(n: &str) -> bool {
@@ -314,8 +748,44 @@ impl BranchDef {
 }
 
 impl WorkDef {
+    pub fn kind(&self) -> &str {
+        match self.kind.as_str() {
+            "" if !self.tool.is_empty() && self.prompt.trim().is_empty() => "tool",
+            "" => "ai",
+            k => k,
+        }
+    }
+
+    /// Its AI call, as an AI step would make it.
+    fn as_ai(&self) -> AiDef {
+        let w = self.clone();
+        AiDef { name: w.writes.clone(), engine: w.engine, prompt: w.prompt, state: w.state, questions: w.questions, tool: w.tool, structured: w.structured, schema: w.schema, writes: w.writes, off_topic: w.off_topic, ignore_off_topic: w.ignore_off_topic, ..Default::default() }
+    }
+
+    fn outputs(&self) -> Vec<&str> {
+        if self.kind() == "ai" && self.engine == "system1" {
+            return self.questions.iter().flat_map(|q| std::iter::once(q.writes.as_str()).chain((!q.sure_writes.is_empty()).then_some(q.sure_writes.as_str()))).collect();
+        }
+        vec![self.writes.as_str()]
+    }
+
     fn reads(&self) -> Vec<String> {
-        [mentioned_in(&self.args), mentioned_in(&self.prompt)].concat()
+        match self.kind() {
+            "tool" if !self.arguments.is_empty() => self.arguments.iter().flat_map(ArgDef::reads).collect(),
+            "tool" => mentioned_in(&self.args),
+            "calc" => mentioned_in(&self.calc),
+            _ => self.as_ai().reads(),
+        }
+    }
+
+    /// What its result stands on, to tell a repeat from new work.
+    fn given(&self) -> &str {
+        match self.kind() {
+            "tool" => &self.args,
+            "calc" => &self.calc,
+            _ if self.engine == "system1" => &self.state,
+            _ => &self.prompt,
+        }
     }
 }
 
@@ -345,19 +815,34 @@ impl ConversationDef {
             }
         }
         self.ais.extend(ais);
+        // A gather only waits now: what it made is a Function step after it.
+        let mut funcs = Vec::new();
+        for g in &mut self.gathers {
+            let (template, calc) = (std::mem::take(&mut g.template), std::mem::take(&mut g.calc));
+            if template.trim().is_empty() && calc.trim().is_empty() {
+                continue;
+            }
+            let name = if g.writes.is_empty() { format!("{}_make", g.name) } else { format!("make_{}", g.writes) };
+            let mode = if calc.trim().is_empty() { "text" } else { "calc" };
+            let position = g.position.map(|[x, y]| [x + 170.0, y + 170.0]);
+            funcs.push(FuncDef { mode: mode.into(), template, calc, writes: std::mem::take(&mut g.writes), next: std::mem::replace(&mut g.next, name.clone()), name, position, ..Default::default() });
+        }
+        self.funcs.extend(funcs);
         let crowded: Vec<String> = self.names().into_iter().filter(|n| !matches!(self.step(n), Some(Step::Gather(_))) && self.ways_in(n) > 1).map(str::to_string).collect();
         for name in crowded {
             let join = format!("{name}_join");
             let links = self.nodes.iter_mut().map(|n| &mut n.next)
                 .chain(self.branches.iter_mut().flat_map(|b| b.paths.iter_mut().map(|p| &mut p.to).chain([&mut b.otherwise])))
                 .chain(self.gathers.iter_mut().map(|g| &mut g.next))
-                .chain(self.ais.iter_mut().flat_map(|a| [&mut a.next, &mut a.on_error]));
+                .chain(self.ais.iter_mut().map(|a| &mut a.next))
+                .chain(self.funcs.iter_mut().map(|f| &mut f.next));
             links.filter(|to| **to == name).for_each(|to| *to = join.clone());
             let position = match self.step(&name) {
                 Some(Step::Node(n)) => n.position,
                 Some(Step::Branch(b)) => b.position,
                 Some(Step::Fork(f)) => f.position,
                 Some(Step::Ai(a)) => a.position,
+                Some(Step::Func(f)) => f.position,
                 _ => None,
             };
             self.gathers.push(GatherDef { name: join, next: name, position: position.map(|[x, y]| [x - 170.0, y - 170.0]), ..Default::default() });
@@ -413,9 +898,10 @@ impl ConversationDef {
                 ..Default::default()
             }],
             gathers: vec![
-                GatherDef { name: "combine_pitch".into(), template: "@benefit. @rollout.".into(), writes: "draft".into(), timeout_ms: 8000, next: "write_pitch".into(), ..Default::default() },
+                GatherDef { name: "combine_pitch".into(), timeout_ms: 8000, wait: "any".into(), on_fail: "ready_to_book".into(), next: "draft_pitch".into(), ..Default::default() },
                 GatherDef { name: "ready_to_book".into(), next: "book_slot".into(), ..Default::default() },
             ],
+            funcs: vec![FuncDef { name: "draft_pitch".into(), mode: "text".into(), template: "@benefit. @rollout.".into(), writes: "draft".into(), next: "write_pitch".into(), ..Default::default() }],
             ais: vec![AiDef {
                 name: "write_pitch".into(),
                 prompt: "Join these into one friendly spoken sentence: @draft".into(),
@@ -530,6 +1016,7 @@ impl ConversationDef {
             .or_else(|| self.forks.iter().find(|f| f.name == name).map(Step::Fork))
             .or_else(|| self.gathers.iter().find(|g| g.name == name).map(Step::Gather))
             .or_else(|| self.ais.iter().find(|a| a.name == name).map(Step::Ai))
+            .or_else(|| self.funcs.iter().find(|f| f.name == name).map(Step::Func))
     }
 
     fn after(&self, name: &str) -> Vec<&str> {
@@ -538,12 +1025,148 @@ impl ConversationDef {
             Some(Step::Branch(b)) => b.paths.iter().map(|p| p.to.as_str()).chain([b.otherwise.as_str()]).collect(),
             Some(Step::Fork(f)) => vec![f.gather.as_str()],
             Some(Step::Gather(g)) => vec![g.next.as_str()],
-            Some(Step::Ai(a)) => vec![a.next.as_str(), a.on_error.as_str()],
+            Some(Step::Ai(a)) => vec![a.next.as_str()],
+            Some(Step::Func(f)) => vec![f.next.as_str()],
             None => Vec::new(),
         }
         .into_iter()
         .filter(|n| !n.is_empty())
         .collect()
+    }
+
+    /// Where it jumps on failure: not a way in, so not a link of the graph.
+    fn jumps(&self, name: &str) -> Vec<&str> {
+        match self.step(name) {
+            Some(Step::Node(n)) => vec![n.on_fail.as_str(), n.off_topic_to.as_str()],
+            Some(Step::Ai(a)) => vec![a.on_error.as_str()],
+            Some(Step::Fork(f)) => f.work.iter().map(|w| w.on_fail.as_str()).collect(),
+            Some(Step::Gather(g)) => vec![g.on_fail.as_str()],
+            _ => Vec::new(),
+        }
+        .into_iter()
+        .filter(|n| !n.is_empty())
+        .collect()
+    }
+
+    /// A tool's typed arguments: each is a value of its own type.
+    fn check_args(&self, args: &[ArgDef], what: &str) -> Result<(), String> {
+        for a in args {
+            let which = format!("{what}, argument `{}`", a.name);
+            if a.expr.trim().is_empty() {
+                if a.required {
+                    return Err(format!("{which} is required"));
+                }
+                continue;
+            }
+            match a.kind.as_str() {
+                "number" | "integer" => crate::expr::calculation(&a.expr).and_then(|c| c.check(&|p| self.var_type(p))).map_err(|e| format!("{which}: {e}"))?,
+                "boolean" => crate::expr::condition(&a.expr).and_then(|c| c.check(&|p| self.var_type(p))).map_err(|e| format!("{which}: {e}"))?,
+                "choice" => match a.expr.trim().strip_prefix('@') {
+                    Some(var) => {
+                        let v = self.variables.iter().find(|v| v.name == var).ok_or(format!("{which} names unknown variable `{var}`"))?;
+                        if v.kind != VarKind::Label || !v.labels.iter().all(|l| a.choices.contains(l)) {
+                            return Err(format!("{which}: `{var}` must be one of {}", a.choices.join(", ")));
+                        }
+                    }
+                    None if !a.choices.iter().any(|c| c == a.expr.trim()) => return Err(format!("{which} must be one of {}", a.choices.join(", "))),
+                    None => {}
+                },
+                "string" | "json" => {}
+                k => return Err(format!("{which}: unknown type `{k}`")),
+            }
+        }
+        Ok(())
+    }
+
+    /// What an AI call asks, whether it is a step's or a job's.
+    fn check_ai(&self, a: &AiDef, what: &str) -> Result<(), String> {
+    match a.engine.as_str() {
+        "" => {
+            if a.prompt.trim().is_empty() {
+                return Err(format!("{what} needs a prompt"));
+            }
+            if !a.tool.is_empty() && names_media(&a.prompt) {
+                return Err(format!("{what}: a prompt with audio or pictures can't call a tool"));
+            }
+            if a.structured && !a.tool.is_empty() {
+                return Err(format!("{what}: a structured answer can't call a tool"));
+            }
+        }
+        "system1" => {
+            if a.state.trim().is_empty() {
+                return Err(format!("{what} needs what System 1 looks at"));
+            }
+            if a.questions.is_empty() {
+                return Err(format!("{what} needs a question"));
+            }
+            for (n, q) in a.questions.iter().enumerate() {
+                let which = format!("{what}, question {}", n + 1);
+                for o in q.options.iter().filter(|o| !o.each.trim().is_empty()) {
+                    let list = o.each.trim().trim_start_matches('@');
+                    match self.variables.iter().find(|v| v.name == list) {
+                        Some(v) if v.kind == VarKind::List => {}
+                        Some(_) => return Err(format!("{which}: `{list}` is not a list")),
+                        None => return Err(format!("{which}: a list option needs a list variable (like @plans)")),
+                    }
+                    let uses = |t: &str| crate::template::names(t).into_iter().filter(|n| n == "item" || n == "index").collect::<BTreeSet<_>>();
+                    let (name, means) = (uses(&o.name), uses(&o.means));
+                    if name.is_empty() || means.is_empty() || name.union(&means).count() < 2 {
+                        return Err(format!("{which}: a list option's name and meaning must each use @item or @index, and together both"));
+                    }
+                }
+                if !q.any_writes.is_empty() && q.kind != "choice" {
+                    return Err(format!("{which}: \"does any fit\" is for a choice"));
+                }
+                if q.question.trim().is_empty() {
+                    return Err(format!("{which} is empty"));
+                }
+                let named = q.options.iter().filter(|o| !o.means.trim().is_empty()).count();
+                if !(0.0..1.0).contains(&q.yes_at) || !(0.0..=1.0).contains(&q.min_confidence) {
+                    return Err(format!("{which}: a level of sureness runs from 0 to 1"));
+                }
+                if q.kind == "score" && q.options.len() > 10 {
+                    return Err(format!("{which}: a score takes up to 10 levels"));
+                }
+                match q.kind.as_str() {
+                    "yes_no" if q.options.len() > 2 => return Err(format!("{which}: yes or no takes what yes means and what no means")),
+                    "choice" if q.options.iter().any(|o| o.means.trim().is_empty() || (o.each.is_empty() && !valid_name(&o.name))) || (q.options.len() < 2 && q.options.iter().all(|o| o.each.is_empty())) => {
+                        return Err(format!("{which}: a choice needs two or more options (or a list), each a name (letters, digits, _) and what it means"));
+                    }
+                    "choice" if q.options.iter().map(|o| &o.name).collect::<BTreeSet<_>>().len() != q.options.len() => return Err(format!("{which}: two options have the same name")),
+                    "score" if named < 2 || named != q.options.len() => return Err(format!("{which}: a score needs two or more levels, each described")),
+                    "many" if q.options.is_empty() || (q.options.len() < 2 && q.options.iter().all(|o| o.each.is_empty())) => return Err(format!("{which}: several-can-be-true needs two or more options (or a list)")),
+                    "yes_no" | "choice" | "many" | "score" | "box" => {}
+                    k => return Err(format!("{which}: unknown kind `{k}`")),
+                }
+            }
+        }
+        e => return Err(format!("{what}: unknown engine `{e}`")),
+    }
+        if a.structured {
+            let v = self.variables.iter().find(|v| v.name == a.writes);
+            if a.schema.is_empty() || !self.schemas.iter().any(|s| s.name == a.schema) {
+                return Err(format!("{what}: a structured answer needs one of the flow's schemas"));
+            }
+            if v.is_none_or(|v| v.kind != VarKind::Custom || v.schema != a.schema) {
+                return Err(format!("{what}: a structured answer saves in a variable of schema `{}`", a.schema));
+            }
+        }
+        Ok(())
+    }
+
+    /// A step's own off-topic instruction, whether it leaves off topic
+    /// unhandled, and the Function step it detours to. Parallel work: its own,
+    /// or its jobs' (older flows).
+    fn off_topic_of_def(&self, name: &str) -> (Option<&str>, bool, Option<&str>) {
+        fn own(t: &str) -> Option<&str> {
+            Some(t.trim()).filter(|t| !t.is_empty())
+        }
+        match self.step(name) {
+            Some(Step::Node(n)) => (own(&n.off_topic), n.ignore_off_topic, own(&n.off_topic_to)),
+            // Only a step that talks with the user hears them stray.
+            Some(Step::Ai(_)) | Some(Step::Fork(_)) => (None, true, None),
+            _ => (None, false, None),
+        }
     }
 
     fn reads_of(&self, name: &str) -> Vec<String> {
@@ -552,26 +1175,27 @@ impl ConversationDef {
             Some(Step::Branch(b)) => b.reads(),
             Some(Step::Fork(f)) => f.work.iter().flat_map(WorkDef::reads).collect(),
             Some(Step::Gather(g)) => g.reads(),
-            Some(Step::Ai(a)) => mentioned_in(&a.prompt),
+            Some(Step::Ai(a)) => a.reads(),
+            Some(Step::Func(f)) => f.reads(),
             None => Vec::new(),
         }
     }
 
     /// Written by work, not said by the user.
     fn computed(&self, name: &str) -> bool {
-        self.forks.iter().flat_map(|f| &f.work).any(|w| w.writes == name) || self.gathers.iter().any(|g| g.writes == name) || self.ais.iter().any(|a| a.writes == name)
+        self.forks.iter().flat_map(|f| &f.work).any(|w| w.outputs().contains(&name)) || self.gathers.iter().any(|g| g.writes == name) || self.ais.iter().any(|a| a.outputs().contains(&name)) || self.funcs.iter().any(|f| f.writes == name)
     }
 
     fn names(&self) -> Vec<&str> {
         let nodes = self.nodes.iter().map(|n| n.name.as_str());
         let branches = self.branches.iter().map(|b| b.name.as_str());
         let forks = self.forks.iter().map(|f| f.name.as_str());
-        nodes.chain(branches).chain(forks).chain(self.gathers.iter().map(|g| g.name.as_str())).chain(self.ais.iter().map(|a| a.name.as_str())).collect()
+        nodes.chain(branches).chain(forks).chain(self.gathers.iter().map(|g| g.name.as_str())).chain(self.ais.iter().map(|a| a.name.as_str())).chain(self.funcs.iter().map(|f| f.name.as_str())).collect()
     }
 
     /// The tools its forks and AI calls use, for the application to check.
     pub fn tools(&self) -> impl Iterator<Item = &str> {
-        self.forks.iter().flat_map(|f| &f.work).map(|w| w.tool.as_str()).chain(self.ais.iter().map(|a| a.tool.as_str())).filter(|t| !t.is_empty())
+        self.forks.iter().flat_map(|f| &f.work).filter(|w| w.kind() != "calc").map(|w| w.tool.as_str()).chain(self.ais.iter().map(|a| a.tool.as_str())).chain(self.funcs.iter().filter(|f| f.mode == "tool").map(|f| f.tool.as_str())).filter(|t| !t.is_empty())
     }
 
     /// What is wrong with it, if anything.
@@ -606,6 +1230,14 @@ impl ConversationDef {
         // Everyone goes to a place that exists; a fork goes to a gather.
         for from in &names {
             let fork = matches!(self.step(from), Some(Step::Fork(_)));
+            for to in self.jumps(from) {
+                if self.step(to).is_none() || to == OFF_TOPIC || to == ACKNOWLEDGE {
+                    return Err(format!("`{from}` fails over to `{to}`, which it can't"));
+                }
+            }
+            if let Some(to) = self.off_topic_of_def(from).2.filter(|to| !matches!(self.step(to), Some(Step::Func(_)))) {
+                return Err(format!("`{from}` handles off topic with `{to}`, which is not a Function step"));
+            }
             for to in self.after(from) {
                 match self.step(to) {
                     None => return Err(format!("`{from}` goes to unknown `{to}`")),
@@ -656,15 +1288,27 @@ impl ConversationDef {
                 return Err(format!("fork `{}` needs a gather", f.name));
             }
             for w in &f.work {
-                if w.tool.is_empty() == w.prompt.trim().is_empty() {
-                    return Err(format!("fork `{}`: work on `{}` needs either a tool or a prompt", f.name, w.writes));
+                let what = format!("fork `{}`, work on `{}`", f.name, w.writes);
+                match w.kind() {
+                    "tool" if w.tool.is_empty() => return Err(format!("{what} needs a tool")),
+                    "tool" => self.check_args(&w.arguments, &what)?,
+                    "calc" => {
+                        crate::expr::calculation(&w.calc).and_then(|c| c.check(&|path| self.var_type(path))).map_err(|e| format!("{what}: {e}"))?;
+                        if self.var_type(&w.writes).is_none_or(|t| t.ty != crate::expr::Ty::Number) {
+                            return Err(format!("{what}: a calculation's result needs a number variable"));
+                        }
+                    }
+                    "ai" => self.check_ai(&w.as_ai(), &what)?,
+                    k => return Err(format!("{what}: unknown kind `{k}`")),
                 }
-                known(&w.writes, &format!("fork `{}`", f.name))?;
-                if !writers.insert(w.writes.as_str()) {
-                    return Err(format!("two pieces of work write `{}`", w.writes));
+                for out in w.outputs() {
+                    known(out, &what)?;
+                    if !writers.insert(out) {
+                        return Err(format!("two pieces of work write `{out}`"));
+                    }
                 }
                 for v in w.reads() {
-                    known(&v, &format!("fork `{}`", f.name))?;
+                    known(&v, &what)?;
                 }
             }
         }
@@ -696,18 +1340,53 @@ impl ConversationDef {
             }
         }
         for a in &self.ais {
-            if a.next.is_empty() || a.on_error.is_empty() {
-                return Err(format!("AI call `{}` needs a next and an on_error", a.name));
+            let what = format!("AI call `{}`", a.name);
+            if a.next.is_empty() {
+                return Err(format!("{what} needs a next"));
             }
-            if a.prompt.trim().is_empty() {
-                return Err(format!("AI call `{}` needs a prompt", a.name));
+            self.check_ai(a, &what)?;
+            for w in a.outputs() {
+                known(w, &what)?;
+                if !writers.insert(w) {
+                    return Err(format!("two pieces of work write `{w}`"));
+                }
             }
-            known(&a.writes, &format!("AI call `{}`", a.name))?;
-            if !writers.insert(a.writes.as_str()) {
-                return Err(format!("two pieces of work write `{}`", a.writes));
+            for v in a.reads() {
+                known(&v, &what)?;
             }
-            for v in mentioned_in(&a.prompt) {
-                known(&v, &format!("AI call `{}`", a.name))?;
+        }
+        for f in &self.funcs {
+            let what = format!("function `{}`", f.name);
+            // One only reached as an off-topic detour comes back on its own.
+            if f.next.is_empty() && self.ways_in(&f.name) > 0 {
+                return Err(format!("{what} needs a next"));
+            }
+            match f.mode.as_str() {
+                "tool" if f.tool.is_empty() => return Err(format!("{what} needs a tool")),
+                "tool" => self.check_args(&f.arguments, &what)?,
+                "text" if f.template.trim().is_empty() => return Err(format!("{what} needs its text")),
+                "text" => {}
+                "calc" => {
+                    crate::expr::calculation(&f.calc).and_then(|c| c.check(&|path| self.var_type(path))).map_err(|e| format!("{what}: {e}"))?;
+                    if self.var_type(&f.writes).is_none_or(|t| t.ty != crate::expr::Ty::Number) {
+                        return Err(format!("{what}: a calculation's result needs a number variable"));
+                    }
+                }
+                m => return Err(format!("{what}: unknown mode `{m}`")),
+            }
+            if !f.writes.is_empty() || f.mode != "tool" {
+                known(&f.writes, &what)?;
+                if !writers.insert(f.writes.as_str()) {
+                    return Err(format!("two pieces of work write `{}`", f.writes));
+                }
+            }
+            for v in f.reads() {
+                known(&v, &what)?;
+            }
+        }
+        for g in &self.gathers {
+            if !matches!(g.wait.as_str(), "" | "all" | "any") {
+                return Err(format!("gather `{}`: wait is `all` or `any`", g.name));
             }
         }
         for v in self.variables.iter().filter(|v| v.required) {
@@ -732,7 +1411,7 @@ impl ConversationDef {
         let mut seen: BTreeSet<&str> = [ACKNOWLEDGE, OFF_TOPIC, ON_FAILURE].into();
         let mut todo: Vec<&str> = seen.iter().copied().collect();
         while let Some(at) = todo.pop() {
-            for to in self.after(at) {
+            for to in self.after(at).into_iter().chain(self.jumps(at)) {
                 if seen.insert(to) {
                     todo.push(to);
                 }
@@ -854,6 +1533,8 @@ pub struct Job {
     /// Said while it runs.
     pub say: String,
     pub timeout: std::time::Duration,
+    /// Done as soon as one task succeeds (else: at the first failure, or when all succeed).
+    pub any: bool,
     pub tasks: Vec<Task>,
 }
 
@@ -869,12 +1550,23 @@ pub enum TaskKind {
     Prompt(String),
     /// A prompt, and a tool the model must call before it answers.
     PromptWith { prompt: String, tool: String },
+    /// A prompt answered as JSON: `{"value": …}`, `value` in this JSON Schema.
+    Structured { prompt: String, schema: Value },
     /// Its inputs did not change: the last result stands.
     Done(String),
+    /// It can't be done (a calculation on a missing value).
+    Fail(String),
+    /// System 1's typed questions about `state`; each answer (by its key)
+    /// goes in its question's variables.
+    Decide { state: String, questions: Value, asks: Vec<(String, AskDef)> },
 }
 
 #[derive(Clone)]
 struct Inner {
+    /// The instruction last shown for a step (`StateShown` goes out on a change).
+    shown: String,
+    /// The current step is an off-topic detour: back to `back_to` once it is done.
+    off_func: bool,
     values: Values,
     /// Set after a decision that flipped: not in use, but not forgotten.
     stale: Values,
@@ -960,12 +1652,14 @@ impl PartialEq for Conversation {
 impl Conversation {
     pub fn new(def: ConversationDef) -> Self {
         let inner = Inner {
+            shown: String::new(),
             values: Values::new(),
             stale: Values::new(),
             current: ACKNOWLEDGE.into(),
             turns_here: 0,
             turns: 0,
             back_to: None,
+            off_func: false,
             off_run: 0,
             held: BTreeSet::new(),
             agreed: BTreeSet::new(),
@@ -1096,7 +1790,15 @@ impl Conversation {
         i.said_yes = verdict.confirmed;
         // Giving a value or answering a question is not going off topic.
         let off = verdict.off_topic && i.mentioned.is_empty() && !verdict.confirmed;
-        if off {
+        let (_, ignored, detour) = self.def.off_topic_of_def(&i.current);
+        let ignored = off && ignored;
+        if let Some(to) = detour.filter(|_| off).map(str::to_string) {
+            i.off_run += 1;
+            i.back_to = Some((i.current.clone(), i.turns_here));
+            i.off_func = true;
+            self.go(&mut i, &to, "off topic");
+            i.work_due = true;
+        } else if off && !ignored {
             i.off_run += 1;
             i.back_to = Some((i.current.clone(), i.turns_here));
             self.go(&mut i, OFF_TOPIC, "off topic");
@@ -1188,7 +1890,13 @@ impl Conversation {
         let used = if n.name == OFF_TOPIC { i.off_run } else { i.turns_here };
         if n.turn_budget > 0 && used > n.turn_budget {
             let reason = format!("turn budget of `{}` used up", n.name);
-            self.fail(i, reason);
+            match n.on_fail.as_str() {
+                "" | ON_FAILURE => self.fail(i, reason),
+                to => {
+                    let to = to.to_string();
+                    self.take(i, &to, BTreeSet::new(), None, None, &reason);
+                }
+            }
         } else if self.def.call_turn_budget > 0 && i.turns > self.def.call_turn_budget {
             self.fail(i, "the call's turn budget used up".into());
         }
@@ -1284,7 +1992,17 @@ impl Conversation {
                         i.work_due = true;
                         return;
                     }
-                    self.take(i, &a.on_error, reads.into_iter().collect(), None, None, "a value it needs is missing");
+                    match a.on_error.as_str() {
+                        "" | ON_FAILURE => self.fail(i, "a value it needs is missing".into()),
+                        to => {
+                            let to = to.to_string();
+                            self.take(i, &to, reads.into_iter().collect(), None, None, "a value it needs is missing");
+                        }
+                    }
+                }
+                Some(Step::Func(_)) => {
+                    i.work_due = true;
+                    return;
                 }
                 None => return,
             }
@@ -1308,22 +2026,40 @@ impl Conversation {
     }
 
     fn fill(&self, template: &str, i: &Inner, n: &NodeDef) -> String {
-        expand(template, &|name| match name {
-            "current_state" => Some(i.current.clone()),
-            "turns_left" => Some(n.turn_budget.saturating_sub(i.turns_here).to_string()),
-            _ => self.variable(i, name),
+        expand_values(template, &|name| match name {
+            "current_state" => Some(json!(i.current)),
+            "turns_left" => Some(json!(n.turn_budget.saturating_sub(i.turns_here))),
+            _ => self.typed(i, name),
         })
     }
 
-    fn variable(&self, i: &Inner, name: &str) -> Option<String> {
-        self.def.var_type(name).map(|_| self.def.value_in(&i.values, name).as_ref().map_or(String::new(), text))
+    /// A variable's value as it is (null when not known yet); `None`: not a variable.
+    fn typed(&self, i: &Inner, name: &str) -> Option<Value> {
+        self.def.var_type(name).map(|_| self.def.value_in(&i.values, name).unwrap_or(Value::Null))
     }
 
     /// A fixed line is said once: after that the LLM answers what they said.
     /// Off topic is one reply, whenever it comes.
     fn say(&self, i: &Inner) -> Option<String> {
         let n = self.node(&i.current)?;
+        if self.own_off_topic(i).is_some() {
+            return None; // the step it came from says what to do instead
+        }
         (!n.say.trim().is_empty() && (!i.line_said || n.name == OFF_TOPIC)).then(|| self.fill(&n.say, i, n))
+    }
+
+    /// Off topic, away from a step that says what to do then: that step and what it says.
+    fn own_off_topic<'a>(&'a self, i: &Inner) -> Option<(&'a NodeDef, &'a str)> {
+        let (back, _) = i.back_to.as_ref().filter(|_| i.current == OFF_TOPIC)?;
+        let what = self.off_topic_of(back).0?;
+        Some((self.node(OFF_TOPIC)?, what))
+    }
+
+    /// A step's own off-topic instruction, and whether it leaves off topic
+    /// unhandled. Parallel work: its jobs'.
+    fn off_topic_of(&self, name: &str) -> (Option<&str>, bool) {
+        let (own, ignore, _) = self.def.off_topic_of_def(name);
+        (own, ignore)
     }
 
     /// The required values this node still needs.
@@ -1406,26 +2142,91 @@ impl Conversation {
         if !i.work_due {
             return None;
         }
-        let render = |t: &str| expand(t, &|name| self.variable(&i, name));
-        let reused = |writes: &str, given: &str| i.results.get(writes).filter(|(g, _)| g == given).map(|(_, r)| TaskKind::Done(r.clone()));
+        let render = |t: &str| expand_values(t, &|name| self.typed(&i, name));
+        // Media change by the moment: a prompt that names any runs afresh.
+        let reused = |writes: &str, given: &str| i.results.get(writes).filter(|(g, _)| g == given && !names_media(given)).map(|(_, r)| TaskKind::Done(r.clone()));
         let seconds = |timeout: u64| std::time::Duration::from_millis(if timeout == 0 { 10_000 } else { timeout });
         match self.def.step(&i.current) {
             Some(Step::Fork(f)) => {
-                let tasks = f.work.iter().map(|w| {
-                    let given = if w.tool.is_empty() { render(&w.prompt) } else { render(&w.args) };
-                    let what = reused(&w.writes, &given).unwrap_or_else(|| if w.tool.is_empty() { TaskKind::Prompt(given) } else { TaskKind::Tool { name: w.tool.clone(), args: given } });
-                    Task { writes: w.writes.clone(), what }
+                let tasks = f.work.iter().map(|w| match w.kind() {
+                    "tool" if !w.arguments.is_empty() => Task { writes: w.writes.clone(), what: self.tool_args(&i, &w.arguments).map_or_else(TaskKind::Fail, |args| TaskKind::Tool { name: w.tool.clone(), args }) },
+                    "tool" => {
+                        let given = render(&w.args);
+                        Task { writes: w.writes.clone(), what: reused(&w.writes, &given).unwrap_or_else(|| TaskKind::Tool { name: w.tool.clone(), args: given }) }
+                    }
+                    "calc" => {
+                        let made = crate::expr::calculation(&w.calc).and_then(|c| c.value(&|path| self.def.value_in(&i.values, path))).map(|n| text(&json!(n)));
+                        Task { writes: w.writes.clone(), what: made.map_or_else(TaskKind::Fail, TaskKind::Done) }
+                    }
+                    _ => self.ai_task(&i, &w.as_ai()),
                 });
-                let timeout = self.def.gathers.iter().find(|g| g.name == f.gather).map_or(0, |g| g.timeout_ms);
-                Some(Job { say: f.say.clone(), timeout: seconds(timeout), tasks: tasks.collect() })
+                let gather = self.def.gathers.iter().find(|g| g.name == f.gather);
+                let timeout = gather.map_or(0, |g| g.timeout_ms);
+                Some(Job { say: f.say.clone(), timeout: seconds(timeout), any: gather.is_some_and(|g| g.wait == "any"), tasks: tasks.collect() })
             }
-            Some(Step::Ai(a)) => {
-                let given = render(&a.prompt);
-                let what = reused(&a.writes, &given).unwrap_or_else(|| if a.tool.is_empty() { TaskKind::Prompt(given) } else { TaskKind::PromptWith { prompt: given, tool: a.tool.clone() } });
-                Some(Job { say: String::new(), timeout: seconds(a.timeout_ms), tasks: vec![Task { writes: a.writes.clone(), what }] })
+            Some(Step::Func(f)) => {
+                let what = match f.mode.as_str() {
+                    "tool" if !f.arguments.is_empty() => self.tool_args(&i, &f.arguments).map_or_else(TaskKind::Fail, |args| TaskKind::Tool { name: f.tool.clone(), args }),
+                    "tool" => TaskKind::Tool { name: f.tool.clone(), args: render(&f.args) },
+                    "calc" => crate::expr::calculation(&f.calc).and_then(|c| c.value(&|path| self.def.value_in(&i.values, path))).map(|n| text(&json!(n))).map_or_else(TaskKind::Fail, TaskKind::Done),
+                    _ => TaskKind::Done(render(&f.template)),
+                };
+                Some(Job { say: String::new(), timeout: seconds(f.timeout_ms), any: false, tasks: vec![Task { writes: f.writes.clone(), what }] })
             }
+            Some(Step::Ai(a)) => Some(Job { say: String::new(), timeout: seconds(a.timeout_ms), any: false, tasks: vec![self.ai_task(&i, a)] }),
             _ => None,
         }
+    }
+
+    /// A tool's arguments as JSON, each worked out in its own type.
+    fn tool_args(&self, i: &Inner, args: &[ArgDef]) -> Result<String, String> {
+        let value = |p: &str| self.def.value_in(&i.values, p);
+        let mut out = serde_json::Map::new();
+        for a in args.iter().filter(|a| !a.expr.trim().is_empty()) {
+            let v = match a.kind.as_str() {
+                "number" | "integer" => {
+                    let n = crate::expr::calculation(&a.expr)?.value(&value)?;
+                    if a.kind == "integer" && n.fract() != 0.0 {
+                        return Err(format!("argument `{}` must be a whole number, not {n}", a.name));
+                    }
+                    if a.kind == "integer" { json!(n as i64) } else { json!(n) }
+                }
+                "boolean" => json!(crate::expr::condition(&a.expr)?.holds(&value)),
+                "choice" => {
+                    let got = expand_values(a.expr.trim(), &|n| self.typed(i, n));
+                    if !a.choices.contains(&got) {
+                        return Err(format!("argument `{}` came out as {got:?}, not one of {}", a.name, a.choices.join(", ")));
+                    }
+                    json!(got)
+                }
+                "json" => serde_json::from_str(&expand_values(&a.expr, &|n| self.typed(i, n))).map_err(|e| format!("argument `{}` is not JSON: {e}", a.name))?,
+                _ => json!(expand_values(&a.expr, &|n| self.typed(i, n))),
+            };
+            out.insert(a.name.clone(), v);
+        }
+        Ok(Value::Object(out).to_string())
+    }
+
+    /// An AI call's task: System 1's questions, or the LLM's prompt.
+    fn ai_task(&self, i: &Inner, a: &AiDef) -> Task {
+        let render = |t: &str| expand_values(t, &|name| self.typed(i, name));
+        if a.system1() {
+            // A list's options are made now, from the values the call has.
+            let lookup = |name: &str| self.typed(i, name);
+            let questions: Vec<AskDef> = a.questions.iter().map(|q| AskDef { options: q.options.iter().flat_map(|o| o.expand(&lookup)).collect(), ..q.clone() }).collect();
+            let sent = AiDef::decisions(&questions, &render);
+            let asks = questions.into_iter().enumerate().map(|(n, q)| (format!("q{}", n + 1), q)).collect();
+            return Task { writes: String::new(), what: TaskKind::Decide { state: render(&a.state), questions: sent, asks } };
+        }
+        let given = render(&a.prompt);
+        // Media change by the moment: a prompt that names any runs afresh.
+        let reused = i.results.get(&a.writes).filter(|(g, _)| *g == given && !names_media(&given)).map(|(_, r)| TaskKind::Done(r.clone()));
+        let what = reused.unwrap_or_else(|| match self.def.variables.iter().find(|v| v.name == a.writes) {
+            Some(v) if a.structured => TaskKind::Structured { prompt: given, schema: answer_schema(&self.def.schemas, v) },
+            _ if a.tool.is_empty() => TaskKind::Prompt(given),
+            _ => TaskKind::PromptWith { prompt: given, tool: a.tool.clone() },
+        });
+        Task { writes: a.writes.clone(), what }
     }
 
     /// The results of [`Self::work_due`]'s work, in its order. What failed is left
@@ -1434,19 +2235,31 @@ impl Conversation {
         let mut guard = self.lock();
         let i = &mut *guard;
         let step = self.def.step(&i.current);
-        if !matches!(step, Some(Step::Fork(_) | Step::Ai(_))) {
+        if !matches!(step, Some(Step::Fork(_) | Step::Ai(_) | Step::Func(_))) {
             return;
         }
         i.work_due = false;
         let mut failed = None;
+        let any_ok = results.iter().any(|(_, r, _)| r.is_ok());
         for (writes, result, ms) in results {
             let given = match step {
-                Some(Step::Fork(f)) => f.work.iter().find(|w| w.writes == writes).map_or(String::new(), |w| expand(if w.tool.is_empty() { &w.prompt } else { &w.args }, &|n| self.variable(i, n))),
-                Some(Step::Ai(a)) => expand(&a.prompt, &|n| self.variable(i, n)),
+                Some(Step::Fork(f)) => f.work.iter().find(|w| w.writes == writes).map_or(String::new(), |w| expand_values(w.given(), &|n| self.typed(i, n))),
+                Some(Step::Ai(a)) => expand_values(if a.system1() { &a.state } else { &a.prompt }, &|n| self.typed(i, n)),
+                Some(Step::Func(f)) => expand_values(f.given(), &|n| self.typed(i, n)),
                 _ => String::new(),
             };
             let reused = i.results.get(&writes).is_some_and(|(g, r)| *g == given && result.as_ref().is_ok_and(|x| x == r));
-            i.emit(SessionEvent::StateWork { name: writes.clone(), ok: result.is_ok(), reused, ms });
+            let output = match &result {
+                Ok(r) => r.chars().take(4000).collect(),
+                Err(e) => format!("failed: {e}"),
+            };
+            i.emit(SessionEvent::StateWork { name: writes.clone(), ok: result.is_ok(), reused, ms, step: i.current.clone(), input: given.chars().take(4000).collect(), output });
+            if writes.is_empty() {
+                if let Err(e) = result {
+                    failed = Some(e);
+                }
+                continue;
+            }
             match result.and_then(|r| self.write(i, &writes, &r).map(|()| r)) {
                 Ok(r) => {
                     i.results.insert(writes, (given, r));
@@ -1459,10 +2272,32 @@ impl Conversation {
         }
         let name = i.current.clone();
         let reads = self.def.reads_of(&name).into_iter().collect();
+        if i.off_func {
+            // A detour for off topic: back where it was, whatever came of it.
+            i.off_func = false;
+            let (back, used) = i.back_to.take().unwrap_or_else(|| (ACKNOWLEDGE.into(), 0));
+            self.go(i, &back, "off-topic function done");
+            i.turns_here = used;
+            return self.advance(i);
+        }
         match step {
-            Some(Step::Fork(f)) => self.take(i, &f.gather, reads, None, None, "work done"),
+            Some(Step::Fork(f)) => {
+                let gather = self.def.gathers.iter().find(|g| g.name == f.gather);
+                let ok = if gather.is_some_and(|g| g.wait == "any") { any_ok } else { failed.is_none() };
+                match (ok, gather.map_or("", |g| g.on_fail.as_str())) {
+                    (true, _) => self.take(i, &f.gather, reads, None, None, "work done"),
+                    (false, "" | ON_FAILURE) => self.fail(i, failed.unwrap_or_else(|| "the work failed".into())),
+                    (false, to) => {
+                        let to = to.to_string();
+                        self.take(i, &to, reads, None, None, failed.as_deref().unwrap_or("the work failed"));
+                    }
+                }
+            }
+            // Its failure is its own: on, with its result unset.
+            Some(Step::Func(f)) => self.take(i, &f.next, reads, None, None, failed.as_deref().unwrap_or("done")),
             Some(Step::Ai(a)) => match failed {
                 None => self.take(i, &a.next, reads, None, None, "answered"),
+                Some(e) if a.on_error.is_empty() || a.on_error == ON_FAILURE => self.fail(i, e),
                 Some(e) => self.take(i, &a.on_error, reads, None, None, &e),
             },
             _ => {}
@@ -1479,12 +2314,12 @@ impl Conversation {
         let made = if !g.reads().iter().all(|n| self.known_value(i, n)) {
             Err("a value it needs is missing".to_string())
         } else if g.calc.trim().is_empty() {
-            Ok(expand(&g.template, &|n| self.variable(i, n)))
+            Ok(expand_values(&g.template, &|n| self.typed(i, n)))
         } else {
             crate::expr::calculation(&g.calc).and_then(|c| c.value(&|path| self.def.value_in(&i.values, path))).map(|n| text(&json!(n)))
         };
         if let Err(e) = made.and_then(|r| self.write(i, &g.writes, &r)) {
-            i.emit(SessionEvent::StateWork { name: g.writes.clone(), ok: false, reused: false, ms: 0 });
+            i.emit(SessionEvent::StateWork { name: g.writes.clone(), ok: false, reused: false, ms: 0, step: g.name.clone(), input: String::new(), output: format!("failed: {e}") });
             self.unset(i, &g.writes, &e);
         }
     }
@@ -1680,9 +2515,9 @@ impl Conversation {
     fn dependents(&self, name: &str) -> BTreeSet<String> {
         let mut all: BTreeSet<String> = [name.to_string()].into();
         loop {
-            let works = self.def.forks.iter().flat_map(|f| &f.work).map(|w| (w.writes.clone(), w.reads()));
+            let works = self.def.forks.iter().flat_map(|f| &f.work).flat_map(|w| w.outputs().into_iter().map(|o| (o.to_string(), w.reads())).collect::<Vec<_>>());
             let gathers = self.def.gathers.iter().map(|g| (g.writes.clone(), g.reads()));
-            let ais = self.def.ais.iter().map(|a| (a.writes.clone(), mentioned_in(&a.prompt)));
+            let ais = self.def.ais.iter().flat_map(|a| a.outputs().into_iter().map(|w| (w.to_string(), a.reads())).collect::<Vec<_>>());
             let more: Vec<String> = works.chain(gathers).chain(ais).filter(|(w, reads)| !w.is_empty() && !all.contains(w) && reads.iter().any(|r| all.contains(r))).map(|(w, _)| w).collect();
             if more.is_empty() {
                 return all;
@@ -1794,9 +2629,16 @@ impl Conversation {
 
     /// The system-prompt section for the current node.
     pub fn section(&self) -> String {
-        let i = self.lock();
+        let mut i = self.lock();
         let Some(n) = self.node(&i.current) else { return String::new() };
-        let mut out = format!("Conversation state: you are in `{}`.\n{}", n.name, self.fill(n.instruction.trim(), &i, n));
+        let own = self.own_off_topic(&i).map(|(host, what)| self.fill(what, &i, host));
+        let instruction = own.unwrap_or_else(|| self.fill(n.instruction.trim(), &i, n));
+        let key = format!("{}\u{0}{instruction}", n.name);
+        if i.shown != key {
+            i.emit(SessionEvent::StateShown { step: n.name.clone(), text: instruction.clone() });
+            i.shown = key;
+        }
+        let mut out = format!("Conversation state: you are in `{}`.\n{}", n.name, instruction);
         if let Some(say) = self.say(&i).filter(|_| self.must_warn(&i)) {
             out.push_str(&format!("Your usual line here: {say}"));
         } else if !n.say.trim().is_empty() && self.say(&i).is_none() {
@@ -1953,6 +2795,18 @@ fn type_of(v: &VariableDef) -> crate::expr::Ty {
     }
 }
 
+/// A whole value of `v`, as a structured answer gives it: `{"value": …}`.
+pub fn answer_schema(schemas: &[SchemaDef], v: &VariableDef) -> Value {
+    let mut value = json_schema(schemas, v);
+    if v.kind == VarKind::List {
+        value = json!({ "type": "array", "items": value });
+    }
+    if !v.description.is_empty() {
+        value["description"] = json!(v.description);
+    }
+    json!({ "type": "object", "properties": { "value": value }, "required": ["value"], "additionalProperties": false })
+}
+
 /// What the LLM is told a value looks like.
 fn json_schema(schemas: &[SchemaDef], v: &VariableDef) -> Value {
     let one = |kind: VarKind| match kind {
@@ -2055,6 +2909,11 @@ impl LocalTools for Conversation {
 
     fn forced(&self) -> Vec<String> {
         self.lock().pending.iter().map(|n| format!("set_{n}")).collect()
+    }
+
+    fn values(&self) -> Option<Value> {
+        let i = self.lock();
+        Some(Value::Object(self.def.variables.iter().filter(|v| !self.def.computed(&v.name)).map(|v| (v.name.clone(), i.values.get(&v.name).and_then(|s| s.value.clone()).unwrap_or(Value::Null))).collect()))
     }
 
     fn call(&self, name: &str, arguments: &str) -> Option<ToolOutcome> {
@@ -2328,8 +3187,8 @@ mod tests {
         let c = Conversation::new(d.clone());
         c.begin_turn(said(&["who"]));
         let i = c.lock();
-        assert_eq!(c.variable(&i, "who.home.city"), Some(String::new()), "known, with nothing in it yet");
-        assert_eq!(c.variable(&i, "who.nope"), None);
+        assert_eq!(c.typed(&i, "who.home.city"), Some(Value::Null), "known, with nothing in it yet");
+        assert_eq!(c.typed(&i, "who.nope"), None);
         drop(i);
         // No schema can hold itself.
         d.schemas[1].fields[0].schema = "person".into();
@@ -3006,14 +3865,31 @@ mod tests {
     }
 
     #[test]
-    fn failed_work_is_unset_and_a_gather_has_no_failure_line() {
+    fn a_combine_waits_for_all_or_any_and_handles_failure() {
+        let half = || vec![("quote".into(), Err("down".into()), 1), ("tax".into(), Ok("5".into()), 1)];
+        // All must succeed: one failure is the work failing.
         let c = at_fork(working("@quote + @tax", ""));
+        assert!(!c.work_due().unwrap().any);
+        c.work_done(half());
+        assert_eq!((c.value("quote"), c.current()), (None, ON_FAILURE.to_string()));
+        // With a fail node, it goes there instead.
+        let mut d = working("@quote + @tax", "");
+        d.gathers.last_mut().unwrap().on_fail = "closing".into();
+        assert!(d.check().is_ok(), "{:?}", d.check());
+        let c = at_fork(d.clone());
+        c.work_done(half());
+        assert_eq!(c.current(), "closing");
+        // Any one is enough: on, with what succeeded.
+        d.gathers.last_mut().unwrap().wait = "any".into();
+        let c = at_fork(d.clone());
+        assert!(c.work_due().unwrap().any);
+        c.work_done(half());
+        assert_eq!(c.value("tax"), Some(json!(5.0)));
+        assert_ne!(c.current(), "closing");
+        let c = at_fork(d);
         c.work_due().unwrap();
-        c.work_done(vec![("quote".into(), Err("down".into()), 1), ("tax".into(), Ok("5".into()), 1)]);
-        assert_eq!(c.value("quote"), None);
-        assert_eq!(c.value("total"), None, "never from part of the work");
-        assert_ne!(c.current(), ON_FAILURE);
-        assert!(c.work_due().is_none());
+        c.work_done(vec![("quote".into(), Err("it took too long".into()), 8000), ("tax".into(), Err("it took too long".into()), 8000)]);
+        assert_eq!(c.current(), "closing", "all failed, or out of time");
     }
 
     fn with_ai(tool: &str) -> ConversationDef {
@@ -3046,6 +3922,232 @@ mod tests {
         assert_eq!(c.value("summary"), None);
     }
 
+    /// Its last AI call as System 1's, asking about `state`.
+    fn system1(mut d: ConversationDef, state: &str) -> ConversationDef {
+        d.variables.retain(|v| !["summary", "mood", "urgency"].contains(&v.name.as_str()));
+        d.variables.push(var("summary", VarKind::String));
+        d.variables.push(VariableDef { labels: vec!["happy".into(), "upset".into()], ..var("mood", VarKind::Label) });
+        d.variables.push(var("urgency", VarKind::Number));
+        d.variables.retain(|v| v.name != "summary2");
+        d.variables.push(var("summary2", VarKind::Number));
+        let ai = d.ais.last_mut().unwrap();
+        let o = |name: &str, means: &str| AskOption { name: name.into(), means: means.into(), ..Default::default() };
+        (ai.engine, ai.state, ai.prompt, ai.writes) = ("system1".into(), state.into(), String::new(), String::new());
+        ai.questions = vec![
+            AskDef { kind: "yes_no".into(), question: "Do they sound sure?".into(), options: vec![o("", "they say it plainly"), o("", "")], writes: "summary".into(), yes_at: 0.7, ..Default::default() },
+            AskDef { kind: "choice".into(), question: "Their mood?".into(), options: vec![AskOption { not: "merely tired".into(), examples: "this is ridiculous\n\nI want a refund".into(), ..o("upset", "annoyed") }, o("happy", "pleased")], writes: "mood".into(), min_confidence: 0.6, ..Default::default() },
+            AskDef { kind: "score".into(), question: "How urgent?".into(), options: vec![o("", "not at all"), o("", "somewhat"), o("", "very")], writes: "urgency".into(), exact: true, sure_writes: "summary2".into(), ..Default::default() },
+        ];
+        d
+    }
+
+    #[test]
+    fn system1_answers_its_questions_into_variables() {
+        let c = at_fork(system1(with_ai(""), "They want @budget in @city. Voice: @mic_turn"));
+        let job = c.work_due().unwrap();
+        let TaskKind::Decide { state, questions, asks } = &job.tasks[0].what else { panic!("{:?}", job.tasks[0].what) };
+        assert_eq!(state, "They want 5000 in Pune. Voice: @mic_turn", "media stay named, for the session to fill");
+        assert_eq!(questions["q1"], json!({ "type": "noul", "instructions": "Do they sound sure?", "criteria": { "true": "they say it plainly" } }));
+        assert_eq!(questions["q2"]["criteria"], json!({ "happy": "pleased", "upset": { "description": "annoyed", "does not cover": "merely tired", "examples": ["this is ridiculous", "I want a refund"] } }));
+        assert_eq!(questions["q3"], json!({ "type": "score", "instructions": "How urgent?", "criteria": ["not at all", "somewhat", "very"] }));
+        assert_eq!((asks[1].0.as_str(), asks[1].1.writes.as_str()), ("q2", "mood"));
+        let got = |i: usize, a: Value| asks[i].1.answer(Some(&a));
+        assert_eq!(got(0, json!({ "type": "noul", "noul": 0.65 })).unwrap().0, "no", "yes only from 70%");
+        assert_eq!(got(1, json!({ "type": "choice", "choice": "upset", "confidence": 0.4 })).unwrap_err(), "System 1 was not sure enough: 40% sure, 60% needed");
+        let level = got(2, json!({ "type": "score", "score": 1.4, "confidence": 0.8, "legend": { "0": "not at all", "1": "somewhat", "2": "very" } })).unwrap();
+        assert_eq!(level, ("2.4".to_string(), 0.8), "exact, from 1");
+        c.work_done(vec![
+            ("summary".into(), got(0, json!({ "type": "noul", "noul": 0.8 })).map(|a| a.0), 1),
+            ("mood".into(), got(1, json!({ "type": "choice", "choice": "upset", "confidence": 0.9 })).map(|a| a.0), 1),
+            ("urgency".into(), Ok(level.0), 1),
+            ("summary2".into(), Ok("0.80".into()), 1),
+        ]);
+        assert_eq!((c.value("summary"), c.value("mood"), c.value("urgency"), c.value("summary2")), (Some(json!("yes")), Some(json!("upset")), Some(json!(2.4)), Some(json!(0.8))));
+        assert_eq!(c.current(), "offer_pro");
+        assert_eq!(got(0, json!({ "type": "refusal" })), Err("System 1 declined to answer".into()));
+        let rounded = AskDef { kind: "score".into(), ..Default::default() };
+        assert_eq!(rounded.answer(Some(&json!({ "type": "score", "score": 1.4, "legend": { "0": "" } }))).unwrap().0, "2");
+    }
+
+    #[test]
+    fn a_structured_answer_takes_its_variables_shape() {
+        let mut d = with_ai("");
+        d.schemas.push(SchemaDef { name: "offer".into(), fields: vec![var("price", VarKind::Number), var("plan", VarKind::String)] });
+        d.variables.push(VariableDef { schema: "offer".into(), ..var("best", VarKind::Custom) });
+        let ai = d.ais.last_mut().unwrap();
+        (ai.structured, ai.schema, ai.writes) = (true, "offer".into(), "best".into());
+        let c = at_fork(d);
+        let TaskKind::Structured { prompt, schema } = c.work_due().unwrap().tasks.remove(0).what else { panic!() };
+        assert_eq!(prompt, "Sum up 5000 for Pune");
+        assert_eq!(schema["properties"]["value"]["properties"]["price"]["type"], "number");
+        c.work_done(vec![("best".into(), Ok(r#"{"price": 40, "plan": "pro"}"#.into()), 1)]);
+        assert_eq!(c.value("best").map(|v| v["plan"].clone()), Some(json!("pro")));
+        let mut d = ConversationDef::example();
+        d.schemas.push(SchemaDef { name: "offer".into(), fields: vec![var("price", VarKind::Number)] });
+        let ai = d.ais.last_mut().unwrap();
+        ai.structured = true;
+        assert!(d.check().unwrap_err().contains("needs one of the flow's schemas"));
+        d.ais.last_mut().unwrap().schema = "offer".into();
+        assert!(d.check().unwrap_err().contains("saves in a variable of schema `offer`"), "{:?}", d.check());
+        d.ais.last_mut().unwrap().tool = "lookup".into();
+        assert!(d.check().unwrap_err().contains("structured answer can't call a tool"));
+    }
+
+    #[test]
+    fn jobs_are_ai_calls_calculations_or_tools() {
+        let mut d = working("", "");
+        d.variables.extend([var("double", VarKind::Number), var("sure", VarKind::String)]);
+        let o = |name: &str, means: &str| AskOption { name: name.into(), means: means.into(), ..Default::default() };
+        d.forks[0].work.extend([
+            WorkDef { kind: "calc".into(), calc: "@budget * 2".into(), writes: "double".into(), ..Default::default() },
+            WorkDef { kind: "ai".into(), engine: "system1".into(), state: "In @city".into(), questions: vec![AskDef { kind: "choice".into(), question: "Sure?".into(), options: vec![o("yes", "yes"), o("no", "no")], writes: "sure".into(), ..Default::default() }], ..Default::default() },
+        ]);
+        assert_eq!(d.forks[0].work.iter().map(WorkDef::kind).collect::<Vec<_>>(), ["tool", "ai", "calc", "ai"], "older jobs keep what they were");
+        let c = at_fork(d.clone());
+        let job = c.work_due().unwrap();
+        assert_eq!(job.tasks[2].what, TaskKind::Done("10000".into()));
+        assert!(matches!(&job.tasks[3].what, TaskKind::Decide { state, .. } if state == "In Pune"));
+        let mut bad = d.clone();
+        bad.forks[0].work[2].writes = "sure".into();
+        assert!(bad.check().unwrap_err().contains("needs a number variable"), "{:?}", bad.check());
+        bad.forks[0].work[2] = WorkDef { kind: "calc".into(), calc: "@budget *".into(), writes: "double".into(), ..Default::default() };
+        assert!(bad.check().is_err());
+        let mut bad = d;
+        bad.forks[0].work[3].questions[0].writes = "tax".into();
+        assert!(bad.check().unwrap_err().contains("two pieces of work write `tax`"));
+    }
+
+    #[test]
+    fn a_failure_jumps_where_the_step_says() {
+        // An AI call with no failure step ends the call, failed.
+        let c = at_fork(with_ai(""));
+        c.work_done(vec![("summary".into(), Err("down".into()), 1)]);
+        assert_eq!(c.current(), ON_FAILURE);
+        // A step out of turns goes to its own failure step: not a way in.
+        let mut d = sale();
+        d.nodes[0].on_fail = "wrapup".into();
+        assert!(d.check().is_ok(), "{:?}", d.check());
+        let c = Conversation::new(d.clone());
+        for _ in 0..3 {
+            c.begin_turn(Verdict::default());
+        }
+        assert_eq!(c.current(), "wrapup");
+        d.nodes[0].on_fail = OFF_TOPIC.into();
+        assert!(d.check().unwrap_err().contains("fails over"));
+    }
+
+    #[test]
+    fn a_function_step_runs_and_a_combines_text_moves_to_one() {
+        // Older flows: a gather's text or calculation becomes a Function step after it.
+        let mut d = working("@quote + @tax", "");
+        d.upgrade();
+        assert!(d.gathers.last().unwrap().calc.is_empty());
+        let f = d.funcs.last().unwrap().clone();
+        assert_eq!((f.name.as_str(), f.mode.as_str(), f.calc.as_str(), f.next.as_str()), ("make_total", "calc", "@quote + @tax", "route"));
+        assert_eq!(d.gathers.last().unwrap().next, "make_total");
+        assert!(d.check().is_ok(), "{:?}", d.check());
+        let c = at_fork(d);
+        c.work_done(vec![("quote".into(), Ok("10".into()), 1), ("tax".into(), Ok("5".into()), 1)]);
+        assert_eq!(c.current(), "make_total");
+        let job = c.work_due().unwrap();
+        assert_eq!(job.tasks[0].what, TaskKind::Done("15".into()));
+        c.work_done(vec![("total".into(), Ok("15".into()), 1)]);
+        assert_eq!(c.value("total"), Some(json!(15.0)));
+        assert_eq!(c.current(), "offer_pro");
+        // Saved with handlers by an earlier build: they are dropped, and a failure goes on.
+        let saved: Vec<ConversationDef> = upgraded(serde_json::json!([{ "funcs": [{ "name": "f", "mode": "text", "template": "x", "next": "n", "on_error": "e", "off_topic_to": "g" }] }])).unwrap();
+        assert!(!serde_json::to_string(&saved[0].funcs[0]).unwrap().contains("on_error"));
+    }
+
+    #[test]
+    fn a_tools_arguments_are_typed_values() {
+        let mut d = sale();
+        d.variables.push(VariableDef { labels: vec!["basic".into(), "pro".into()], ..var("tier", VarKind::Label) });
+        let arg = |name: &str, kind: &str, expr: &str| ArgDef { name: name.into(), kind: kind.into(), expr: expr.into(), choices: vec!["basic".into(), "pro".into(), "max".into()], required: true };
+        d.funcs.push(FuncDef { name: "quote".into(), mode: "tool".into(), tool: "get_quote".into(), arguments: vec![
+            arg("city", "string", "In @city"), arg("budget", "number", "@budget * 2"), arg("seats", "integer", "@budget / 1000"), arg("big", "boolean", "@budget > 1000"), arg("plan", "choice", "@tier"), arg("tags", "json", r#"["@city"]"#),
+        ], ..Default::default() });
+        d.funcs[0].next = std::mem::replace(&mut d.nodes[1].next, "quote".into());
+        assert!(d.check().is_ok(), "{:?}", d.check());
+        let c = at_fork(d.clone());
+        c.set("tier", &json!("pro")).ok();
+        assert_eq!(c.current(), "quote");
+        let TaskKind::Tool { name, args } = c.work_due().unwrap().tasks.remove(0).what else { panic!() };
+        assert_eq!(name, "get_quote");
+        let args: Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(args, json!({ "city": "In Pune", "budget": 10000.0, "seats": 5, "big": true, "plan": "pro", "tags": ["Pune"] }));
+        let broken = |f: fn(&mut ArgDef)| { let mut d = d.clone(); f(&mut d.funcs[0].arguments[1]); d.check().unwrap_err() };
+        assert!(broken(|a| a.expr = "@city * 2".into()).contains("argument `budget`"), "text is not a number");
+        assert!(broken(|a| a.expr.clear()).contains("is required"));
+        assert!(broken(|a| { a.kind = "choice".into(); a.expr = "gold".into(); }).contains("must be one of"));
+    }
+
+    #[test]
+    fn off_topic_can_detour_through_a_function_and_back() {
+        let mut d = sale();
+        d.variables.push(var("stray", VarKind::String));
+        d.funcs.push(FuncDef { name: "log_it".into(), mode: "text".into(), template: "strayed".into(), writes: "stray".into(), ..Default::default() });
+        d.nodes[0].off_topic_to = "log_it".into();
+        assert!(d.check().is_ok(), "{:?}", d.check());
+        let c = Conversation::new(d.clone());
+        c.begin_turn(off());
+        assert_eq!(c.current(), "log_it");
+        let job = c.work_due().unwrap();
+        assert_eq!(job.tasks[0].what, TaskKind::Done("strayed".into()));
+        c.work_done(vec![("stray".into(), Ok("strayed".into()), 1)]);
+        assert_eq!((c.current(), c.value("stray")), (ACKNOWLEDGE.to_string(), Some(json!("strayed"))), "back where it was");
+        d.nodes[0].off_topic_to = "wrapup".into();
+        assert!(d.check().unwrap_err().contains("not a Function step"));
+    }
+
+    #[test]
+    fn a_step_can_leave_off_topic_unhandled() {
+        let mut d = sale();
+        d.nodes[0].ignore_off_topic = true;
+        let c = Conversation::new(d);
+        c.begin_turn(off());
+        assert_eq!(c.current(), ACKNOWLEDGE, "answered here, as any other turn");
+    }
+
+    #[test]
+    fn a_step_can_say_what_to_do_off_topic() {
+        let mut d = sale();
+        d.nodes[0].off_topic = "Tell them we only sell plans, @plan aside.".into();
+        let c = Conversation::new(d);
+        c.begin_turn(off());
+        assert_eq!(c.current(), OFF_TOPIC);
+        assert!(c.section().contains("we only sell plans"), "{}", c.section());
+        assert!(!c.section().contains("Steer back."), "the flow's own off-topic step is not followed");
+    }
+
+    #[test]
+    fn a_system1_step_must_be_whole() {
+        let whole = system1(ConversationDef::example(), "@first_name said: @mic_turn");
+        assert!(whole.check().is_ok(), "{:?}", whole.check());
+        let broken = |f: fn(&mut AiDef)| {
+            let mut d = whole.clone();
+            f(d.ais.last_mut().unwrap());
+            d.check().unwrap_err()
+        };
+        assert!(broken(|a| a.state.clear()).contains("looks at"));
+        assert!(broken(|a| a.questions.clear()).contains("needs a question"));
+        assert!(broken(|a| a.questions[1].options.truncate(1)).contains("two or more options"));
+        assert!(broken(|a| a.questions[1].options[1].name = "upset!".into()).contains("two or more options"));
+        assert!(broken(|a| a.questions[2].options[0].means.clear()).contains("each described"));
+        assert!(broken(|a| a.questions[0].writes = "nope".into()).contains("unknown variable `nope`"));
+        assert!(broken(|a| a.questions[2].writes = "mood".into()).contains("two pieces of work write `mood`"));
+        assert!(broken(|a| a.questions[2].sure_writes = "urgency".into()).contains("two pieces of work write `urgency`"));
+        assert!(broken(|a| a.questions[0].yes_at = 1.2).contains("from 0 to 1"));
+        assert!(broken(|a| a.questions[2].options = vec![AskOption { means: "x".into(), ..Default::default() }; 11]).contains("up to 10"));
+        assert!(broken(|a| a.questions[0].question = "Is @nobody there?".into()).contains("unknown variable `nobody`"));
+        let mut d = ConversationDef::example();
+        let ai = d.ais.last_mut().unwrap();
+        (ai.prompt, ai.tool) = ("What is in @camera_now?".into(), "lookup".into());
+        assert!(d.check().unwrap_err().contains("can't call a tool"));
+        d.ais.last_mut().unwrap().tool.clear();
+        assert!(d.check().is_ok(), "media are not variables: {:?}", d.check());
+    }
+
     #[test]
     fn a_step_takes_one_way_in_and_a_gather_many() {
         let mut d = ConversationDef::example();
@@ -3061,7 +4163,8 @@ mod tests {
         d.ais.clear();
         d.gathers.retain(|g| g.name == "combine_pitch");
         let g = &mut d.gathers[0];
-        (g.template, g.old_prompt, g.old_on_error, g.writes, g.next) = (String::new(), "Join @benefit".into(), "book_slot".into(), "pitch".into(), "share_pitch".into());
+        (g.template, g.old_prompt, g.old_on_error, g.writes, g.next, g.on_fail) = (String::new(), "Join @benefit".into(), "book_slot".into(), "pitch".into(), "share_pitch".into(), String::new());
+        d.funcs.clear();
         d.branches[0].otherwise = "book_slot".into();
         d.nodes.iter_mut().find(|n| n.name == "share_pitch").unwrap().next = "book_slot".into();
         d.variables.retain(|v| v.name != "draft");
@@ -3070,8 +4173,7 @@ mod tests {
         let ai = &d.ais[0];
         assert_eq!((ai.name.as_str(), ai.prompt.as_str(), ai.writes.as_str(), ai.next.as_str()), ("combine_pitch_ai", "Join @benefit", "pitch", "share_pitch"));
         assert_eq!(d.gathers[0].next, "combine_pitch_ai");
-        assert_eq!(ai.on_error, "book_slot_join", "the failure line now meets the others at a gather");
-        assert_eq!(d.gathers[1].next, "book_slot");
+        assert_eq!(ai.on_error, "book_slot", "a failure is a jump, not a way in");
         // And it can be read from what an older version saved.
         let saved: Vec<ConversationDef> = upgraded(serde_json::json!([{ "gathers": [{ "name": "g", "prompt": "p", "on_error": "e", "writes": "w", "next": "n" }] }])).unwrap();
         assert_eq!(saved[0].ais[0].prompt, "p");
@@ -3127,5 +4229,39 @@ mod tests {
         let s = c.section();
         assert!(s.contains("`discover`") && s.contains("Get budget and city.") && s.contains("city = Pune"), "{s}");
         assert!(s.contains("budget (the budget)") && !s.contains("get: city"), "{s}");
+    }
+
+    #[test]
+    fn a_list_becomes_one_option_per_item() {
+        let o = AskOption { each: "@plans".into(), name: "@item.id".into(), means: "they want the @item.title plan (number @index)".into(), ..Default::default() };
+        let plans = json!([{ "id": "basic", "title": "Basic" }, { "id": "Pro Plus", "title": "Pro+" }]);
+        let got = o.expand(&|n| (n == "plans").then(|| plans.clone()));
+        assert_eq!(got.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["basic", "pro_plus"]);
+        assert_eq!(got[1].means, "they want the Pro+ plan (number 2)");
+        assert_eq!(o.reads(), vec!["plans".to_string()], "its own @item and @index are not variables");
+        let by_index = AskOption { each: "@plans".into(), means: "the @item.title one".into(), ..Default::default() };
+        assert_eq!(by_index.expand(&|_| Some(plans.clone())).iter().map(|x| x.name.clone()).collect::<Vec<_>>(), ["1", "2"], "no name: its place");
+    }
+
+    #[test]
+    fn several_can_be_true_and_does_any_fit() {
+        let opt = |n: &str| AskOption { name: n.into(), means: format!("they want {n}"), ..Default::default() };
+        let many = AskDef { kind: "many".into(), question: "What do they want?".into(), options: vec![opt("tea"), opt("cake")], writes: "wants".into(), ..Default::default() };
+        let sent = AiDef::decisions(std::slice::from_ref(&many), &|t: &str| t.to_string());
+        assert_eq!(sent["q1_1"]["type"], "noul", "each option its own yes or no: {sent}");
+        assert_eq!(sent["q1_2"]["criteria"]["true"], "they want cake");
+        let answers: BTreeMap<String, Value> = [("q1_1".to_string(), json!({ "noul": 0.9 })), ("q1_2".to_string(), json!({ "noul": 0.2 }))].into();
+        assert_eq!(many.answers("q1", Ok(&answers)), vec![("wants".to_string(), Ok("[\"tea\"]".to_string()))]);
+        let choice = AskDef { kind: "choice".into(), question: "Which?".into(), options: vec![opt("tea"), opt("cake")], writes: "pick".into(), any_writes: "fits".into(), ..Default::default() };
+        let sent = AiDef::decisions(std::slice::from_ref(&choice), &|t: &str| t.to_string());
+        assert_eq!(sent["q1_any"]["type"], "noul", "{sent}");
+        let none: BTreeMap<String, Value> = [("q1".to_string(), json!({ "type": "choice", "choice": "tea", "confidence": 0.6 })), ("q1_any".to_string(), json!({ "noul": 0.1 }))].into();
+        assert_eq!(choice.answers("q1", Ok(&none)), vec![("fits".to_string(), Ok("no".to_string()))], "none fits: the choice is not written");
+        let some: BTreeMap<String, Value> = [("q1".to_string(), json!({ "type": "choice", "choice": "cake", "confidence": 0.8 })), ("q1_any".to_string(), json!({ "noul": 0.9 }))].into();
+        assert_eq!(choice.answers("q1", Ok(&some)).last().unwrap(), &("pick".to_string(), Ok("cake".to_string())));
+        // A list option must use @item and @index between its name and its meaning.
+        let lazy = AskOption { each: "@plans".into(), name: "@index".into(), means: "the plan number @index".into(), ..Default::default() };
+        let names = |t: &str| crate::template::names(t).into_iter().filter(|n| n == "item" || n == "index").collect::<BTreeSet<_>>();
+        assert_eq!(names(&lazy.name).union(&names(&lazy.means)).count(), 1, "uses only @index: refused by check");
     }
 }

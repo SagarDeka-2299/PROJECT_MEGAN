@@ -18,13 +18,20 @@ mod backbone;
 mod check;
 mod event_log;
 mod factory;
+mod fallback;
 mod fillers;
 #[cfg(feature = "local")]
 mod local;
+#[cfg(feature = "remote")]
+mod maker;
+mod providers;
 mod recorder;
+mod runner;
+mod samples;
 mod ort_runtime;
 #[cfg(feature = "remote")]
 mod remote;
+mod repl;
 mod session_runtime;
 
 use anyhow::Result;
@@ -72,6 +79,7 @@ async fn run(path: std::path::PathBuf) -> Result<()> {
         .map_err(|e| tracing::warn!(target: "vesperd", "no vector store (cached answers and fillers last one call): {e:#}"))
         .ok();
     let backbone = Backbone::spawn(path, traces.clone(), vectors);
+    runner::shared().watch(backbone.live.clone());
     #[cfg(feature = "remote")]
     let remote = remote::open(&backbone, &backbone.hello().await?.config.remote, traces.clone()).await?;
     #[cfg(feature = "remote")]

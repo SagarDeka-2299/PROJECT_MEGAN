@@ -60,6 +60,8 @@ pub mod interrupt;
 pub mod context;
 pub mod conversation;
 pub mod expr;
+pub mod template;
+pub mod media;
 pub mod model_path;
 pub mod observe;
 mod resilience;

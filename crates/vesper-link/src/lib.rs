@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod history;
+pub mod wire;
 pub mod local;
 
 pub use config::AppConfig;

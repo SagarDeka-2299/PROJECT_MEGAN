@@ -56,6 +56,7 @@ impl Http {
             span: self.tracer.span(task, api, base_url, model),
             what: what.to_string(),
             url: String::new(),
+            get: false,
             headers: Vec::new(),
             body: None,
             audio_out: None,
@@ -79,6 +80,7 @@ pub struct Call {
     span: Span,
     what: String,
     url: String,
+    get: bool,
     headers: Vec<(String, String)>,
     body: Option<Body>,
     /// The response is (or carries) audio out.
@@ -98,6 +100,12 @@ enum AudioOut {
 impl Call {
     pub fn post(mut self, url: impl Into<String>) -> Self {
         self.url = url.into();
+        self
+    }
+
+    pub fn get(mut self, url: impl Into<String>) -> Self {
+        self.url = url.into();
+        self.get = true;
         self
     }
 
@@ -169,7 +177,7 @@ impl Call {
     }
 
     async fn request(&mut self) -> anyhow::Result<reqwest::Response> {
-        let mut req = self.client.post(&self.url);
+        let mut req = if self.get { self.client.get(&self.url) } else { self.client.post(&self.url) };
         for (name, value) in &self.headers {
             req = req.header(name, value);
         }

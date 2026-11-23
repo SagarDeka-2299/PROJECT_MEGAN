@@ -98,13 +98,14 @@ impl SessionHandle {
 /// `vectors`: the store every call shares. `recording`: where the whole call
 /// is recorded (`None`: nowhere). `flow`: the call flow it follows (`None`: an
 /// open conversation).
-pub async fn build_session(cfg: &AppConfig, source: AudioSource, flow: Option<vesper::conversation::ConversationDef>, tracer: vesper::trace::Tracer, vectors: Option<Arc<vesper_store::Store>>, recording: Option<std::path::PathBuf>) -> anyhow::Result<SessionHandle> {
-    let built = factory::build(cfg, &vesper_http::Http::new(tracer)?, vectors.as_ref())?;
+pub async fn build_session(cfg: &AppConfig, source: AudioSource, flow: Option<vesper::conversation::ConversationDef>, tracer: vesper::trace::Tracer, vectors: Option<Arc<vesper_store::Store>>, recording: Option<std::path::PathBuf>, call_id: uuid::Uuid) -> anyhow::Result<SessionHandle> {
+    let built = factory::build(cfg, &vesper_http::Http::new(tracer)?, vectors.as_ref(), Some(call_id))?;
     let judge_armed = built.backends.turn_judge.is_some();
     // Tell the LLM which audio tags the (primary) voice performs.
     let mut context_cfg = cfg.context.clone();
-    let tts = &built.backends.tts[0];
-    context_cfg.tts_guide = cfg.tts.guides.get(&cfg.tts.model).filter(|g| !g.trim().is_empty()).cloned().unwrap_or_else(|| tts.guide());
+    // The modules templates read: `@tts.guide`, `@llm.model`, `@flow.name`, `@tools`…
+    context_cfg.settings = cfg.module_values(flow.as_ref());
+    context_cfg.tts_guide = context_cfg.settings["tts"]["guide"].as_str().unwrap_or_default().to_string();
     context_cfg.tools_guide = tools_guide(&cfg.tools);
     context_cfg.conversation = flow.map(|def| Arc::new(vesper::conversation::Conversation::new(def)));
     let context = ContextEngine::spawn(context_cfg, built.summarizer)?;
@@ -124,7 +125,7 @@ pub async fn build_session(cfg: &AppConfig, source: AudioSource, flow: Option<ve
     let t0 = std::time::Instant::now();
     let (observer, events) = Observer::spawn_listening(io.events_rx, t0);
     let recorder = recording.and_then(|path| {
-        Recorder::create(&path, rates.0, rates.1, heard_after, t0, cfg.vad.isolate_voice).map_err(|e| tracing::warn!(target: "vesperd", "call not recorded: {e:#}")).ok()
+        Recorder::create(&path, rates.0, rates.1, heard_after, t0, cfg.vad.isolate_voice || cfg.vad.hush).map_err(|e| tracing::warn!(target: "vesperd", "call not recorded: {e:#}")).ok()
     });
     let (input_tx, output_rx) = match &recorder {
         Some(r) => {

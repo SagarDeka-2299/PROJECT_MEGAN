@@ -174,6 +174,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                     ctx.events.emit(SessionEvent::VadFrame { is_speech, other: other && !is_speech, rms: rms(&chunk), audio_ms: ms_of(heard) });
                     heard += chunk.len() as u64;
                     let _ = io.tracks.send(TrackAudio::Heard(heard - chunk.len() as u64, chunk.clone())); // nobody records: dropped
+                    ctx.media.mic(&chunk);
 
                     if is_speech {
                         if !talking {
@@ -195,6 +196,9 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                             ctx.events.emit(SessionEvent::BargeIn);
                             ctx.events.phase(Phase::HearingUser);
                         }
+                        if !talking && speech.is_empty() {
+                            ctx.media.turn_started();
+                        }
                         if !talking && !preroll.is_empty() {
                             let room = max_samples - speech.len();
                             let pre: Vec<f32> = preroll.drain(..).collect();
@@ -202,6 +206,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                             speech.extend_from_slice(pre);
                             stt.feed(pre);
                             let _ = io.tracks.send(TrackAudio::Sent(heard - (chunk.len() + pre.len()) as u64, pre.to_vec()));
+                            ctx.media.turn(pre);
                         }
                         talking = true;
                         io.unsent.send_if_modified(|u| !std::mem::replace(u, true));
@@ -212,6 +217,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         speech.extend_from_slice(take);
                         stt.feed(take);
                         let _ = io.tracks.send(TrackAudio::Sent(heard - chunk.len() as u64, take.to_vec()));
+                        ctx.media.turn(take);
                         // Longer than any filler: no filler, pause at once.
                         if let (Some(from), Some(longest)) = (probe, io.fillers.as_ref().and_then(|b| b.longest_ms())) {
                             let ms = voiced_ms(&speech[from.min(speech.len())..], spec.input_sample_rate_hz);
@@ -276,6 +282,7 @@ pub async fn pulse_loop(ctx: Ctx, hb: Arc<Heartbeat>, io: PulseIo, vad: Arc<Vad>
                         speech.extend_from_slice(take);
                         stt.feed(take);
                         let _ = io.tracks.send(TrackAudio::Sent(heard - chunk.len() as u64, take.to_vec()));
+                        ctx.media.turn(take);
                         let since = *pause_since.get_or_insert_with(Instant::now);
                         if *io.unsent.borrow() && since.elapsed() >= pause {
                             debug!(target: "pulse", "pause flush to ASR");
