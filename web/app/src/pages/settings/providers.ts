@@ -269,3 +269,41 @@ export function voiceLanguage(voices: ListedVoice[], callLanguage: string): stri
   const want = (callLanguage || '').split(',')[0].trim().toLowerCase().split('-')[0];
   return (want && voices.find((x) => x.language.toLowerCase().startsWith(want))?.language) || '';
 }
+
+/** A voice an agent speaks with, and which agents. */
+export interface VoiceUse {
+  provider: string;
+  model: string;
+  voice: string;
+  agents: string[];
+}
+
+/**
+ * The voices the agents speak with (each agent's speaking rules, else the
+ * account's), once each (classic drawAgentVoices).
+ */
+export function voicesInUse(base: any, cfg: any): VoiceUse[] {
+  const agents: any[] = cfg?.agents?.length ? cfg.agents : base?.agents?.length ? base.agents : [{ name: 'VESPER' }];
+  const account: any[] = base?.task_routes?.tts?.length ? base.task_routes.tts : cfg?.tts?.provider ? [cfg.tts, ...(cfg.tts.fallbacks || [])] : [];
+  const seen = new Map<string, VoiceUse>();
+  for (const a of agents)
+    for (const r of a.routes?.tts?.length ? a.routes.tts : account) {
+      if (!r?.voice) continue;
+      const k = `${r.provider}|${r.model}|${r.voice}`;
+      if (!seen.has(k)) seen.set(k, { provider: r.provider, model: r.model, voice: r.voice, agents: [] });
+      const v = seen.get(k)!;
+      const who = a.name || a.id || 'VESPER';
+      if (!v.agents.includes(who)) v.agents.push(who);
+    }
+  return [...seen.values()];
+}
+
+/** The phrases a voice says besides the account's (`voice_info`). */
+export type PhraseKind = 'fillers' | 'repairs' | 'nudges';
+
+/** A voice's own `kind` phrases, in `cfg` (made when missing, so they can be changed). */
+export function ownPhrases(cfg: any, provider: string, voice: string, kind: PhraseKind): string[] {
+  cfg.voice_info ??= {};
+  const info = (cfg.voice_info[`${provider}|${voice}`] ??= { name: voice });
+  return (info[kind] ??= []);
+}

@@ -13,6 +13,7 @@ import { draft, useSettings } from '../draft';
 import { modelName, providerOf, secretTitle } from '../models';
 import { rememberVoice, voiceName } from '../providers';
 import { VoicePicker } from '../VoicePicker';
+import { AgentVoices } from './AgentVoices';
 import { CardHeader, Disclosure, Labelled, NumberSetting, ResetButton, SectionHead, StringList } from '../parts';
 import type { SectionProps } from '../SettingsPage';
 
@@ -37,6 +38,7 @@ export default function VoicesSection({ parts }: SectionProps) {
         <div ref={agentRef} className="scroll-mt-20">
           <AgentVoice />
         </div>
+        <AgentVoices />
       </div>
     </>
   );
