@@ -1,10 +1,11 @@
-import { Brain, Cpu, FlowArrow, Gauge, Info, Phone, Robot, Scroll, UserSound, Wrench } from '@phosphor-icons/react';
+import { Brain, Cpu, FlowArrow, Gauge, Info, Phone, Robot, Scroll, UserSound, UsersThree, Wrench } from '@phosphor-icons/react';
 import { useEffect, type ReactNode } from 'react';
 import { Button, Select, cn } from '../../components/ui';
 import { navigate } from '../../lib/router';
 import { changedSections, draft, useSettings } from './draft';
 import { Waiting } from './parts';
 import AboutSection from './sections/About';
+import AgentsSection from './sections/agents/AgentsSection';
 import InteropSection from './sections/Interop';
 import FlowsSection from './sections/Flows';
 import LearningSection from './sections/Learning';
@@ -22,6 +23,7 @@ export interface SectionProps {
 
 const SECTIONS: { id: string; title: string; icon: ReactNode; about: string; Component: (p: SectionProps) => ReactNode }[] = [
   { id: 'voices', title: 'Voices', icon: <UserSound size={16} />, about: 'Your voice, VESPER’s voice, fillers', Component: VoicesSection },
+  { id: 'agents', title: 'Agents', icon: <UsersThree size={16} />, about: 'Each agent’s prompt, voice, models, flow and tools', Component: AgentsSection },
   { id: 'models', title: 'Models & secrets', icon: <Cpu size={16} />, about: 'Which model does each task', Component: ModelsSection },
   { id: 'prompts', title: 'Prompts', icon: <Scroll size={16} />, about: 'System prompt and variables', Component: PromptsSection },
   { id: 'tools', title: 'Tools', icon: <Wrench size={16} />, about: 'HTTP tools and agents to ask', Component: ToolsSection },
@@ -49,6 +51,7 @@ const CHANGE_WORDS: Record<string, string> = {
   insight: 'Learning',
   interop: 'Agent access',
   telephony: 'Phone',
+  agents: 'Agents',
   provider_edits: 'Secrets',
 };
 
