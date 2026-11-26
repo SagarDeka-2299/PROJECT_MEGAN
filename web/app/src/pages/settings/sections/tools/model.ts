@@ -162,7 +162,7 @@ export function toolErrors(t: any, all: any[], i: number): Record<string, string
   const e: Record<string, string> = {};
   const kind = toolKind(t);
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(t.name || '')) e.name = 'A name is 1 to 64 letters, digits, _ or -';
-  else if (all.findIndex((o) => o.name === t.name) !== i) e.name = 'Another tool has this name';
+  else if (all.some((o, j) => j !== i && o.name === t.name)) e.name = 'Another tool has this name';
   if (!(t.description || '').trim()) e.description = 'Say when to use it: the LLM chooses by this';
   if (kind === 'http' && !/^https?:\/\/[^\s/]+/.test(t.url || '')) e.url = 'A URL starting with https:// (public internet addresses only)';
   if (kind === 'code' && !isLegacy(t) && !(t.body || '').includes('result')) e.body = 'The body must set result (what goes back)';
@@ -176,7 +176,7 @@ export function toolErrors(t: any, all: any[], i: number): Record<string, string
 export function serverErrors(s: any, all: any[], i: number): Record<string, string> {
   const e: Record<string, string> = {};
   if (!/^[A-Za-z0-9_-]{1,40}$/.test(s.name || '')) e.name = 'A name is 1 to 40 letters, digits, _ or -';
-  else if (all.findIndex((o) => o.name === s.name) !== i) e.name = 'Another server has this name';
+  else if (all.some((o, j) => j !== i && o.name === s.name)) e.name = 'Another server has this name';
   const url = (s.url || '').trim();
   const command = (s.command || '').trim();
   if (url && command) e.where = 'A URL (remote) or a command (local), not both';
