@@ -6,6 +6,7 @@
 
 import { useEffect, useState } from 'react';
 import { connection } from '../../lib/connection';
+import { draft } from './draft';
 import { MODEL_BUILT_IN, modelsOf, providerOf, type ModelKind } from './models';
 
 /** A model on a provider's own list. */
@@ -95,6 +96,24 @@ export function providerOp(action: string, args: Record<string, unknown>, onStep
       resolve({ ok: false, error: 'Not connected to vesperd' });
     }
   });
+}
+
+// ── Saving a provider ──
+
+/**
+ * Save an edit to provider `name` at once, outside the save bar (a model or
+ * key added or removed, its connection), with any secret typed for it; `also`:
+ * other sections saved with it. False when not connected.
+ */
+export function saveProvider(name: string, edit: Record<string, unknown>, also: Record<string, unknown> = {}): boolean {
+  const typed = draft.get().cfg?.provider_edits?.[name];
+  if (!draft.saveNow({ ...also, provider_edits: { [name]: { ...typed, ...edit } } })) return false;
+  if (typed)
+    draft.edit((c) => {
+      delete c.provider_edits?.[name];
+      if (c.provider_edits && !Object.keys(c.provider_edits).length) delete c.provider_edits;
+    });
+  return true;
 }
 
 // ── A provider's lists, fetched once and kept ──

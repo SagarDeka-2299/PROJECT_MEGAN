@@ -10,7 +10,9 @@ import { navigate } from '../../../lib/router';
 import { RATE, base64I16, decodeFile, peaks, wavBlob } from '../audio';
 import { hearVoice, useHearing } from '../checks';
 import { draft, useSettings } from '../draft';
-import { modelName, secretTitle } from '../models';
+import { modelName, providerOf, secretTitle } from '../models';
+import { rememberVoice, voiceName } from '../providers';
+import { VoicePicker } from '../VoicePicker';
 import { CardHeader, Disclosure, Labelled, NumberSetting, ResetButton, SectionHead, StringList } from '../parts';
 import type { SectionProps } from '../SettingsPage';
 
@@ -393,6 +395,9 @@ function AgentVoice() {
   const tts = cfg.tts;
   const hearing = useHearing();
   const [error, setError] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  const listed = !!providerOf(base, tts.provider)?.has_voices;
+  const named = voiceName(cfg, tts.provider, tts.voice);
   const fish = tts.provider === 'fish';
   const key = `${tts.provider}|${tts.model}|${tts.voice}`;
   const hear = async () => {
@@ -415,13 +420,40 @@ function AgentVoice() {
       />
       <CardBody className="grid gap-4">
         <div className="grid gap-4 sm:grid-cols-[1fr_auto] sm:items-end">
-          <Field label={<Labelled text="Voice" path="tts.voice" />} hint={fish ? 'A Fish Audio voice ID (from fish.audio).' : 'The voice’s name or ID on this provider.'} error={!tts.voice.trim() ? 'A voice is needed' : undefined}>
-            {(p) => <Input {...p} spellCheck={false} className="font-mono text-[13px]" value={tts.voice} onChange={(e) => draft.setAt('tts.voice', e.target.value)} />}
+          <Field
+            label={<Labelled text="Voice" path="tts.voice" />}
+            hint={named !== tts.voice ? `${named} · from ${secretTitle(tts.provider)}’s list.` : fish ? 'A Fish Audio voice ID (from fish.audio).' : listed ? `Choose one from ${secretTitle(tts.provider)}’s list, or type its ID.` : 'The voice’s name or ID on this provider.'}
+            error={!tts.voice.trim() ? 'A voice is needed' : undefined}
+          >
+            {(p) => (
+              <div className="flex gap-1.5">
+                <Input {...p} spellCheck={false} className="font-mono text-[13px]" value={tts.voice} onChange={(e) => draft.setAt('tts.voice', e.target.value)} />
+                {listed && (
+                  <Button icon={<UserSound size={14} />} onClick={() => setPicking(true)}>
+                    Choose
+                  </Button>
+                )}
+              </div>
+            )}
           </Field>
           <Button icon={hearing === key ? undefined : <Play size={14} weight="fill" />} loading={hearing === key} onClick={hear} disabled={!tts.voice.trim()} className="sm:mb-[22px]">
             Play a sample
           </Button>
         </div>
+        {picking && (
+          <VoicePicker
+            provider={tts.provider}
+            model={tts.model}
+            current={tts.voice}
+            onClose={() => setPicking(false)}
+            onPick={(v, info) =>
+              draft.edit((c) => {
+                c.tts.voice = v;
+                if (info) rememberVoice(c, tts.provider, info);
+              })
+            }
+          />
+        )}
         {error && (
           <p className="-mt-2 text-xs text-error" role="alert">
             {error}

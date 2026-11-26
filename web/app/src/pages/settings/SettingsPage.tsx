@@ -50,6 +50,7 @@ const CHANGE_WORDS: Record<string, string> = {
   interop: 'Agent access',
   telephony: 'Phone',
   provider_edits: 'Secrets',
+  voice_info: 'Voices',
 };
 
 /** Settings: a rail of sections (a select on a phone), the section, and a save bar for unsaved changes. */
