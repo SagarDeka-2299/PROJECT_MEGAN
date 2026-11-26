@@ -10,6 +10,8 @@ import { reducedMotion } from '../../features/timeline/theme';
 import { agentChoices, pickAgent, usePickedAgent } from './agents';
 import { flowChoices, pickFlow, usePickedFlow } from './flows';
 import { liveStore } from './liveStore';
+import { camera, flowUsesCamera } from '../../features/media/camera';
+import { CameraToggle } from './CameraToggle';
 
 export const PHASES: Record<string, string> = { listening: 'Listening', hearing_user: 'Hearing the caller', thinking: 'Thinking', speaking: 'Speaking', interrupted: 'Interrupted' };
 
@@ -150,6 +152,11 @@ export function CallBar({ hadCall }: { hadCall: boolean }) {
   // Several calls may run at once: watching another's does not stop this browser starting its own.
   const canStart = control && status === 'connected' && !own && !busy;
   const transport = own || busy ? call.transport : null;
+  const looks = flowUsesCamera(choices.find((c) => c.name === flow)?.def);
+  // The camera is for this browser's own call only: it stops when that ends.
+  useEffect(() => {
+    if (!own && !busy) camera.close();
+  }, [own, busy]);
   const counters = snapshot?.counters;
   const notice = snapshot?.notice && (snapshot.t_ms ?? 0) - snapshot.notice.t_ms < 8000 ? snapshot.notice : null;
 
@@ -228,12 +235,17 @@ export function CallBar({ hadCall }: { hadCall: boolean }) {
             Interrupt
           </Button>
         )}
+        {control && (own || busy) && <CameraToggle wanted={looks} />}
         {control && (own || busy) ? (
           <Button variant="danger" icon={<PhoneDisconnect size={16} weight="fill" />} onClick={() => (busy ? browserCall.end() : connection.send({ op: 'end_call' }))} loading={call.stage === 'ending'}>
             End call
           </Button>
         ) : (
-          <Button variant="primary" icon={<Phone size={16} weight="fill" />} disabled={!canStart} onClick={() => void browserCall.start(flow, webrtc && offered, agent)}>
+          <Button variant="primary" icon={<Phone size={16} weight="fill" />} disabled={!canStart} onClick={() => {
+              if (looks) void camera.open();
+              void browserCall.start(flow, webrtc && offered, agent);
+            }}
+          >
             Start call
           </Button>
         )}
