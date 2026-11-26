@@ -66,6 +66,7 @@ import {
   type ToolLike,
 } from './model';
 import { FlowEdge, FlowNode, JobNode, linkPreview } from './nodes';
+import { useStepModels } from './stepModel';
 
 export interface FlowEditorProps {
   def: FlowDef;
@@ -86,6 +87,8 @@ export interface FlowEditorProps {
   inUse: boolean;
   saved: boolean;
   onUse: () => void;
+  /** The settings (draft and saved): which models AI steps run on. */
+  settings?: { cfg?: any; base?: any } | null;
 }
 
 export default function FlowEditor(props: FlowEditorProps) {
@@ -100,7 +103,8 @@ const nodeTypes = { state: FlowNode, job: JobNode };
 const edgeTypes = { transition: FlowEdge };
 type Adding = { x: number; y: number; at: { x: number; y: number }; from?: string; hover?: boolean; above?: boolean };
 
-function Editor({ def, locked, tools, onChange, dirty, saving, onSave, onDiscard, onBack, onDuplicate, onRename, onDelete, inUse, saved, onUse }: FlowEditorProps) {
+function Editor({ def, locked, tools, onChange, dirty, saving, onSave, onDiscard, onBack, onDuplicate, onRename, onDelete, inUse, saved, onUse, settings }: FlowEditorProps) {
+  const models = useStepModels(settings);
   const api = useReactFlow();
   const zoom = useStore((st) => st.transform[2]);
   const stage = useRef<HTMLDivElement>(null);
@@ -290,7 +294,7 @@ function Editor({ def, locked, tools, onChange, dirty, saving, onSave, onDiscard
         const gather = flowUniqueName(FLOW_KINDS.gather.base, d);
         d.forks.push(flowBlank.fork(name, { position: at, gather }));
         d.gathers.push(flowBlank.gather(gather, { position: [at[0] + FLOW_FORK_GAP, at[1]] }));
-      } else d[FLOW_KINDS[kind].list].push((flowBlank as any)[kind](name, { position: at }));
+      } else (d[FLOW_KINDS[kind].list] ||= []).push((flowBlank as any)[kind](name, { position: at }));
       const waiting = kind === 'gather' && !from && d.forks.find((f: any) => !f.gather);
       if (from || waiting) flowJoin(from ? flowState(from, d) : waiting, name);
     });
@@ -325,7 +329,7 @@ function Editor({ def, locked, tools, onChange, dirty, saving, onSave, onDiscard
     setSelected(null);
     setPane((x) => (x === p ? null : p));
   };
-  const ctx: FormCtx = { def, locked, tools, change, select: (p) => (setSelected(p), setPane(null)), close: () => (setSelected(null), setPane(null)) };
+  const ctx: FormCtx = { def, locked, tools, change, models, pane: (p) => openPane(p), select: (p) => (setSelected(p), setPane(null)), close: () => (setSelected(null), setPane(null)) };
 
   let panel: ReactNode = null;
   if (pane === 'variables') panel = <VariablesPanel ctx={ctx} openSchemas={() => setPane('schemas')} />;
@@ -370,7 +374,7 @@ function Editor({ def, locked, tools, onChange, dirty, saving, onSave, onDiscard
   }
 
   const addFrom = adding?.from ? flowState(adding.from, def) : null;
-  const addKinds: (Kind | 'job')[] = !addFrom ? ['node', 'branch', 'fork', 'gather', 'ai', ...(def.forks.length ? (['job'] as const) : [])] : flowKind(addFrom) === 'fork' ? ['job', ...(addFrom.gather ? [] : (['gather'] as const))] : ['node', 'branch', 'fork', 'gather', 'ai'];
+  const addKinds: (Kind | 'job')[] = !addFrom ? ['node', 'branch', 'fork', 'gather', 'ai', 'func', ...(def.forks.length ? (['job'] as const) : [])] : flowKind(addFrom) === 'fork' ? ['job', ...(addFrom.gather ? [] : (['gather'] as const))] : ['node', 'branch', 'fork', 'gather', 'ai', 'func'];
   const box = stage.current?.getBoundingClientRect();
   const tall = addKinds.length * 58 + 14;
   const menu = adding && !locked && box && (

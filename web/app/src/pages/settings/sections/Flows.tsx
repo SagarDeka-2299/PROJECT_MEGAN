@@ -54,6 +54,7 @@ export default function FlowsSection({ parts }: SectionProps) {
           def={def}
           locked={locked}
           tools={tools}
+          settings={{ cfg, base }}
           dirty={dirty}
           saving={saving}
           inUse={pick === def.name}

@@ -9,7 +9,7 @@
 export type FlowDef = any;
 export type FlowElement = any;
 export type FlowVar = any;
-export type Kind = 'node' | 'branch' | 'fork' | 'gather' | 'ai';
+export type Kind = 'node' | 'branch' | 'fork' | 'gather' | 'ai' | 'func';
 
 /** The four steps every flow has. */
 export const FLOW_REQUIRED: Record<string, { title: string; color: string; icon: string; note: string }> = {
@@ -26,8 +26,27 @@ export const FLOW_KINDS: Record<Kind, { list: string; color: string; icon: strin
   fork: { list: 'forks', color: '#0891b2', icon: 'arrows-split', add: 'Parallel work', about: 'Runs tools and prompts at once, in silence', base: 'parallel_work' },
   gather: { list: 'gathers', color: '#0d9488', icon: 'arrows-merge', add: 'Combine', about: 'Paths meet here. Can fill in text or calculate', base: 'combine_results' },
   ai: { list: 'ais', color: '#65a30d', icon: 'brain', add: 'AI call', about: 'Asks the AI model and saves its answer', base: 'ai_call' },
+  func: { list: 'funcs', color: '#ea580c', icon: 'function', add: 'Function', about: 'Calls a tool, or fills in text or a number', base: 'function' },
 };
 export const FLOW_JOB = { color: '#c026d3', icon: 'gears', add: 'Job', about: 'One more thing parallel work runs at once' };
+/** What parallel work runs, each at the same time as the others: an AI call is drawn as the AI node is. */
+export const FLOW_JOBS = {
+  ai: { color: '#65a30d', icon: 'brain', add: 'LLM call', about: 'The LLM or System 1, alongside the other jobs' },
+  func: { color: '#ea580c', icon: 'function', add: 'Function', about: 'A tool or a calculation, alongside the other jobs' },
+};
+/** A job's kind: `ai`, `calc` or `tool` (older flows: a tool without a prompt is called directly). */
+export const flowJobKind = (w: any): 'ai' | 'calc' | 'tool' => w.kind || (w.tool && !(w.prompt || '').trim() ? 'tool' : 'ai');
+export const flowJobLook = (w: any) => (flowJobKind(w) === 'ai' ? FLOW_JOBS.ai : FLOW_JOBS.func);
+
+/** The call's media a prompt can name (vesper::media::NAMES): name, what it holds, the model input it needs. */
+export const FLOW_MEDIA: { name: string; about: string; input: string }[] = [
+  { name: 'mic_turn', about: 'Your voice in your latest turn', input: 'audio' },
+  { name: 'mic_10s', about: 'The last 10 seconds of your voice', input: 'audio' },
+  { name: 'camera_now', about: "The camera's latest picture", input: 'image' },
+  { name: 'camera_5s', about: 'One camera picture a second, from the last 5 seconds', input: 'image' },
+];
+/** The media names in `text` a model with these `inputs` can't take. */
+export const flowMediaOff = (text: string, inputs: Set<string> | null) => FLOW_MEDIA.filter((m) => inputs && !inputs.has(m.input) && new RegExp(`@${m.name}(?![A-Za-z0-9_])`).test(text || ''));
 
 export const FLOW_TYPES: Record<string, { label: string; color: string }> = {
   string: { label: 'Text', color: '#2563eb' },
@@ -50,10 +69,13 @@ export const flowBlankVar = (): FlowVar => ({ name: '', kind: 'string', descript
 export const flowBlank = {
   node: (name: string, more: object = {}) => ({ name, instruction: '', say: '', turn_budget: 0, collects: [], until: '', until_reads: [], confirm: false, confirm_say: '', uninterruptible: false, next: '', ...more }),
   branch: (name: string, more: object = {}) => ({ name, type: 'concrete', paths: [], else: '', reads: [], ...more }),
-  job: () => ({ writes: '', tool: '', args: '', prompt: '' }),
+  job: (kind: 'ai' | 'calc' | 'tool' = 'ai') => ({ kind, writes: '', tool: '', args: '', prompt: '', calc: '', engine: '', state: '', questions: [] as any[], structured: false, schema: '', on_fail: '', off_topic: '', ignore_off_topic: false }),
   fork: (name: string, more: object = {}) => ({ name, say: '', work: [flowBlank.job()], gather: '', ...more }),
   gather: (name: string, more: object = {}) => ({ name, template: '', calc: '', writes: '', timeout_ms: 0, next: '', ...more }),
-  ai: (name: string, more: object = {}) => ({ name, prompt: '', tool: '', writes: '', timeout_ms: 0, next: '', on_error: '', ...more }),
+  ai: (name: string, more: object = {}) => ({ name, engine: '', prompt: '', state: '', questions: [] as any[], tool: '', writes: '', timeout_ms: 0, next: '', on_error: '', ...more }),
+  func: (name: string, more: object = {}) => ({ name, mode: 'text', tool: '', args: '', arguments: [] as any[], template: '', calc: '', writes: '', timeout_ms: 0, next: '', ...more }),
+  /** A System 1 question of this kind (two blank options, none for find in picture). */
+  question: (kind = 'choice') => ({ kind, question: '', options: kind === 'box' ? [] : [{ name: '', means: '' }, { name: '', means: '' }], writes: '' }),
 };
 
 /** A new flow: the four required steps, the greeting leading to the goal. */
@@ -64,6 +86,7 @@ export const flowSeed = (): FlowDef => ({
   forks: [],
   gathers: [],
   ais: [],
+  funcs: [],
   schemas: [],
   nodes: [
     flowBlank.node('acknowledge', { instruction: 'Greet the caller warmly and find out what they need.', until: 'The caller has what they came for', next: 'on_success' }),
@@ -77,13 +100,13 @@ export const clone = <T>(o: T): T => JSON.parse(JSON.stringify(o));
 
 /** Fill in lists an older or hand-written flow may lack. */
 export function flowNormal(def: FlowDef): FlowDef {
-  for (const k of ['nodes', 'branches', 'forks', 'gathers', 'ais', 'variables', 'schemas']) if (!Array.isArray(def[k])) def[k] = [];
+  for (const k of ['nodes', 'branches', 'forks', 'gathers', 'ais', 'funcs', 'variables', 'schemas']) if (!Array.isArray(def[k])) def[k] = [];
   if (typeof def.call_turn_budget !== 'number') def.call_turn_budget = 0;
   return def;
 }
 
-export const flowKind = (s: FlowElement): Kind => ('paths' in s ? 'branch' : 'work' in s ? 'fork' : 'calc' in s ? 'gather' : 'on_error' in s ? 'ai' : 'node');
-export const flowAll = (def: FlowDef): FlowElement[] => [...(def.nodes || []), ...(def.branches || []), ...(def.forks || []), ...(def.gathers || []), ...(def.ais || [])];
+export const flowKind = (s: FlowElement): Kind => ('mode' in s ? 'func' : 'paths' in s ? 'branch' : 'work' in s ? 'fork' : 'calc' in s ? 'gather' : 'on_error' in s ? 'ai' : 'node');
+export const flowAll = (def: FlowDef): FlowElement[] => [...(def.nodes || []), ...(def.branches || []), ...(def.forks || []), ...(def.gathers || []), ...(def.ais || []), ...(def.funcs || [])];
 export const flowState = (name: string, def: FlowDef): FlowElement | undefined => flowAll(def).find((s) => s.name === name);
 export const flowOutside = (name: string) => name === 'off_topic' || FLOW_ENDS.includes(name);
 export const flowTitle = (name: string) => FLOW_REQUIRED[name]?.title || name.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()) || 'Untitled';
@@ -95,7 +118,9 @@ export const flowUniqueName = (base: string, def: FlowDef) => {
   while (flowState(n, def)) n = `${base}_${i++}`;
   return n;
 };
-export const flowMentions = (text: string | undefined) => [...(text || '').matchAll(/@([A-Za-z0-9_]+)/g)].map((m) => m[1]).filter((n) => n !== 'turns_left' && n !== 'current_state');
+/** The variables a text names (not `@turns_left`, `@current_state` or the call's media). */
+export const flowMentions = (text: string | undefined) =>
+  [...(text || '').matchAll(/@([A-Za-z0-9_]+)/g)].map((m) => m[1]).filter((n) => n !== 'turns_left' && n !== 'current_state' && !FLOW_MEDIA.some((m) => m.name === n));
 
 export interface Out {
   key: string;
@@ -124,7 +149,7 @@ export function flowOuts(s: FlowElement): Out[] {
   }
   if (kind === 'fork') return s.gather ? [{ key: 'gather', to: s.gather, when: 'Add a job first' }] : [];
   if (kind === 'gather') return s.next ? [{ key: 'next', to: s.next, when: 'Followed straight away, once it has combined' }] : [];
-  return [s.next && { key: 'next', to: s.next, when: 'Followed when the AI model has answered' }, s.on_error && { key: 'error', to: s.on_error, when: 'Followed if the AI call fails or takes too long' }].filter(Boolean) as Out[];
+  return s.next ? [{ key: 'next', to: s.next, when: kind === 'func' ? 'Followed once the function is done' : 'Followed when the AI model has answered' }] : [];
 }
 
 // ── Jobs: drawn between parallel work and its Combine, one node each ──
@@ -141,13 +166,17 @@ export const flowPicked = (id: string): Picked => {
   return job == null ? { node } : { node, job: +job };
 };
 export const flowPickedId = (sel: Picked | null) => (sel ? (sel.job == null ? sel.node : flowJobId(sel.node, sel.job)) : null);
-export const flowJobTitle = (w: any, i: number) => (w.writes ? flowTitle(w.writes) : `Job ${i + 1}`);
+export const flowJobTitle = (w: any, i: number) => (w.writes ? flowTitle(w.writes) : w.questions?.[0]?.writes ? flowTitle(w.questions[0].writes) : `${flowJobLook(w).add} ${i + 1}`);
 export const flowLinkColor = (id: string, def: FlowDef) => {
   const s = flowState(id, def);
-  return s ? flowColor(s) : FLOW_JOB.color;
+  if (s) return flowColor(s);
+  const { node, job } = flowPicked(id);
+  const w = flowState(node, def)?.work?.[job ?? -1];
+  return w ? flowJobLook(w).color : FLOW_JOB.color;
 };
-/** A link's colours, end to end: a failure line is red all the way. */
-export const flowLinkEnds = (l: { key: string; from: string; to: string }, def: FlowDef) => (l.key === 'error' ? { from: '#e11d48', to: '#e11d48' } : { from: flowLinkColor(l.from, def), to: flowLinkColor(l.to, def) });
+/** A link's colours, end to end: a failure line is red all the way, an off-topic one orange. */
+export const flowLinkEnds = (l: { key: string; from: string; to: string }, def: FlowDef) =>
+  l.key === 'error' || l.key === 'fail' ? { from: '#e11d48', to: '#e11d48' } : l.key === 'offtopic' ? { from: '#e07b0a', to: '#e07b0a' } : { from: flowLinkColor(l.from, def), to: flowLinkColor(l.to, def) };
 export interface XY {
   x: number;
   y: number;
@@ -191,28 +220,24 @@ export const flowLinked = (from: string, to: string, def: FlowDef) => {
 /** Has a + to add what comes next (or drag a link from). */
 export const flowEar = (s: FlowElement) => {
   const k = flowKind(s);
-  return k === 'node' ? !flowOutside(s.name) : k === 'branch' || k === 'fork' || !s.next || (k === 'ai' && !s.on_error);
+  return k === 'node' ? !flowOutside(s.name) : k === 'branch' || k === 'fork' || !s.next;
 };
 /** Still has a way out to fill in. */
 export const flowOpenEnd = (s: FlowElement) => {
   const k = flowKind(s);
-  return k === 'node' ? !s.next : k === 'branch' ? !s.paths.length || !s.else : k === 'fork' ? !s.gather : !s.next || (k === 'ai' && !s.on_error);
+  return k === 'node' ? !s.next : k === 'branch' ? !s.paths.length || !s.else : k === 'fork' ? !s.gather : !s.next;
 };
 /** Can be led to. */
 export const flowTakes = (s: FlowElement) => s.name !== 'acknowledge' && s.name !== 'off_topic';
 export const flowCanLink = (s: FlowElement, t: FlowElement, def: FlowDef) =>
   s.name !== t.name && flowEar(s) && !flowLinked(s.name, t.name, def) && flowTakes(t) && (flowKind(s) === 'fork' ? flowKind(t) === 'gather' && !s.gather : flowHasRoom(t, def));
 
-/** A way out from `s` to `target`: a step has one, an AI call two; a branch takes a path, then its otherwise, then more paths. */
+/** A way out from `s` to `target`: most have one; a branch takes a path, then its otherwise, then more paths. */
 export function flowJoin(s: FlowElement, target: string) {
   const kind = flowKind(s);
-  if (kind === 'node') s.next = target;
-  else if (kind === 'fork') s.gather = target;
-  else if (kind === 'gather') s.next = target;
-  else if (kind === 'ai') {
-    if (!s.next) s.next = target;
-    else s.on_error = target;
-  } else if (kind === 'branch') {
+  if (kind === 'fork') s.gather = target;
+  else if (kind !== 'branch') s.next = target;
+  else {
     if (s.paths.length && !s.else) s.else = target;
     else s.paths.push({ if: '', to: target });
   }
@@ -236,15 +261,12 @@ export function flowRename(d: FlowDef, was: string, to: string) {
   d.gathers.forEach((g: any) => {
     if (g.next === was) g.next = to;
   });
-  d.ais.forEach((a: any) => {
-    if (a.next === was) a.next = to;
-    if (a.on_error === was) a.on_error = to;
-  });
+  for (const x of flowAll(d)) for (const k of ['next', 'on_error', 'on_fail', 'off_topic_to']) if (x[k] === was) x[k] = to;
 }
 
 /** Remove elements and every way into them. */
 export function flowRemove(d: FlowDef, gone: Set<string>) {
-  for (const k of Object.values(FLOW_KINDS)) d[k.list] = d[k.list].filter((x: any) => !gone.has(x.name));
+  for (const k of Object.values(FLOW_KINDS)) d[k.list] = (d[k.list] || []).filter((x: any) => !gone.has(x.name));
   d.nodes.forEach((n: any) => {
     if (gone.has(n.next)) n.next = '';
   });
@@ -258,10 +280,7 @@ export function flowRemove(d: FlowDef, gone: Set<string>) {
   d.gathers.forEach((g: any) => {
     if (gone.has(g.next)) g.next = '';
   });
-  d.ais.forEach((a: any) => {
-    if (gone.has(a.next)) a.next = '';
-    if (gone.has(a.on_error)) a.on_error = '';
-  });
+  for (const x of flowAll(d)) for (const k of ['next', 'on_error', 'on_fail', 'off_topic_to']) if (gone.has(x[k])) x[k] = '';
 }
 
 /** A variable renamed everywhere it is read or written. */
@@ -283,28 +302,39 @@ export function flowRenameVar(d: FlowDef, was: string, to: string) {
         p.if = text(p.if);
       });
   });
+  // Work of every kind: what it writes, and every text it fills in.
+  const work = (w: any) => {
+    if (w.writes === was) w.writes = to;
+    for (const k of ['args', 'prompt', 'state', 'template', 'calc', 'off_topic']) if (typeof w[k] === 'string') w[k] = text(w[k]);
+    (w.arguments || []).forEach((a: any) => {
+      a.expr = text(a.expr);
+    });
+    (w.questions || []).forEach((q: any) => {
+      for (const k of ['writes', 'sure_writes', 'any_writes']) if (q[k] === was) q[k] = to;
+      q.question = text(q.question);
+      (q.options || []).forEach((o: any) => {
+        for (const k of ['each', 'means', 'not', 'examples']) if (typeof o[k] === 'string') o[k] = text(o[k]);
+      });
+    });
+  };
   d.forks.forEach((f: any) => {
     f.say = text(f.say);
-    f.work.forEach((w: any) => {
-      if (w.writes === was) w.writes = to;
-      w.args = text(w.args);
-      w.prompt = text(w.prompt);
-    });
+    f.work.forEach(work);
   });
-  d.gathers.forEach((g: any) => {
-    if (g.writes === was) g.writes = to;
-    g.template = text(g.template);
-    g.calc = text(g.calc);
-  });
-  d.ais.forEach((a: any) => {
-    if (a.writes === was) a.writes = to;
-    a.prompt = text(a.prompt);
+  d.gathers.forEach(work);
+  d.ais.forEach(work);
+  (d.funcs || []).forEach(work);
+  d.nodes.forEach((n: any) => {
+    if (n.off_topic) n.off_topic = text(n.off_topic);
   });
 }
 
+/** Every variable a piece of work writes (an AI call's questions each write their own). */
+export const flowWrites = (w: any): string[] => [w.writes, ...(w.questions || []).flatMap((q: any) => [q.writes, q.sure_writes, q.any_writes])].filter(Boolean);
+
 /** Variables written by work (parallel jobs, a Combine, an AI call), not asked of the caller. */
 export const flowComputed = (def: FlowDef, name: string) =>
-  def.forks.some((f: any) => f.work.some((w: any) => w.writes === name)) || def.gathers.some((g: any) => g.writes === name) || def.ais.some((a: any) => a.writes === name);
+  [...def.forks.flatMap((f: any) => f.work), ...def.gathers, ...def.ais, ...(def.funcs || [])].some((w: any) => flowWrites(w).includes(name));
 
 export interface Link extends Out {
   from: string;
@@ -323,6 +353,13 @@ export function flowLinks(def: FlowDef): Link[] {
       return [{ key: `job${i}`, from: s.name, to: id, when: 'Followed as soon as the parallel work starts, with the other jobs' }, ...out.map((o) => ({ ...o, from: id, when: 'Followed when this job finishes. The Combine waits for every job' }))];
     });
   });
+  // A handler of its own (not a default) is wired: off topic to its Function step, failure to its step.
+  for (const s of flowAll(def)) {
+    const fail = flowFailField(s, def);
+    const to = fail && s[fail];
+    if (flowKind(s) === 'node' && s.off_topic_to && flowState(s.off_topic_to, def)) all.push({ key: 'offtopic', from: s.name, to: s.off_topic_to, when: 'Runs when the caller goes off topic, then comes back' });
+    if (to && to !== 'on_failure' && flowState(to, def)) all.push({ key: 'fail', from: s.name, to, when: 'Followed if it fails' });
+  }
   return all.map((l, i) => ({ ...l, bend: all.some((o) => o.from === l.to && o.to === l.from) ? 44 : all.slice(0, i).filter((o) => o.from === l.from && o.to === l.to).length * 44 }));
 }
 
@@ -589,10 +626,112 @@ export interface Problem {
   schemas?: boolean;
 }
 
-/** The HTTP tools a flow may use (only enabled ones count). */
+/** The HTTP tools a flow may use (only enabled ones count); `parameters` is the tool's JSON Schema. */
 export interface ToolLike {
   name: string;
   enabled: boolean;
+  description?: string;
+  parameters?: string;
+}
+
+// ── Handlers: off topic and failure ──
+
+/** How a step handles off topic: the flow's default, its own instruction, or a Function step (`fn:<name>`). */
+export const flowOffTopic = (x: FlowElement) => (x.off_topic_to ? `fn:${x.off_topic_to}` : (x.off_topic || '').trim() ? 'own' : 'default');
+/** Set how a step handles off topic (see `flowOffTopic`). */
+export function flowSetOffTopic(x: FlowElement, v: string) {
+  x.ignore_off_topic = false;
+  x.off_topic_to = v.startsWith('fn:') ? v.slice(3) : '';
+  if (v !== 'own') x.off_topic = '';
+  else if (!(x.off_topic || '').trim()) x.off_topic = 'Answer in a few words, then come back to this step.';
+}
+/** Where an element keeps its fail handler, if it can fail. A Combine can, once work leads to it. */
+export const flowFailField = (s: FlowElement, def: FlowDef): string | null => {
+  const k = flowKind(s);
+  return k === 'ai' ? 'on_error' : k === 'node' && !flowOutside(s.name) ? 'on_fail' : k === 'gather' && (def.forks || []).some((f: any) => f.gather === s.name) ? 'on_fail' : null;
+};
+
+// ── Tool arguments ──
+
+/** How each kind of argument is given. */
+export const FLOW_ARG_KINDS: Record<string, { label: string; color: string; help: string }> = {
+  string: { label: 'Text', color: '#2563eb', help: 'Text, with @variables.' },
+  number: { label: 'Number', color: '#d97706', help: 'A calculation: number variables, numbers, + - * / and brackets.' },
+  integer: { label: 'Whole number', color: '#d97706', help: 'A calculation that comes out whole.' },
+  boolean: { label: 'Yes or no', color: '#0d9488', help: 'A condition: && || ! == != > >= < <=.' },
+  choice: { label: 'One of', color: '#0d9488', help: 'One of its values, or a choice variable that only takes them.' },
+  json: { label: 'JSON', color: '#db2777', help: 'JSON, with @variables.' },
+};
+export interface ToolArg {
+  name: string;
+  kind: string;
+  expr: string;
+  choices: string[];
+  required: boolean;
+  about: string;
+}
+/** A tool's arguments as the flow stores them: from its schema, with the values already given. */
+export function flowToolArgs(tools: ToolLike[], toolName: string, given: any[] = []): ToolArg[] {
+  const tool = tools.find((t) => t.name === toolName);
+  let schema: any = {};
+  try {
+    schema = JSON.parse(tool?.parameters || '{}') || {};
+  } catch {
+    /* not JSON: no arguments */
+  }
+  const required: string[] = schema.required || [];
+  return Object.entries<any>(schema.properties || {}).map(([name, p]) => {
+    const kind = p?.enum ? 'choice' : ['string', 'number', 'integer', 'boolean'].includes(p?.type) ? p.type : 'json';
+    const was = given.find((a) => a.name === name && a.kind === kind);
+    return { name, kind, expr: was?.expr || '', choices: p?.enum ? p.enum.map(String) : [], required: required.includes(name), about: p?.description || '' };
+  });
+}
+/** The stored form of `flowToolArgs` (no `about`). */
+export const flowArgsStored = (args: ToolArg[]) => args.map(({ about: _about, ...a }) => a);
+/** The tool's arguments changed since they were filled in. */
+export const flowArgsStale = (tools: ToolLike[], x: FlowElement) => {
+  const fresh = flowToolArgs(tools, x.tool, x.arguments || []);
+  const had = x.arguments || [];
+  return fresh.length !== had.length || fresh.some((a, i) => a.kind !== had[i]?.kind || a.name !== had[i]?.name);
+};
+
+/** What a Function step does. */
+export const FLOW_FUNC_MODES: Record<string, { label: string; about: string }> = {
+  tool: { label: 'Call a tool', about: 'Runs one of your tools with the arguments you give' },
+  text: { label: 'Fill in text', about: 'Text with @variables filled in, no AI' },
+  calc: { label: 'Calculate', about: 'A number from number variables: + - * / and brackets' },
+};
+
+// ── System 1 questions ──
+
+/** The kinds of question System 1 answers (OpenRouter's Decisions types), and where each answer goes. */
+export const FLOW_ASKS: Record<string, { label: string; about: string; saves: string; kinds: string[]; make: (q: any) => object; sure?: string }> = {
+  yes_no: { label: 'Yes or no', about: 'Does something hold? It gives the probability of yes.', saves: 'yes or no', kinds: ['label', 'string'], make: () => ({ kind: 'label', labels: ['yes', 'no'] }), sure: 'Also save the probability of yes' },
+  choice: { label: 'Choice', about: 'Which one of your options? It gives a probability for each.', saves: 'the chosen option’s name', kinds: ['label', 'string'], make: (q) => ({ kind: 'label', labels: q.options.map((o: any) => o.name).filter(Boolean) }), sure: 'Also save its confidence' },
+  many: { label: 'Several can be true', about: 'Which of your options hold? Each is its own yes or no, so several (or none) may.', saves: 'the list of options that hold', kinds: ['list'], make: () => ({ kind: 'list', item: 'string' }) },
+  score: { label: 'Score', about: 'Where on your ordered scale? Up to 10 levels.', saves: 'the level’s number, from 1', kinds: ['number'], make: () => ({ kind: 'number' }), sure: 'Also save its confidence' },
+  box: { label: 'Find in picture', about: 'Where is a thing in a picture? It gives the box around it.', saves: 'where it is: top, bottom, left and right, from 0 to 1', kinds: ['string', 'custom', 'map'], make: () => ({ kind: 'string' }), sure: 'Also save its confidence' },
+};
+const flowUses = (t: string | undefined) => new Set((t || '').match(/@(item|index)(?![A-Za-z0-9_])/g)?.map((m) => m.slice(1)) || []);
+/**
+ * Options made from a list during the call, one per item: what is wrong with
+ * them, or null. The name and meaning use @item and @index (each one, and
+ * both between them), as System 1 is best told what each candidate is.
+ */
+export function flowEachProblem(o: any): string | null {
+  const n = flowUses(o.name);
+  const m = flowUses(o.means);
+  return !o.each || o.each === '@' ? 'Choose a list' : !n.size ? 'The name must use @item or @index' : !m.size ? 'The meaning must use @item or @index' : new Set([...n, ...m]).size < 2 ? 'Use both @item and @index at least once, between the name and the meaning' : null;
+}
+/** A list option's text for one item (`@item`, `@item.field`, `@index`), as a preview. */
+export function flowEachName(t: string, item: unknown, index: number): string {
+  const pick = (path: string) => path.split('.').slice(1).reduce<any>((v, k) => (v && typeof v === 'object' ? v[k] : undefined), item);
+  return (t || '@index')
+    .replace(/@item((?:\.[A-Za-z_]\w*)*)/g, (_m, path: string) => {
+      const v = path ? pick(`x${path}`) : item;
+      return typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v ?? '');
+    })
+    .replace(/@index(?![A-Za-z0-9_])/g, String(index));
 }
 
 /** What keeps the flow from running: the server's own checks, shown where they can be fixed. */
@@ -604,10 +743,15 @@ export function flowProblems(def: FlowDef, tools: ToolLike[] = []): Problem[] {
   const names = new Set(all.map((s) => s.name));
   const written = new Set<string>();
   const title = flowTitle;
-  const known = (name: string, s: FlowElement, what: string) => {
+  const known = (name: string, s: { name: string }, what: string) => {
     if (!vars.has(name)) out.push({ text: `${title(s.name)} ${what} the unknown variable ${name || '(none)'}`, node: s.name });
   };
   const enabled = (name: string) => tools.some((t) => t.enabled && t.name === name);
+  const write = (v: string, node: string) => {
+    known(v, { name: node }, 'writes');
+    if (written.has(v)) out.push({ text: `Two jobs write ${v}`, node });
+    written.add(v);
+  };
   for (const req of Object.keys(FLOW_REQUIRED)) if (!def.nodes.some((n: any) => n.name === req)) out.push({ text: `The ${FLOW_REQUIRED[req].title} step is missing` });
   def.variables.forEach((v: FlowVar, i: number) => {
     if (!/^[A-Za-z0-9_]{1,50}$/.test(v.name)) out.push({ text: `Variable ${i + 1} needs a name`, variables: true });
@@ -647,20 +791,101 @@ export function flowProblems(def: FlowDef, tools: ToolLike[] = []): Problem[] {
     if (!to) out.push({ text: `${title(s.name)}: ${what}`, node: s.name });
     else if (!names.has(to)) out.push({ text: `${title(s.name)} leads to a step that's gone`, node: s.name });
   };
+
+  // A tool's arguments: required ones filled, each a value of its type, and up to date with the tool.
+  const argProblems = (x: any, who: string, node: string) => {
+    const at = { name: node };
+    if (!(x.arguments || []).length && (x.args || '').trim()) return flowMentions(x.args).forEach((n) => known(n, at, 'reads'));
+    if (flowArgsStale(tools, x)) out.push({ text: `${who}: ${x.tool}'s arguments changed. Open it to fill them in again`, node });
+    for (const a of x.arguments || []) {
+      const which = `${who}, argument ${a.name}`;
+      if (!(a.expr || '').trim()) {
+        if (a.required) out.push({ text: `${which} is required`, node });
+        continue;
+      }
+      if (a.kind === 'number' || a.kind === 'integer' || a.kind === 'boolean') {
+        const e = flowExprError(def, a.expr, a.kind === 'boolean' ? 'cond' : 'calc');
+        if (e) out.push({ text: `${which}: ${e}`, node });
+      } else if (a.kind === 'choice') {
+        const v = a.expr.startsWith('@') && def.variables.find((y: FlowVar) => y.name === a.expr.slice(1));
+        const fits = a.expr.startsWith('@') ? !!v && v.kind === 'label' && v.labels.every((l: string) => a.choices.includes(l)) : a.choices.includes(a.expr);
+        if (!fits) out.push({ text: `${which} must be one of ${a.choices.join(', ')}`, node });
+      } else flowMentions(a.expr).forEach((n) => known(n, at, 'reads'));
+    }
+  };
+  const toolProblems = (x: any, who: string, node: string) => {
+    if (!x.tool) out.push({ text: `${who} needs a tool`, node });
+    else if (!enabled(x.tool)) out.push({ text: `${who} uses ${x.tool}, which isn't an enabled tool`, node });
+    if (x.tool) argProblems(x, who, node);
+  };
+  const calcProblems = (x: any, who: string, node: string) => {
+    if (!(x.calc || '').trim()) out.push({ text: `${who} needs a calculation`, node });
+    else {
+      const e = flowExprError(def, x.calc, 'calc');
+      if (e) out.push({ text: `${who}: ${e}`, node });
+    }
+    if (x.writes && def.variables.find((v: FlowVar) => v.name === x.writes)?.kind !== 'number') out.push({ text: `${who}: a calculation saves in a number variable`, node });
+    flowMentions(x.calc).forEach((n) => known(n, { name: node }, 'reads'));
+  };
+  // What an AI call needs, whether a step or a job: `who` names it, `node` is where it is fixed.
+  const aiProblems = (a: any, who: string, node: string, writes: (v: string) => void) => {
+    const at = { name: node };
+    if (a.engine === 'system1') {
+      if (!(a.state || '').trim()) out.push({ text: `${who}: say what System 1 looks at`, node });
+      if (!(a.questions || []).length) out.push({ text: `${who} needs a question`, node });
+      (a.questions || []).forEach((q: any, i: number) => {
+        const which = `${who}, question ${i + 1}`;
+        const opts: any[] = q.options || [];
+        const described = opts.filter((o) => (o.means || '').trim()).length;
+        if (!(q.question || '').trim()) out.push({ text: `${which} is empty`, node });
+        const listed = opts.filter((o) => o.each !== undefined);
+        const manual = opts.filter((o) => o.each === undefined);
+        const bad = listed.map(flowEachProblem).find(Boolean);
+        const choice = q.kind === 'choice' || q.kind === 'many';
+        if (bad) out.push({ text: `${which}: ${bad}`, node });
+        else if (choice && ((manual.length < 2 && !listed.length) || manual.some((o) => !/^[A-Za-z0-9_]{1,50}$/.test(o.name) || !(o.means || '').trim()))) out.push({ text: `${which}: each option needs a name (letters, digits, _) and what it means`, node });
+        else if (choice && new Set(manual.map((o) => o.name)).size !== manual.length) out.push({ text: `${which}: two options have the same name`, node });
+        if (q.kind === 'score' && (described < 2 || described !== opts.length)) out.push({ text: `${which}: describe two or more levels`, node });
+        writes(q.writes);
+        if (q.sure_writes) writes(q.sure_writes);
+        if (q.any_writes) writes(q.any_writes);
+        // A list's options read the list, and their own @item and @index.
+        const reads = [...flowMentions(q.question), ...manual.flatMap((o) => flowMentions(o.means)), ...listed.flatMap((o) => [...flowMentions(o.each), ...flowMentions(`${o.name} ${o.means}`).filter((n) => n !== 'item' && n !== 'index')])];
+        reads.forEach((n) => known(n, at, 'reads'));
+      });
+      flowMentions(a.state || '').forEach((n) => known(n, at, 'reads'));
+      return;
+    }
+    if (!(a.prompt || '').trim()) out.push({ text: `${who} needs a prompt`, node });
+    if (a.structured) {
+      const sc = (def.schemas || []).find((x: any) => x.name === a.schema);
+      const v = def.variables.find((x: FlowVar) => x.name === a.writes);
+      if (!sc) out.push({ text: `${who}: pick the schema of its answer`, node });
+      else if (a.writes && (v?.kind !== 'custom' || v.schema !== a.schema)) out.push({ text: `${who}: its answer goes in a variable of schema ${a.schema}`, node });
+    }
+    writes(a.writes);
+    if (a.tool && !enabled(a.tool)) out.push({ text: `${who} uses ${a.tool}, which isn't an enabled tool`, node });
+    if (a.tool && /@(mic|camera)_/.test(a.prompt)) out.push({ text: `${who}: a prompt with audio or pictures can't call a tool`, node });
+    if (a.structured && a.tool) out.push({ text: `${who}: a structured answer can't call a tool`, node });
+    flowMentions(a.prompt).forEach((n) => known(n, at, 'reads'));
+  };
+
   def.forks.forEach((f: any) => {
     goes(f, f.gather, 'needs a Combine');
     if (!f.work.length) out.push({ text: `${title(f.name)} has no work`, node: f.name });
     f.work.forEach((w: any, i: number) => {
       const before = out.length;
-      if (!w.writes) out.push({ text: `${title(f.name)}: job ${i + 1} needs a variable for its result`, node: f.name });
-      else {
-        known(w.writes, f, 'writes');
-        if (written.has(w.writes)) out.push({ text: `Two jobs write ${w.writes}`, node: f.name });
-        written.add(w.writes);
+      const kind = flowJobKind(w);
+      const who = `${title(f.name)}, job ${i + 1}`;
+      const writes = (v: string) => (v ? write(v, f.name) : out.push({ text: `${who} needs a variable for its result`, node: f.name }));
+      if (kind === 'ai') aiProblems(w, who, f.name, writes);
+      else if (kind === 'calc') {
+        writes(w.writes);
+        calcProblems(w, who, f.name);
+      } else {
+        toolProblems(w, who, f.name);
+        writes(w.writes);
       }
-      if (!w.tool && !(w.prompt || '').trim()) out.push({ text: `${title(f.name)}: job ${i + 1} needs a tool or a prompt`, node: f.name });
-      if (w.tool && !enabled(w.tool)) out.push({ text: `${title(f.name)} uses ${w.tool}, which isn't an enabled tool`, node: f.name });
-      [...flowMentions(w.args), ...flowMentions(w.prompt)].forEach((n) => known(n, f, 'reads'));
       out.slice(before).forEach((p) => {
         p.job = i;
       });
@@ -668,28 +893,38 @@ export function flowProblems(def: FlowDef, tools: ToolLike[] = []): Problem[] {
   });
   def.gathers.forEach((g: any) => {
     goes(g, g.next, 'say where it goes next');
-    if (g.template.trim() && g.calc.trim()) out.push({ text: `${title(g.name)}: a template or a calculation, not both`, node: g.name });
-    if (g.template.trim() || g.calc.trim()) {
-      known(g.writes, g, 'writes');
-      if (written.has(g.writes)) out.push({ text: `Two jobs write ${g.writes}`, node: g.name });
-      written.add(g.writes);
-    }
+    if (g.on_fail && g.on_fail !== 'on_failure' && !names.has(g.on_fail)) out.push({ text: `${title(g.name)}: its fail node is gone`, node: g.name });
+    const template = (g.template || '').trim();
+    const calc = (g.calc || '').trim();
+    if (template && calc) out.push({ text: `${title(g.name)}: a template or a calculation, not both`, node: g.name });
+    if (template || calc) write(g.writes, g.name);
     [...flowMentions(g.template), ...flowMentions(g.calc)].forEach((n) => known(n, g, 'reads'));
-    if (g.calc.trim()) {
+    if (calc) {
       const e = flowExprError(def, g.calc, 'calc');
       if (e) out.push({ text: `${title(g.name)}: ${e}`, node: g.name });
       else if (g.writes && def.variables.find((v: FlowVar) => v.name === g.writes)?.kind !== 'number') out.push({ text: `${title(g.name)}: a calculation's result needs a number variable`, node: g.name });
     }
   });
+  def.funcs.forEach((f: any) => {
+    const who = title(f.name);
+    if (!all.some((x) => x.off_topic_to === f.name) || flowWays(f.name, def)) goes(f, f.next, 'say where it goes next');
+    if (f.mode === 'tool') {
+      toolProblems(f, who, f.name);
+      if (f.writes) write(f.writes, f.name);
+    } else if (f.mode === 'calc') {
+      write(f.writes, f.name);
+      calcProblems(f, who, f.name);
+    } else {
+      if (!(f.template || '').trim()) out.push({ text: `${who} needs its text`, node: f.name });
+      write(f.writes, f.name);
+      flowMentions(f.template).forEach((n) => known(n, f, 'reads'));
+    }
+  });
+  for (const x of all) if (x.off_topic_to && !def.funcs.some((f: any) => f.name === x.off_topic_to)) out.push({ text: `${title(x.name)}: its off-topic function is gone`, node: x.name });
   def.ais.forEach((a: any) => {
     goes(a, a.next, 'say where it goes next');
-    goes(a, a.on_error, 'say where it goes if it fails');
-    if (!a.prompt.trim()) out.push({ text: `${title(a.name)} needs a prompt`, node: a.name });
-    known(a.writes, a, 'writes');
-    if (written.has(a.writes)) out.push({ text: `Two jobs write ${a.writes}`, node: a.name });
-    written.add(a.writes);
-    if (a.tool && !enabled(a.tool)) out.push({ text: `${title(a.name)} uses ${a.tool}, which isn't an enabled tool`, node: a.name });
-    flowMentions(a.prompt).forEach((n) => known(n, a, 'reads'));
+    if (a.on_error && !names.has(a.on_error)) out.push({ text: `${title(a.name)}: its fail node is gone`, node: a.name });
+    aiProblems(a, title(a.name), a.name, (v) => write(v, a.name));
   });
   all
     .filter((s) => flowKind(s) !== 'gather')
@@ -701,6 +936,7 @@ export function flowProblems(def: FlowDef, tools: ToolLike[] = []): Problem[] {
     if (!s.instruction.trim() && !s.say.trim()) out.push({ text: `${title(s.name)}: say what happens here`, node: s.name });
     if (s.instruction.trim() && s.say.trim()) out.push({ text: `${title(s.name)}: pick an instruction or a fixed line, not both`, node: s.name });
     if (!flowOutside(s.name)) goes(s, s.next, 'say where it goes next');
+    if (s.on_fail && !names.has(s.on_fail)) out.push({ text: `${title(s.name)}: its fail node is gone`, node: s.name });
     s.collects.forEach((v: string) => {
       known(v, s, 'collects');
       if (written.has(v)) out.push({ text: `${title(s.name)} collects ${v}, which work writes`, node: s.name });
@@ -747,8 +983,14 @@ export function flowProblems(def: FlowDef, tools: ToolLike[] = []): Problem[] {
     });
   const seen = new Set(['acknowledge', 'off_topic', 'on_failure']);
   const todo = [...seen];
+  // Handlers reach their steps too: off topic, and failure.
+  const reach = (name: string) => {
+    const s = flowState(name, def);
+    const f = s && flowFailField(s, def);
+    return [...onward(name), ...(s ? [s.off_topic_to, f && s[f]] : [])].filter(Boolean) as string[];
+  };
   while (todo.length)
-    for (const to of onward(todo.pop()!))
+    for (const to of reach(todo.pop()!))
       if (!seen.has(to)) {
         seen.add(to);
         todo.push(to);

@@ -4,9 +4,11 @@ import {
   Brain,
   ChatsCircle,
   FlagCheckered,
+  Function as FunctionIcon,
   GearSix,
   GitBranch,
   HandWaving,
+  Lightning,
   PhoneX,
   Signpost,
   type IconProps,
@@ -24,6 +26,8 @@ const GLYPHS: Record<string, Icon> = {
   'arrows-merge': ArrowsMerge,
   brain: Brain,
   gears: GearSix,
+  function: FunctionIcon,
+  lightning: Lightning,
 };
 
 /** These three are drawn top to bottom: turned, they read as a flow does, left to right. */

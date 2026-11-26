@@ -1,17 +1,22 @@
 // The editor's side panel: one form per kind of element, a job, the flow's
 // variables and schemas (classic FlowStateForm, FlowBranchForm, FlowForkForm,
 // FlowJobForm, FlowGatherForm, FlowAiForm, FlowVariables, FlowSchemas,
-// FlowTypeEditor, FlowDefault, FlowElements).
+// FlowTypeEditor, FlowDefault, FlowElements). AI calls, Function steps and
+// what both share live in aiForms.tsx.
 
-import { CaretDown, CaretRight, Calculator, LockSimple, Plus, Quotes, Sparkle, TextAa, Trash, Wrench, X } from '@phosphor-icons/react';
+import { CaretDown, CaretRight, Calculator, LockSimple, Plus, Quotes, Sparkle, TextAa, Trash, X } from '@phosphor-icons/react';
 import { useEffect, useState, type ReactNode } from 'react';
 import { Button, IconButton, Input, Select, Switch, Textarea, cn } from '../../components/ui';
 import { connection } from '../../lib/connection';
 import { PromptBox } from './PromptBox';
+import { AiForm, FailPick, FuncForm, JobForm, OffTopicField } from './aiForms';
+import { Pick } from './Pick';
+import type { StepModel } from './stepModel';
 import { Glyph } from './icons';
 import {
   FLOW_ENDS,
-  FLOW_JOB,
+  FLOW_JOBS,
+  FLOW_MEDIA,
   FLOW_REQUIRED,
   FLOW_TYPES,
   flowAll,
@@ -23,6 +28,7 @@ import {
   flowExprType,
   flowGlyph,
   flowHasRoom,
+  flowJobLook,
   flowJobTitle,
   flowKind,
   flowNewSchema,
@@ -48,6 +54,10 @@ export interface FormCtx {
   change: (fn: (d: FlowDef) => void) => void;
   select: (p: Picked | null) => void;
   close: () => void;
+  /** The LLM's and System 1's models (what AI steps can take). */
+  models?: { llm: StepModel; judge: StepModel };
+  /** Open the variables or schemas pane. */
+  pane?: (p: 'variables' | 'schemas') => void;
 }
 
 const notify = (t: string) => connection.notify(t, 'info');
@@ -99,7 +109,7 @@ export function Note({ icon, children }: { icon?: ReactNode; children: ReactNode
 }
 
 /** Two choices as a segmented control. */
-function Seg<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: { value: T; label: string; icon: ReactNode }[]; onChange: (v: T) => void }) {
+export function Seg<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: { value: T; label: string; icon: ReactNode }[]; onChange: (v: T) => void }) {
   return (
     <div role="radiogroup" aria-label={label} className="grid grid-cols-2 gap-0.5 rounded-xl bg-surface-2 p-0.5">
       {options.map((o) => (
@@ -119,7 +129,7 @@ function Seg<T extends string>({ label, value, options, onChange }: { label: str
   );
 }
 
-interface CapOption {
+export interface CapOption {
   value: string;
   label?: string;
   color?: string;
@@ -159,36 +169,41 @@ export function Caps({ label, help, options, value, onChange, clearable, many }:
   );
 }
 
-const varOption = (def: FlowDef, name: string): CapOption => ({ value: name, label: name, color: FLOW_TYPES[def.variables.find((v: any) => v.name === name)?.kind]?.color });
-const varOptions = (def: FlowDef, also?: string) => [...new Set([also, ...def.variables.map((v: any) => v.name)])].filter(Boolean).map((n) => varOption(def, n as string));
-const toolOptions = (tools: ToolLike[], value: string): CapOption[] => {
+export const varOption = (def: FlowDef, name: string): CapOption => ({ value: name, label: name, color: FLOW_TYPES[def.variables.find((v: any) => v.name === name)?.kind]?.color });
+export const varOptions = (def: FlowDef, also?: string) => [...new Set([also, ...def.variables.map((v: any) => v.name)])].filter(Boolean).map((n) => varOption(def, n as string));
+export const toolOptions = (tools: ToolLike[], value: string): CapOption[] => {
   const on = tools.filter((x) => x.enabled && x.name).map((x) => x.name);
   return [...new Set([value, ...on])].filter(Boolean).map((n) => ({ value: n, title: on.includes(n) ? undefined : 'Not an enabled tool' }));
 };
 
-function Goes({ label, help, value, self, def, onChange }: { label: string; help?: string; value: string; self: string; def: FlowDef; onChange: (v: string) => void }) {
+export function Goes({ label, help, value, self, def, onChange }: { label: string; help?: string; value: string; self: string; def: FlowDef; onChange: (v: string) => void }) {
   const options = flowAll(def).filter((x) => flowTakes(x) && x.name !== self && (x.name === value || flowHasRoom(x, def)));
   return <Caps label={label} help={help} clearable value={value} onChange={onChange} options={options.map((x) => ({ value: x.name, label: flowTitle(x.name), color: flowColor(x) }))} />;
 }
 
-function VarChips({ label, help, value, def, onChange, names }: { label: string; help?: string; value: string[]; def: FlowDef; onChange: (v: string[]) => void; names?: string[] }) {
+export function VarChips({ label, help, value, def, onChange, names }: { label: string; help?: string; value: string[]; def: FlowDef; onChange: (v: string[]) => void; names?: string[] }) {
   const list = names || def.variables.map((v: any) => v.name).filter(Boolean);
   return <Caps label={label} help={help} many value={value} onChange={onChange} options={list.map((n: string) => varOption(def, n))} />;
 }
 
-/** A prompt box with the flow's own @variables (`kind`: a condition or a calculation, type-checked). */
-function FlowPrompt({ label, help, value, rows = 3, placeholder, def, step, kind, onChange }: { label: string; help?: ReactNode; value: string; rows?: number; placeholder?: string; def: FlowDef; step?: boolean; kind?: 'cond' | 'calc'; onChange: (v: string) => void }) {
+/**
+ * A prompt box with the flow's own @variables (`kind`: a condition or a
+ * calculation, type-checked). `media`: the call's media are offered too (true:
+ * all; a set: those of these model inputs).
+ */
+export function FlowPrompt({ label, help, value, rows = 3, placeholder, def, step, kind, media, onChange }: { label: string; help?: ReactNode; value: string; rows?: number; placeholder?: string; def: FlowDef; step?: boolean; kind?: 'cond' | 'calc'; media?: Set<string> | true; onChange: (v: string) => void }) {
   const all = flowPaths(def);
   const typed = kind === 'calc' ? all.filter((x) => x.v.kind === 'number') : kind === 'cond' ? all.filter((x) => flowExprType(x.v).k !== 'object' || x.v.nullable) : all;
   const items = typed.map((x) => ({ name: x.name, about: x.about }));
   if (step) items.push({ name: 'turns_left', about: 'Turns left in this step' }, { name: 'current_state', about: 'The step the call is in' });
+  if (media) items.push(...FLOW_MEDIA.filter((m) => media === true || media.has(m.input)).map((m) => ({ name: m.name, about: m.about })));
   const known = new Set([...all.map((x) => x.name), ...items.map((x) => x.name)]);
   const error = kind && value.trim() ? flowExprError(def, value, kind) : null;
   return <PromptBox label={label} hint={help} value={value} rows={rows} placeholder={placeholder} items={items} known={known} strict={!!kind} error={error} onChange={onChange} />;
 }
 
 /** An element's name: changed everywhere it is linked from when you leave the box. */
-function NameField({ s, ctx }: { s: any; ctx: FormCtx }) {
+export function NameField({ s, ctx }: { s: any; ctx: FormCtx }) {
   const [text, setText] = useState(flowTitle(s.name));
   useEffect(() => setText(flowTitle(s.name)), [s.name]);
   const commit = () => {
@@ -208,7 +223,7 @@ function NameField({ s, ctx }: { s: any; ctx: FormCtx }) {
   );
 }
 
-function NumberBox({ label, help, value, onChange }: { label: string; help: string; value: number; onChange: (v: number) => void }) {
+export function NumberBox({ label, help, value, onChange }: { label: string; help: string; value: number; onChange: (v: number) => void }) {
   return (
     <FField label={label} help={help}>
       <Input type="number" min={0} value={value} onChange={(e) => onChange(Math.max(0, +e.target.value || 0))} />
@@ -216,7 +231,7 @@ function NumberBox({ label, help, value, onChange }: { label: string; help: stri
   );
 }
 
-const deleteBtn = (ctx: FormCtx, run: () => void) =>
+export const deleteBtn = (ctx: FormCtx, run: () => void) =>
   !ctx.locked && (
     <Button size="sm" variant="ghost" className="mr-auto text-error" icon={<Trash size={14} />} onClick={run}>
       Delete
@@ -231,7 +246,7 @@ export interface ElementFormProps {
   remove: (name: string) => void;
 }
 
-const elementPanel = (s: any, ctx: FormCtx, footer: ReactNode, children: ReactNode) => (
+export const elementPanel = (s: any, ctx: FormCtx, footer: ReactNode, children: ReactNode) => (
   <Panel title={flowTitle(s.name)} icon={<Glyph name={flowGlyph(s)} size={18} />} color={flowColor(s)} close={ctx.close} footer={footer} locked={ctx.locked}>
     {children}
   </Panel>
@@ -301,7 +316,9 @@ export function StepForm({ s, ctx, remove }: ElementFormProps) {
       {inFlow && <Switch label="Read back" hint="No leaving until the values are read aloud and the caller agrees." checked={!!s.confirm} onChange={(v) => set((x) => (x.confirm = v))} />}
       {inFlow && s.confirm && <FlowPrompt label="What to read" help="Empty: the names and their values." rows={2} value={s.confirm_say} placeholder="So that’s @first_name on @slot. Is that right?" def={def} step onChange={(v) => set((x) => (x.confirm_say = v))} />}
       {inFlow && <Switch label="Interruptible" hint="Off: the caller can’t cut in, and it is said in full." checked={!s.uninterruptible} onChange={(v) => set((x) => (x.uninterruptible = !v))} />}
-      {!FLOW_ENDS.includes(s.name) && <NumberBox label="Turns allowed here" help="0 means no limit. When they run out, the call goes to Call failed." value={s.turn_budget} onChange={(v) => set((x) => (x.turn_budget = v))} />}
+      {inFlow && <OffTopicField s={s} set={set} ctx={ctx} />}
+      {!FLOW_ENDS.includes(s.name) && <NumberBox label="Turns allowed here" help={inFlow ? '0 means no limit. When they run out, it goes to its fail node.' : '0 means no limit. When they run out, the call fails.'} value={s.turn_budget} onChange={(v) => set((x) => (x.turn_budget = v))} />}
+      {inFlow && <FailPick label="Fail node" help={s.turn_budget > 0 ? 'Where it goes when its turns run out.' : 'Where it goes when its turns run out: set Turns allowed here.'} value={s.on_fail || ''} self={s.name} ctx={ctx} onChange={(v) => set((x) => (x.on_fail = v))} />}
     </>,
   );
 }
@@ -381,7 +398,9 @@ export function ForkForm({ s, ctx, remove }: ElementFormProps) {
           {s.work.map((w: any, i: number) => (
             <li key={i}>
               <button type="button" onClick={() => ctx.select({ node: s.name, job: i })} className="flex w-full items-center gap-2 rounded-xl bg-canvas-soft p-2.5 text-left text-[13px] text-ink-2 hover:bg-surface-2">
-                {w.tool ? <Wrench size={14} /> : <Sparkle size={14} />}
+                <span className="grid size-5 place-items-center rounded-full text-white" style={{ background: flowJobLook(w).color }}>
+                  <Glyph name={flowJobLook(w).icon} size={12} />
+                </span>
                 {flowJobTitle(w, i)}
                 <CaretRight size={12} className="ml-auto text-muted" />
               </button>
@@ -389,70 +408,31 @@ export function ForkForm({ s, ctx, remove }: ElementFormProps) {
           ))}
         </ul>
       </div>
-      <Button
-        size="sm"
-        className="justify-self-start"
-        icon={<Plus size={14} />}
-        onClick={() => {
-          set((x) => x.work.push(flowBlank.job()));
-          ctx.select({ node: s.name, job: s.work.length });
-        }}
-      >
-        Add a job
-      </Button>
+      <div className="flex flex-wrap gap-2">
+        {Object.entries(FLOW_JOBS).map(([k, j]) => (
+          <Button
+            key={k}
+            size="sm"
+            title={j.about}
+            icon={<Glyph name={j.icon} size={14} />}
+            onClick={() => {
+              set((x) => x.work.push(flowBlank.job(k === 'func' ? 'calc' : 'ai')));
+              ctx.select({ node: s.name, job: s.work.length });
+            }}
+          >
+            {j.add}
+          </Button>
+        ))}
+      </div>
     </>,
-  );
-}
-
-export function JobForm({ s, index: i, ctx, removeJob }: { s: any; index: number; ctx: FormCtx; removeJob: (fork: string, i: number) => void }) {
-  const w = s.work[i];
-  const usesTool = !!w.tool;
-  const set = (fn: (x: any) => void) => ctx.change((d) => fn(flowState(s.name, d).work[i]));
-  const tools = ctx.tools.filter((t) => t.enabled && t.name);
-  const def = ctx.def;
-  return (
-    <Panel title={flowJobTitle(w, i)} icon={<Glyph name="gears" size={18} />} color={FLOW_JOB.color} close={ctx.close} locked={ctx.locked} footer={deleteBtn(ctx, () => removeJob(s.name, i))}>
-      <Note icon={<Glyph name="arrows-split" size={14} weight="regular" />}>{`Runs at the same time as the other jobs of ${flowTitle(s.name)}.`}</Note>
-      <Seg
-        label="What this job runs"
-        value={usesTool ? 'tool' : 'prompt'}
-        onChange={(m) => {
-          if (m === 'prompt')
-            set((x) => {
-              x.tool = '';
-              x.args = '';
-            });
-          else {
-            if (!tools.length) return notify('Add a tool first, in Settings → Tools');
-            set((x) => {
-              x.tool = tools[0].name;
-              x.prompt = '';
-              x.args = x.args || '{}';
-            });
-          }
-        }}
-        options={[
-          { value: 'prompt', label: 'Prompt', icon: <Sparkle size={14} /> },
-          { value: 'tool', label: 'Tool', icon: <Wrench size={14} /> },
-        ]}
-      />
-      {usesTool ? (
-        <>
-          <Caps label="Tool" value={w.tool} onChange={(v) => set((x) => (x.tool = v))} options={toolOptions(ctx.tools, w.tool)} />
-          <FlowPrompt label="Arguments" help="JSON, with @variables." rows={2} value={w.args} def={def} onChange={(v) => set((x) => (x.args = v))} />
-        </>
-      ) : (
-        <FlowPrompt label="Prompt" help="Sent to the LLM, with @variables." value={w.prompt} placeholder="In six words, say what a team of @team_size gains." def={def} onChange={(v) => set((x) => (x.prompt = v))} />
-      )}
-      <Caps label="Saves its result in" clearable value={w.writes} onChange={(v) => set((x) => (x.writes = v))} options={varOptions(def, w.writes)} />
-    </Panel>
   );
 }
 
 export function GatherForm({ s, ctx, remove }: ElementFormProps) {
   const set = (fn: (x: any) => void) => ctx.change((d) => fn(flowState(s.name, d)));
-  const [mode, setModeState] = useState<'template' | 'calc'>(s.calc.trim() ? 'calc' : 'template');
+  const [mode, setModeState] = useState<'template' | 'calc'>((s.calc || '').trim() ? 'calc' : 'template');
   const def = ctx.def;
+  const joins = def.forks.some((f: any) => f.gather === s.name);
   const pick = (m: 'template' | 'calc') => {
     setModeState(m);
     set((x) => {
@@ -487,12 +467,12 @@ export function GatherForm({ s, ctx, remove }: ElementFormProps) {
         label={mode === 'calc' ? 'Calculation' : 'Template'}
         help={mode === 'calc' ? 'Number variables, numbers, + - * / and brackets. Empty: paths only meet here.' : 'Text with @variables filled in, no AI involved. Empty: paths only meet here.'}
         rows={3}
-        value={s[mode]}
+        value={s[mode] || ''}
         placeholder={mode === 'calc' ? '(@price + @tax) * @quantity' : '@benefit. @rollout.'}
         def={def}
         onChange={(v) => write(mode, v)}
       />
-      {s[mode].trim() && (
+      {(s[mode] || '').trim() && (
         <Caps
           label="Saves the result in"
           help={mode === 'calc' ? 'A number variable.' : undefined}
@@ -502,34 +482,29 @@ export function GatherForm({ s, ctx, remove }: ElementFormProps) {
           options={varOptions(def, s.writes).filter((o) => mode !== 'calc' || o.value === s.writes || def.variables.find((v: any) => v.name === o.value)?.kind === 'number')}
         />
       )}
-      {def.forks.some((f: any) => f.gather === s.name) && <NumberBox label="Longest wait for parallel work, in seconds" help="0 means 10 seconds. Jobs still running then count as failed." value={Math.round(s.timeout_ms / 1000)} onChange={(v) => set((x) => (x.timeout_ms = v * 1000))} />}
+      {joins && (
+        <FField label="Goes on when">
+          <Pick
+            label="Goes on when"
+            value={s.wait === 'any' ? 'any' : 'all'}
+            onChange={(v) => set((x) => (x.wait = v === 'any' ? 'any' : ''))}
+            options={[
+              { value: 'all', label: 'All succeed', about: 'Every job must succeed. The first failure is the work failing' },
+              { value: 'any', label: 'Any one succeeds', about: 'On as soon as one succeeds; the rest are stopped' },
+            ]}
+          />
+        </FField>
+      )}
+      {joins && <NumberBox label="Longest wait for parallel work, in seconds" help="0 means 10 seconds. Out of time is the work failing." value={Math.round(s.timeout_ms / 1000)} onChange={(v) => set((x) => (x.timeout_ms = v * 1000))} />}
+      {joins && <FailPick label="Fail node" help={s.wait === 'any' ? 'Where it goes if every job fails, or time runs out.' : 'Where it goes if a job fails, or time runs out.'} value={s.on_fail || ''} self={s.name} ctx={ctx} onChange={(v) => set((x) => (x.on_fail = v))} />}
       <Goes label="Then goes to" value={s.next} self={s.name} def={def} onChange={(v) => set((x) => (x.next = v))} />
     </>,
   );
 }
 
-export function AiForm({ s, ctx, remove }: ElementFormProps) {
-  const set = (fn: (x: any) => void) => ctx.change((d) => fn(flowState(s.name, d)));
-  const def = ctx.def;
-  return elementPanel(
-    s,
-    ctx,
-    deleteBtn(ctx, () => remove(s.name)),
-    <>
-      <Note icon={<Glyph name="brain" size={14} weight="regular" />}>Asks the AI model in silence and saves its answer.</Note>
-      <NameField s={s} ctx={ctx} />
-      <FlowPrompt label="Prompt" help="Sent to the AI model, with @variables." rows={4} value={s.prompt} placeholder="Join these into one friendly spoken sentence: @draft" def={def} onChange={(v) => set((x) => (x.prompt = v))} />
-      <Caps label="Tool" help="Optional. The model must call it before it answers." clearable value={s.tool} onChange={(v) => set((x) => (x.tool = v))} options={toolOptions(ctx.tools, s.tool)} />
-      <Caps label="Saves its answer in" clearable value={s.writes} onChange={(v) => set((x) => (x.writes = v))} options={varOptions(def, s.writes)} />
-      <NumberBox label="Longest wait, in seconds" help="0 means 10 seconds. After that, the call counts as failed." value={Math.round(s.timeout_ms / 1000)} onChange={(v) => set((x) => (x.timeout_ms = v * 1000))} />
-      <Goes label="Then goes to" value={s.next} self={s.name} def={def} onChange={(v) => set((x) => (x.next = v))} />
-      <Goes label="If it fails, goes to" value={s.on_error} self={s.name} def={def} onChange={(v) => set((x) => (x.on_error = v))} />
-    </>,
-  );
-}
-
-export const FORMS = { node: StepForm, branch: BranchForm, fork: ForkForm, gather: GatherForm, ai: AiForm } as const;
-export const formFor = (s: any) => FORMS[flowKind(s)];
+/** The form for an element, by its kind. */
+export const formFor = (s: any) => ({ node: StepForm, branch: BranchForm, fork: ForkForm, gather: GatherForm, ai: AiForm, func: FuncForm })[flowKind(s)];
+export { JobForm };
 
 // ── Variables and schemas ──
 
