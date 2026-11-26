@@ -1,14 +1,17 @@
-// Prompts: the system prompt and the session instruction with @variables
-// coloured and a picker, then the variables (classic promptsForm, varsEditor).
+// Prompts: the system prompt and the session instruction as templates
+// (@variables and modules coloured, suggested and checked), the variables with
+// their kinds, and the modules (classic promptsForm, varsEditor, ModuleCard).
 
 import { ArrowCounterClockwise, BracketsCurly, LockSimple, Plus, Scroll, SpeakerHigh, Trash } from '@phosphor-icons/react';
-import { useState } from 'react';
-import { Button, Card, CardBody, IconButton, Input, Segmented, Textarea } from '../../../components/ui';
-import { PromptBox } from '../../../features/flows/PromptBox';
+import { useMemo, useState } from 'react';
+import { Button, Card, CardBody, IconButton, Input, Segmented, Select, Textarea } from '../../../components/ui';
 import type { AtItem } from '../../../features/flows/at';
+import { TemplateBox } from '../../../features/template/TemplateBox';
+import { VAR_BLANK, VAR_KINDS, tplScope, type TplScope } from '../../../features/template/members';
+import { ModulesCard, ValueField } from '../ModulesCard';
 import { draft, useSettings } from '../draft';
 import { modelsOf } from '../models';
-import { CardHeader, Labelled, ResetButton, SectionHead } from '../parts';
+import { CardHeader, ResetButton, SectionHead } from '../parts';
 
 /** The variables a prompt may name: vesperd's own, then the user's. */
 export function promptVars(base: any, cfg: any): { items: AtItem[]; known: Set<string> } {
@@ -19,34 +22,38 @@ export function promptVars(base: any, cfg: any): { items: AtItem[]; known: Set<s
 
 export default function PromptsSection() {
   const { base, cfg } = useSettings();
-  const { items, known } = promptVars(base, cfg);
+  const vars = cfg.context.variables;
+  const scope = useMemo(() => tplScope(base, vars), [base, vars]);
   return (
     <>
       <SectionHead title="Prompts">
-        What VESPER is told before every call. Type <code className="font-mono text-ink-2">@</code> to put a variable in; click one to swap it.
+        What VESPER is told before every call. Type <code className="font-mono text-ink-2">@</code> for variables and modules (@voice, @tts, @llm, @stt, @judge, @flow, @tools, @now), and a <code className="font-mono text-ink-2">.</code> after one for its fields and methods. Conditions go in braces: <code className="font-mono text-ink-2">{'{@flow ? @flow.guide : …}'}</code>; lists: <code className="font-mono text-ink-2">{'@menu.for_each(i, item){ @item, }'}</code>.
       </SectionHead>
       <div className="grid gap-4 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
         <div className="grid content-start gap-4">
           <Card>
             <CardHeader icon={<Scroll size={16} />} title="System prompt" actions={<ResetButton path="context.system_instruction" />} />
             <CardBody>
-              <PromptBox label="The system prompt" rows={22} value={cfg.context.system_instruction} onChange={(v) => draft.setAt('context.system_instruction', v)} items={items} known={known} hint="@tts_guide, @tools and @context are filled in for each call." />
+              <TemplateBox label="The system prompt" rows={22} value={cfg.context.system_instruction} onChange={(v) => draft.setAt('context.system_instruction', v)} scope={scope} hint="Modules and @context are filled in for each call." />
             </CardBody>
           </Card>
           <Card>
             <CardHeader icon={<Scroll size={16} />} title="Session instruction" subtitle="What this kind of call is for (as @session)." actions={<ResetButton path="context.session_instruction" />} />
             <CardBody>
-              <PromptBox label="Session instruction" rows={4} value={cfg.context.session_instruction} onChange={(v) => draft.setAt('context.session_instruction', v)} items={items} known={known} placeholder="e.g. You answer calls for Acme’s support line." />
+              <TemplateBox label="Session instruction" rows={4} value={cfg.context.session_instruction} onChange={(v) => draft.setAt('context.session_instruction', v)} scope={scope} placeholder="e.g. You answer calls for Acme’s support line." />
             </CardBody>
           </Card>
         </div>
-        <Variables />
+        <Variables scope={scope} />
+      </div>
+      <div className="mt-4">
+        <ModulesCard base={base} cfg={cfg} scope={scope} />
       </div>
     </>
   );
 }
 
-function Variables() {
+function Variables({ scope }: { scope: TplScope }) {
   const { base, cfg } = useSettings();
   const offered = modelsOf(base, cfg, 'tts').map((m) => m.id);
   const models: string[] = (base.tts_guides || []).map((g: any) => g.model).filter((m: string) => offered.includes(m) || m === cfg.tts.model);
@@ -61,7 +68,7 @@ function Variables() {
         icon={<BracketsCurly size={16} />}
         title="Variables"
         actions={
-          <Button size="sm" variant="primary" icon={<Plus size={14} />} onClick={() => draft.edit((c) => c.context.variables.push({ name: '', value: '' }))}>
+          <Button size="sm" variant="primary" icon={<Plus size={14} />} onClick={() => draft.edit((c) => c.context.variables.push({ name: '', kind: 'text', value: '' }))}>
             New variable
           </Button>
         }
@@ -122,10 +129,28 @@ function Variables() {
                 <IconButton label={`Delete @${v.name || `variable ${i + 1}`}`} icon={<Trash size={14} />} onClick={() => draft.edit((c) => c.context.variables.splice(i, 1))} />
               </div>
               {err && <p className="text-xs text-error">{err}</p>}
-              <label className="grid gap-1 text-xs text-muted">
-                <Labelled text={`What @${v.name || 'name'} stands for`} />
-                <Textarea rows={3} value={v.value} onChange={(e) => draft.edit((c) => (c.context.variables[i].value = e.target.value))} />
-              </label>
+              <div className="flex items-center gap-2 text-xs text-muted">
+                <span className="min-w-0 flex-1 truncate">{`What @${v.name || 'name'} stands for`}</span>
+                <Select
+                  aria-label={`Kind of @${v.name || `variable ${i + 1}`}`}
+                  className="h-8 w-auto text-[13px]"
+                  value={v.kind || 'text'}
+                  onChange={(e) =>
+                    draft.edit((c) => {
+                      const x = c.context.variables[i];
+                      x.kind = e.target.value;
+                      x.value = e.target.value === 'text' ? x.value : VAR_BLANK[e.target.value];
+                    })
+                  }
+                >
+                  {VAR_KINDS.map(([k, l]) => (
+                    <option key={k} value={k}>
+                      {l}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <ValueField kind={v.kind} label={`Value of @${v.name || `variable ${i + 1}`}`} value={v.value} scope={scope} onChange={(val) => draft.edit((c) => (c.context.variables[i].value = val))} />
             </div>
           );
         })}

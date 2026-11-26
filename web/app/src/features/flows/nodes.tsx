@@ -6,7 +6,7 @@ import { PhoneIncoming, Plus, WarningCircle } from '@phosphor-icons/react';
 import { useEffect, useState, type MouseEvent } from 'react';
 import { centre, dots, flowingStyle, hiddenAngles, linkShape } from './geometry';
 import { Glyph } from './icons';
-import { FLOW, FLOW_JOB, flowColor, flowEar, flowGlyph, flowJobTitle, flowKind, flowLinked, flowOpenEnd, flowState, flowTakes, flowTitle, type FlowDef, type Link } from './model';
+import { FLOW, flowColor, flowEar, flowGlyph, flowJobLook, flowJobTitle, flowKind, flowLinked, flowOpenEnd, flowState, flowTakes, flowTitle, type FlowDef, type Link } from './model';
 
 // ── One tooltip for every link, following the mouse ──
 
@@ -137,13 +137,13 @@ export function JobNode({ id, data, selected }: NodeProps & { data: { work: any;
   const w = data.work;
   const angles: number[] = JSON.parse(useStore((st) => hiddenAngles(st.nodeLookup as any, id, data.links)));
   return (
-    <div className={`fnode k-job ${selected ? 'on' : ''} ${data.mode || ''}`} style={{ '--c': FLOW_JOB.color } as React.CSSProperties} aria-label={flowJobTitle(w, data.index)}>
+    <div className={`fnode k-job ${selected ? 'on' : ''} ${data.mode || ''}`} style={{ '--c': flowJobLook(w).color } as React.CSSProperties} aria-label={flowJobTitle(w, data.index)}>
       <Handle type="target" position={Position.Left} className="fhandle" isConnectable={false} />
       <Handle type="source" position={Position.Right} className="fhandle" isConnectable={false} />
       <div className="fdisc">
         <Hidden angles={angles} />
         <div className="fmain">
-          <Glyph name="gears" size={58} />
+          <Glyph name={flowJobLook(w).icon} size={58} />
         </div>
       </div>
       <Label title={flowJobTitle(w, data.index)} problems={data.problems} />

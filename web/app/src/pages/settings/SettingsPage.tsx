@@ -48,6 +48,7 @@ const CHANGE_WORDS: Record<string, string> = {
   fillers: 'Fillers',
   tools: 'Tools',
   mcp_servers: 'MCP servers',
+  modules: 'Modules',
   flows: 'Call flows',
   insight: 'Learning',
   interop: 'Agent access',

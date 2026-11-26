@@ -7,7 +7,7 @@ import { useSyncExternalStore } from 'react';
 import { connection } from '../../lib/connection';
 
 /** The config sections the web app edits and sends back. */
-export const SET_SECTIONS = ['blueprint', 'context', 'vad', 'stt', 'judge', 'llm', 'tts', 'cache', 'fillers', 'tools', 'mcp_servers', 'flows', 'insight', 'interop', 'telephony', 'agents', 'voice_info'] as const;
+export const SET_SECTIONS = ['blueprint', 'context', 'vad', 'stt', 'judge', 'llm', 'tts', 'cache', 'fillers', 'tools', 'mcp_servers', 'modules', 'flows', 'insight', 'interop', 'telephony', 'agents', 'voice_info'] as const;
 export type SectionKey = (typeof SET_SECTIONS)[number];
 
 export const clone = <T>(o: T): T => (o === undefined ? o : JSON.parse(JSON.stringify(o)));
