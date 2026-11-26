@@ -65,9 +65,9 @@ export const ruleModels = (base: any, cfg: any, task: AgentTask, provider: strin
 
 /** The voices chosen for a TTS model (Settings → Models): agents pick from these. */
 export function modelVoices(base: any, cfg: any, provider: string, id: string): string[] {
-  const m: any = modelsOf(base, cfg, 'tts').find((x) => x.provider === provider && x.id === id);
-  const list: string[] = m?.voices?.length ? m.voices : [m?.voice];
-  return [...new Set(list.filter(Boolean))];
+  // The same model can be built in and added (with its voices): take every row's.
+  const rows: any[] = modelsOf(base, cfg, 'tts').filter((x) => x.provider === provider && x.id === id);
+  return [...new Set(rows.flatMap((m) => (m.voices?.length ? m.voices : [m.voice])).filter(Boolean))] as string[];
 }
 
 /** A voice's name, when vesperd knows it. */
