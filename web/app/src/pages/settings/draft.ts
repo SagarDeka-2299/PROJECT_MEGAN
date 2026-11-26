@@ -7,7 +7,7 @@ import { useSyncExternalStore } from 'react';
 import { connection } from '../../lib/connection';
 
 /** The config sections the web app edits and sends back. */
-export const SET_SECTIONS = ['blueprint', 'context', 'vad', 'stt', 'judge', 'llm', 'tts', 'cache', 'fillers', 'tools', 'flows', 'insight', 'interop', 'telephony', 'agents', 'voice_info'] as const;
+export const SET_SECTIONS = ['blueprint', 'context', 'vad', 'stt', 'judge', 'llm', 'tts', 'cache', 'fillers', 'tools', 'mcp_servers', 'flows', 'insight', 'interop', 'telephony', 'agents', 'voice_info'] as const;
 export type SectionKey = (typeof SET_SECTIONS)[number];
 
 export const clone = <T>(o: T): T => (o === undefined ? o : JSON.parse(JSON.stringify(o)));
@@ -33,8 +33,18 @@ export const isDirty = (base: any, cfg: any) => changedSections(base, cfg).lengt
 /** What `save_settings` carries: every section as edited, and the typed secrets. */
 export function savePayload(cfg: any) {
   const out: Record<string, unknown> = Object.fromEntries(SET_SECTIONS.filter((k) => cfg[k] !== undefined).map((k) => [k, cfg[k]]));
+  if (Array.isArray(cfg.mcp_servers)) out.mcp_servers = cfg.mcp_servers.map(serverPayload);
   if (cfg.provider_edits && Object.keys(cfg.provider_edits).length) out.provider_edits = cfg.provider_edits;
   return out;
+}
+
+/**
+ * An MCP server as sent back: without what only says a secret is saved; an
+ * empty token or environment keeps the saved one (like a tool's bearer token).
+ */
+export function serverPayload(s: any) {
+  const { has_token: _t, has_env: _e, ...rest } = s;
+  return { ...rest, token: (rest.token ?? '').trim(), env: Array.isArray(rest.env) ? rest.env : [] };
 }
 
 /** The value at `path` is the built-in default. */
@@ -150,7 +160,7 @@ export const draft = {
   resetAll() {
     if (!state.base) return;
     draft.edit((c) => {
-      for (const k of SET_SECTIONS) if (!['tools', 'flows', 'interop', 'telephony', 'agents', 'voice_info'].includes(k) && state.base.defaults[k] !== undefined) c[k] = clone(state.base.defaults[k]);
+      for (const k of SET_SECTIONS) if (!['tools', 'mcp_servers', 'flows', 'interop', 'telephony', 'agents', 'voice_info'].includes(k) && state.base.defaults[k] !== undefined) c[k] = clone(state.base.defaults[k]);
     });
   },
   save() {
