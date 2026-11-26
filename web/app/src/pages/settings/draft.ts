@@ -7,7 +7,7 @@ import { useSyncExternalStore } from 'react';
 import { connection } from '../../lib/connection';
 
 /** The config sections the web app edits and sends back. */
-export const SET_SECTIONS = ['blueprint', 'context', 'vad', 'stt', 'judge', 'llm', 'tts', 'cache', 'fillers', 'tools', 'flows', 'insight', 'interop', 'telephony'] as const;
+export const SET_SECTIONS = ['blueprint', 'context', 'vad', 'stt', 'judge', 'llm', 'tts', 'cache', 'fillers', 'tools', 'flows', 'insight', 'interop', 'telephony', 'agents'] as const;
 export type SectionKey = (typeof SET_SECTIONS)[number];
 
 export const clone = <T>(o: T): T => (o === undefined ? o : JSON.parse(JSON.stringify(o)));
@@ -146,11 +146,11 @@ export const draft = {
   discard() {
     if (state.base) set({ cfg: clone(state.base) });
   },
-  /** Every section but the tools, flows and the new agent/phone sections back to the defaults (in the draft). */
+  /** Every section but the tools, flows, agents and the agent access/phone sections back to the defaults (in the draft). */
   resetAll() {
     if (!state.base) return;
     draft.edit((c) => {
-      for (const k of SET_SECTIONS) if (!['tools', 'flows', 'interop', 'telephony'].includes(k) && state.base.defaults[k] !== undefined) c[k] = clone(state.base.defaults[k]);
+      for (const k of SET_SECTIONS) if (!['tools', 'flows', 'interop', 'telephony', 'agents'].includes(k) && state.base.defaults[k] !== undefined) c[k] = clone(state.base.defaults[k]);
     });
   },
   save() {
