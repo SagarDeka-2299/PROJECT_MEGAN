@@ -52,13 +52,15 @@ export interface ProviderFocus {
 
 /** The Providers card. */
 export function Providers({ focus }: { focus?: ProviderFocus | null }) {
-  const { base } = useSettings();
+  const { base, cfg } = useSettings();
   const [sel, setSel] = useState('');
   const [tabs, setTabs] = useState<Record<string, ModelKind>>({});
   const [setup, setSetup] = useState<SetupState | null>(null);
   const ref = useRef<HTMLDivElement>(null);
   const list = sorted(base);
-  const shown = sel === 'new' || providerOf(base, sel) ? sel : list[0]?.name || 'new';
+  // At first: the LLM's provider, when it is set up.
+  const first = providerOf(base, cfg.llm?.provider)?.ready ? cfg.llm.provider : list[0]?.name;
+  const shown = sel === 'new' || providerOf(base, sel) ? sel : first || 'new';
   useEffect(() => {
     if (!focus) return;
     setSel(focus.provider);
