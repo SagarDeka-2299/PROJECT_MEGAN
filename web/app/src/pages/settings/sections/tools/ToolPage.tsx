@@ -83,6 +83,7 @@ export function ToolPage({ cfg, i, tab, go }: { cfg: any; i: number; tab: 'setup
               <div className="grid gap-1.5">
                 <span className="text-[13px] font-medium text-ink-2">Kind</span>
                 <Segmented
+                  className="justify-self-start"
                   label="Kind"
                   value={kind as 'http' | 'code'}
                   onChange={(k) => draft.edit((c) => (c.tools[i] = switchKind(c.tools[i], k)))}
@@ -136,6 +137,7 @@ export function ToolPage({ cfg, i, tab, go }: { cfg: any; i: number; tab: 'setup
                 <div className="grid gap-1.5">
                   <span className="text-[13px] font-medium text-ink-2">Method</span>
                   <Segmented
+                    className="justify-self-start"
                     label="Method"
                     value={t.method === 'GET' ? 'GET' : 'POST'}
                     onChange={(v) => set('method', v)}
@@ -155,6 +157,7 @@ export function ToolPage({ cfg, i, tab, go }: { cfg: any; i: number; tab: 'setup
               <div className="grid gap-1.5">
                 <span className="text-[13px] font-medium text-ink-2">Answers</span>
                 <Segmented
+                  className="justify-self-start"
                   label="Answers"
                   value={t.background ? 'bg' : 'now'}
                   onChange={(v) => draft.edit((c) => Object.assign(c.tools[i], { background: v === 'bg', on_done: v === 'bg' ? c.tools[i].on_done || 'queue' : c.tools[i].on_done }))}
@@ -170,6 +173,7 @@ export function ToolPage({ cfg, i, tab, go }: { cfg: any; i: number; tab: 'setup
               <div className="grid gap-1.5">
                 <span className="text-[13px] font-medium text-ink-2">When it is done</span>
                 <Segmented
+                  className="justify-self-start"
                   label="When it is done"
                   value={t.on_done === 'interrupt' ? 'interrupt' : 'queue'}
                   onChange={(v) => set('on_done', v)}

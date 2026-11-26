@@ -3,7 +3,7 @@
 
 import { Check, Copy, Eye, EyeSlash, Terminal } from '@phosphor-icons/react';
 import { useState } from 'react';
-import { Card, CardBody, IconButton } from '../../../../components/ui';
+import { Card, CardBody, IconButton, cn } from '../../../../components/ui';
 import { baseOf, useSuggestedBase } from '../../base';
 import { CardHeader, Snippet, copy } from '../../parts';
 
@@ -23,16 +23,16 @@ export const CODING_PROMPT = `Use the "vesper" MCP server to give my voice agent
 
 The tool should: <say what it should do>`;
 
-/** A line holding the token: hidden until asked for, always copied whole. */
-function SecretLine({ label, text, token }: { label: string; text: string; token: string }) {
+/** Text to paste; with `token`, the token is hidden until asked for (always copied whole). */
+function CopyText({ label, text, token, prose }: { label: string; text: string; token?: string; prose?: boolean }) {
   const [shown, setShown] = useState(false);
   const [done, setDone] = useState(false);
   return (
-    <div className="grid min-w-0 gap-1.5">
+    <div className="grid min-w-0 content-start gap-1.5">
       <span className="text-[13px] font-medium text-ink-2">{label}</span>
       <div className="flex min-w-0 items-start gap-1 rounded-xl border border-hairline bg-canvas-soft p-1 pl-3">
-        <pre className="min-w-0 flex-1 overflow-x-auto whitespace-pre-wrap break-all py-1.5 font-mono text-[12.5px] leading-relaxed text-ink-2">{shown ? text : text.split(token).join('•'.repeat(12))}</pre>
-        <IconButton size="sm" label={shown ? 'Hide the token' : 'Show the token'} icon={shown ? <EyeSlash size={14} /> : <Eye size={14} />} onClick={() => setShown((x) => !x)} />
+        <pre className={cn('min-w-0 flex-1 overflow-x-auto whitespace-pre-wrap py-1.5 text-[12.5px] leading-relaxed text-ink-2', prose ? 'break-words font-sans' : 'break-all font-mono')}>{shown || !token ? text : text.split(token).join('•'.repeat(12))}</pre>
+        {token && <IconButton size="sm" label={shown ? 'Hide the token' : 'Show the token'} icon={shown ? <EyeSlash size={14} /> : <Eye size={14} />} onClick={() => setShown((x) => !x)} />}
         <IconButton
           size="sm"
           label={done ? 'Copied' : `Copy ${label}`}
@@ -65,11 +65,11 @@ export function CodingAgent({ cfg }: { cfg: any }) {
           <>
             <div className="grid gap-3 sm:grid-cols-2">
               <Snippet label="MCP endpoint" text={url} hint={local ? 'This address works only on this computer.' : undefined} />
-              <SecretLine label="Token" text={token} token={token} />
+              <CopyText label="Token" text={token} token={token} />
             </div>
-            <SecretLine label="Claude Code: run in a terminal" text={claudeLine(url, token)} token={token} />
-            <SecretLine label="Cursor, VS Code and other MCP clients" text={JSON.stringify({ mcpServers: { vesper: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2)} token={token} />
-            <Snippet label="Then paste this prompt, with what the tool should do" text={CODING_PROMPT} mono={false} />
+            <CopyText label="Claude Code: run in a terminal" text={claudeLine(url, token)} token={token} />
+            <CopyText label="Cursor, VS Code and other MCP clients" text={JSON.stringify({ mcpServers: { vesper: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2)} token={token} />
+            <CopyText label="Then paste this prompt, with what the tool should do" text={CODING_PROMPT} prose />
             <p className="text-xs text-muted">The token lets any agent change your tools: keep it private.</p>
           </>
         )}

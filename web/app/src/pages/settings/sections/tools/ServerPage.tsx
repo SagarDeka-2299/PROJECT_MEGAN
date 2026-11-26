@@ -104,6 +104,7 @@ export function ServerPage({ cfg, i, go }: { cfg: any; i: number; go: (parts: st
           <div className="grid gap-1.5">
             <span className="text-[13px] font-medium text-ink-2">Where it runs</span>
             <Segmented
+              className="justify-self-start"
               label="Where it runs"
               value={local ? 'local' : 'remote'}
               onChange={(v) => {

@@ -116,8 +116,9 @@ export function AgentChat() {
             ref={box}
             rows={1}
             aria-label="Message to the tool agent"
-            placeholder="Tell the tool agent what VESPER should be able to do…"
-            className="min-h-9 py-1.5"
+            placeholder="What should VESPER be able to do?"
+            className="py-1.5"
+            style={{ minHeight: 36 }}
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {

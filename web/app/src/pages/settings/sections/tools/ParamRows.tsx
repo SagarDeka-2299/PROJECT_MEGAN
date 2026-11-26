@@ -21,7 +21,7 @@ function NameInput({ value, taken, onChange, label }: { value: string; taken: st
     <Input
       aria-label={label}
       spellCheck={false}
-      className="min-w-0 flex-1 basis-32 font-mono text-[13px]"
+      className="font-mono text-[13px]"
       value={text ?? value}
       onChange={(e) => setText(e.target.value.replace(/\s/g, '_'))}
       onBlur={commit}
@@ -57,11 +57,11 @@ export function ParamRows({ params, onChange, readOnly, depth = 0 }: { params: P
               {!p.required && <Badge>optional</Badge>}
             </div>
           ) : (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2">
               <NameInput label="Argument name" value={p.name} taken={params.filter((_, j) => j !== i).map((x) => x.name)} onChange={(to) => set(i, (o) => (o.name = to))} />
               <Select
                 aria-label={`Type of ${p.name}`}
-                className="w-auto min-w-0 flex-none"
+                className="max-w-36"
                 value={p.type}
                 onChange={(e) =>
                   set(i, (o) => {
@@ -83,7 +83,7 @@ export function ParamRows({ params, onChange, readOnly, depth = 0 }: { params: P
           {readOnly ? (
             p.description && <p className="text-xs text-muted">{p.description}</p>
           ) : (
-            <Textarea rows={1} className="min-h-9 py-1.5 text-[13px]" aria-label={`What ${p.name} is`} placeholder="What it is: the LLM fills it in by this" value={p.description} onChange={(e) => set(i, (o) => (o.description = e.target.value))} />
+            <Input className="text-[13px]" aria-label={`What ${p.name} is`} placeholder="What it is: the LLM fills it in by this" value={p.description} onChange={(e) => set(i, (o) => (o.description = e.target.value))} />
           )}
           {p.type === 'array' && !readOnly && (
             <label className="flex flex-wrap items-center gap-2 text-xs text-muted">
