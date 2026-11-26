@@ -45,6 +45,7 @@ const CHANGE_WORDS: Record<string, string> = {
   context: 'Prompts',
   fillers: 'Fillers',
   tools: 'Tools',
+  modules: 'Modules',
   flows: 'Call flows',
   insight: 'Learning',
   interop: 'Agent access',

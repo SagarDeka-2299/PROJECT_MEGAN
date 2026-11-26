@@ -5,6 +5,13 @@
 export interface AtItem {
   name: string;
   about: string;
+  /** Inserted as it is, in place of the `@` typed (a template's `{… ? … : …}`). */
+  snippet?: string;
+}
+
+/** What counts as a known name (a Set will do). */
+export interface Known {
+  has(name: string): boolean;
 }
 
 /** A whole `@name` (dots allowed between parts), not inside a word or an e-mail address. */
@@ -18,7 +25,7 @@ export interface Segment {
 }
 
 /** The text cut into plain runs and `@name` tokens (for the coloured backdrop). */
-export function segments(text: string, known: Set<string>): Segment[] {
+export function segments(text: string, known: Known): Segment[] {
   const out: Segment[] = [];
   let last = 0;
   for (const m of text.matchAll(TOKEN)) {
@@ -32,7 +39,7 @@ export function segments(text: string, known: Set<string>): Segment[] {
 }
 
 /** The `@names` in the text that are not variables (sent as written), each once. */
-export function unknownVars(text: string, known: Set<string>): string[] {
+export function unknownVars(text: string, known: Known): string[] {
   return [...new Set([...text.matchAll(TOKEN)].map((m) => m[2]).filter((x) => !known.has(x)))];
 }
 
@@ -60,6 +67,8 @@ export interface AtOpen {
   start: number;
   /** Opened on an existing variable (clicked): every variable is offered, to swap it for. */
   all?: boolean;
+  /** Offering a value's fields and methods (typed `@name.`): the pick replaces the whole token. */
+  member?: boolean;
 }
 
 /**
@@ -67,9 +76,11 @@ export interface AtOpen {
  * typed), or, on an existing known variable, makes it `name` everywhere in the
  * text. Returns the new text and where the caret goes.
  */
-export function atChoose(text: string, caret: number, at: AtOpen, name: string, known: Set<string>): { text: string; caret: number } {
+export function atChoose(text: string, caret: number, at: AtOpen, name: string, known: Known, snippet?: string): { text: string; caret: number } {
+  if (snippet) return { text: text.slice(0, at.start) + snippet + text.slice(caret), caret: at.start + snippet.length };
   const token = atToken(text, at.start + 1);
   const insert = (start: number, end: number) => ({ text: text.slice(0, start) + `@${name}` + text.slice(end), caret: start + name.length + 1 });
+  if (at.member) return insert(token?.start ?? at.start, Math.max(token?.end ?? 0, caret));
   if (!token) return insert(at.start, caret);
   if (!at.all && !known.has(token.name)) return insert(token.start, token.end); // still being typed
   const same = new RegExp(`(^|[^\\p{L}\\p{N}@])@${token.name.replace(/\./g, '\\.')}(?![A-Za-z0-9_]|\\.[A-Za-z0-9_])`, 'gu');

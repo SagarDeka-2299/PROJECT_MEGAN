@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { cn } from '../../components/ui';
-import { atChoose, atFilter, atToken, atTyping, segments, unknownVars, type AtItem, type AtOpen } from './at';
+import { atChoose, atFilter, atToken, atTyping, segments, unknownVars, type AtItem, type AtOpen, type Known } from './at';
 import './flows.css';
 
 interface Picker extends AtOpen {
@@ -17,6 +17,10 @@ interface Picker extends AtOpen {
  * `error`: shown under the box instead of the unknown-variable note (e.g. a
  * condition's type error). `strict`: names that are not variables are not
  * warned about (the caller checks them).
+ *
+ * Templates: `members` gives the suggestions after `@name.` (fields and
+ * methods), `snippets` are offered right after `@`, and `known` may be any
+ * test of a name (a module's field, a loop's variable).
  */
 export function PromptBox({
   value,
@@ -32,11 +36,18 @@ export function PromptBox({
   disabled,
   className,
   textareaClassName,
+  members,
+  snippets,
+  footer,
 }: {
   value: string;
   onChange: (v: string) => void;
   items: AtItem[];
-  known: Set<string>;
+  known: Known;
+  members?: (typed: string) => AtItem[];
+  snippets?: AtItem[];
+  /** Under the box, beside the hint (a preview). */
+  footer?: ReactNode;
   label: ReactNode;
   hint?: ReactNode;
   error?: string | null;
@@ -82,9 +93,10 @@ export function PromptBox({
     setCaret(pos);
     const typing = atTyping(el.value, pos);
     if (!typing) return setPicker(null);
-    const list = atFilter(items, typing.query);
+    const member = !!members && typing.query.includes('.');
+    const list = member ? members(typing.query) : [...atFilter(items, typing.query), ...(snippets || []).filter((x) => !typing.query || x.name.startsWith(typing.query.toLowerCase()))];
     if (!list.length) return setPicker(null);
-    setPicker((p) => ({ start: typing.start, items: list, i: Math.min(p?.i ?? 0, list.length - 1) }));
+    setPicker((p) => ({ start: typing.start, member, items: list, i: Math.min(p?.i ?? 0, list.length - 1) }));
   };
   const clicked = (el: HTMLTextAreaElement) => {
     const on = el.selectionStart === el.selectionEnd && atToken(el.value, el.selectionStart);
@@ -96,7 +108,7 @@ export function PromptBox({
   const choose = (name: string) => {
     const el = ta.current;
     if (!el || !picker) return;
-    const next = atChoose(el.value, el.selectionStart, picker, name, known);
+    const next = atChoose(el.value, el.selectionStart, picker, name, known, picker.items.find((x) => x.name === name)?.snippet);
     pending.current = next.caret;
     setCaret(next.caret);
     setPicker(null);
@@ -197,7 +209,7 @@ export function PromptBox({
               }}
               className={cn('grid cursor-pointer gap-px rounded-lg px-2.5 py-1.5 text-[13px] leading-snug text-muted', i === picker.i ? 'bg-accent-soft' : 'hover:bg-surface-2')}
             >
-              <b className="font-mono text-[13px] font-medium text-ink">@{x.name}</b>
+              <b className="font-mono text-[13px] font-medium text-ink">{x.snippet ?? `@${x.name}`}</b>
               <span className="truncate">{x.about}</span>
             </div>
           ))}
@@ -213,6 +225,7 @@ export function PromptBox({
           {note}
         </p>
       )}
+      {footer}
     </div>
   );
 }
