@@ -191,7 +191,7 @@ export function VarChips({ label, help, value, def, onChange, names }: { label: 
  * calculation, type-checked). `media`: the call's media are offered too (true:
  * all; a set: those of these model inputs).
  */
-export function FlowPrompt({ label, help, value, rows = 3, placeholder, def, step, kind, media, onChange }: { label: string; help?: ReactNode; value: string; rows?: number; placeholder?: string; def: FlowDef; step?: boolean; kind?: 'cond' | 'calc'; media?: Set<string> | true; onChange: (v: string) => void }) {
+export function FlowPrompt({ label, help, value, rows = 3, placeholder, def, step, kind, media, onChange }: { label: ReactNode; help?: ReactNode; value: string; rows?: number; placeholder?: string; def: FlowDef; step?: boolean; kind?: 'cond' | 'calc'; media?: Set<string> | true; onChange: (v: string) => void }) {
   const all = flowPaths(def);
   const typed = kind === 'calc' ? all.filter((x) => x.v.kind === 'number') : kind === 'cond' ? all.filter((x) => flowExprType(x.v).k !== 'object' || x.v.nullable) : all;
   const items = typed.map((x) => ({ name: x.name, about: x.about }));

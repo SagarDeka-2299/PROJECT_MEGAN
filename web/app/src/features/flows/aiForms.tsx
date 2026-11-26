@@ -258,7 +258,7 @@ export function ToolArgs({ s, set, ctx }: { s: any; set: Set1; ctx: FormCtx }) {
                 <Pick label={a.name} value={a.expr} placeholder="Choose a value" onChange={(v) => save(a.name, v)} options={[...a.choices.map((c) => ({ value: c, label: c })), ...labels.map((v: any) => ({ value: `@${v.name}`, label: `@${v.name}`, color: FLOW_TYPES.label.color, note: 'variable' }))]} />
               ) : (
                 <FlowPrompt
-                  label={`${a.name} value`}
+                  label={<span className="sr-only">{`${a.name} value`}</span>}
                   kind={a.kind === 'number' || a.kind === 'integer' ? 'calc' : a.kind === 'boolean' ? 'cond' : undefined}
                   rows={a.kind === 'json' ? 2 : 1}
                   value={a.expr}
@@ -653,7 +653,9 @@ function Option({ i, j, o, q, tag, placeholder, named, removable }: { i: number;
     <div className="grid gap-1.5">
       <div className="flex min-w-0 items-center gap-1.5">
         {named ? (
-          <Input className="h-8 w-24 shrink-0 font-mono text-xs" value={o.name} placeholder="name" aria-label={`Option ${j + 1} name`} onChange={(e) => set1('name', e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '_'))} />
+          <span className="w-24 shrink-0">
+            <Input className="h-8 font-mono text-xs" value={o.name} placeholder="name" aria-label={`Option ${j + 1} name`} onChange={(e) => set1('name', e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '_'))} />
+          </span>
         ) : (
           <span className="grid h-8 min-w-8 shrink-0 place-items-center rounded-lg bg-surface-2 px-1.5 text-xs font-medium text-ink-2">{tag}</span>
         )}

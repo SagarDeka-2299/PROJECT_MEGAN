@@ -112,7 +112,7 @@ function ModuleEditor({ mod, base, cfg, scope }: { mod: string; base: any; cfg: 
     <div role="tabpanel" aria-label={`@${mod}`} className="grid gap-4">
       <p className="text-xs text-muted">{`What prompts can say about ${MODULE_TITLES[mod] || mod}. Type @ in a value to use another.`}</p>
       {autos.length > 0 && (
-        <ul className="grid gap-1.5" aria-label="Filled by VESPER">
+        <ul className="grid gap-1.5 lg:grid-cols-2" aria-label="Filled by VESPER">
           {autos.map((n) => (
             <li key={n} className="flex min-w-0 flex-wrap items-center gap-2 rounded-xl bg-canvas-soft px-3 py-2">
               <code className="inline-flex items-center gap-1 font-mono text-[13px] text-ink">
