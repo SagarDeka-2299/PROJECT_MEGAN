@@ -106,6 +106,7 @@ describe('provider keys and models', () => {
 
   it('lists the voices agents speak with, once each', () => {
     const b = base();
+    b.agents = b.agents?.filter((a: any) => a.name === 'VESPER'); // only the one on the account's voice
     const c = clone(b);
     expect(voicesInUse(b, c)).toEqual([{ provider: 'fish', model: b.tts.model, voice: b.tts.voice, agents: ['VESPER'] }]);
     c.agents = [
