@@ -28,9 +28,10 @@ const editsFor = (provider: string) => ({ provider_edits: { [provider]: draft.ge
 
 /**
  * Try a model with a real call: resolves with the check (`ok`, `error`,
- * `first_ms`, `streamed`, `note`; with `preview`: `rate`, `pcm`).
+ * `first_ms`, `streamed`, `note`; with `preview`: `rate`, `pcm`). `text`: what
+ * a preview says (empty: a sample sentence).
  */
-export function checkModel(provider: string, model: Record<string, unknown>, preview = false, timeoutMs = 45_000): Promise<any> {
+export function checkModel(provider: string, model: Record<string, unknown>, preview = false, timeoutMs = 45_000, text = ''): Promise<any> {
   wire();
   const id = `${preview ? 'p' : 'c'}${Date.now()}-${next++}`;
   return new Promise((resolve) => {
@@ -42,7 +43,7 @@ export function checkModel(provider: string, model: Record<string, unknown>, pre
       clearTimeout(timer);
       resolve(c);
     });
-    const sent = connection.send({ op: 'check_model', id, provider, model, settings: editsFor(provider), ...(preview ? { preview: true } : {}) });
+    const sent = connection.send({ op: 'check_model', id, provider, model, settings: editsFor(provider), ...(preview ? { preview: true, text } : {}) });
     if (!sent) {
       clearTimeout(timer);
       waiting.delete(id);
@@ -56,9 +57,9 @@ const listeners = new Set<() => void>();
 let hearing: string | null = null;
 const tell = () => listeners.forEach((l) => l());
 
-/** Play a sample of `voice` on a text to speech model (made once, then replayed). */
-export async function hearVoice(provider: string, model: string, voice: string): Promise<string | null> {
-  const key = `${provider}|${model}|${voice}`;
+/** Play a sample of `voice` on a text to speech model, saying `text` if given (made once, then replayed). */
+export async function hearVoice(provider: string, model: string, voice: string, text = ''): Promise<string | null> {
+  const key = `${provider}|${model}|${voice}${text ? `|${text}` : ''}`;
   audioReady();
   const kept = samples.get(key);
   if (kept) {
@@ -67,7 +68,7 @@ export async function hearVoice(provider: string, model: string, voice: string):
   }
   hearing = key;
   tell();
-  const c = await checkModel(provider, { id: model, kind: 'tts', voice }, true);
+  const c = await checkModel(provider, { id: model, kind: 'tts', voice }, true, 45_000, text);
   if (hearing === key) hearing = null;
   tell();
   if (!c.ok) return c.error || 'The sample could not be made';
@@ -76,7 +77,7 @@ export async function hearVoice(provider: string, model: string, voice: string):
   return null;
 }
 
-/** Which sample is being made now (`provider|model|voice`), if any. */
+/** Which sample is being made now (`provider|model|voice`, then `|text` when one was given), if any. */
 export function useHearing(): string | null {
   const [, bump] = useState(0);
   useEffect(() => {

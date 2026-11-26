@@ -8,7 +8,7 @@ export type ModelKind = 'stt' | 'llm' | 'judge' | 'tts' | 'cache';
 export const MODEL_TYPES: Record<ModelKind, { title: string; about: string; list: string; fits?: (m: any) => boolean; fallbacks?: boolean; checked: boolean }> = {
   stt: { title: 'Speech to text', about: 'Turns the caller’s speech into words.', list: 'transcription', fallbacks: true, checked: true },
   llm: { title: 'LLM', about: 'Writes VESPER’s replies and calls tools (System 2).', list: 'text', fits: (m) => m.supported_parameters?.includes('tools'), fallbacks: true, checked: true },
-  judge: { title: 'System 1', about: 'A small, fast model on every pause: is the turn over, which filler fits.', list: 'decisions', fits: (m) => m.endpoints?.includes('/api/alpha/decisions') ?? true, checked: true },
+  judge: { title: 'System 1', about: 'A small, fast model on every pause: is the turn over, which filler fits.', list: 'decisions', fits: (m) => m.endpoints?.includes('/api/alpha/decisions') ?? true, fallbacks: true, checked: true },
   tts: { title: 'Text to speech', about: 'VESPER’s voice.', list: 'speech', fits: (m) => !!m.supported_voices?.length, fallbacks: true, checked: true },
   cache: { title: 'Embeddings', about: 'Finds prepared answers by meaning (the semantic cache).', list: 'embeddings', checked: false },
 };
@@ -38,6 +38,8 @@ export interface ModelRow {
   note?: string;
   price?: string;
   voice?: string;
+  /** TTS: the voices chosen for it, which agents pick from. */
+  voices?: string[];
   first_ms?: number;
   streamed?: boolean;
   added?: boolean;
@@ -46,7 +48,7 @@ export interface ModelRow {
 /** The models on a kind's list: built in, added, and the one in use and the default even if never added. */
 export function modelsOf(base: any, cfg: any, kind: ModelKind): ModelRow[] {
   const added: ModelRow[] = (base?.providers || []).flatMap((p: any) => (p.models || []).filter((m: any) => m.kind === kind).map((m: any) => ({ ...m, provider: p.name, added: true })));
-  const list: ModelRow[] = [...(MODEL_BUILT_IN[kind] || []), ...added];
+  const list: ModelRow[] = [...(MODEL_BUILT_IN[kind] || []).filter((b) => !added.some((m) => m.provider === b.provider && m.id === b.id)), ...added];
   for (const r of [base?.defaults?.[kind], cfg?.[kind]]) if (r?.provider && !list.some((m) => m.provider === r.provider && m.id === r.model)) list.unshift({ provider: r.provider, id: r.model });
   return list;
 }

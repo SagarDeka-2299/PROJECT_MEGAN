@@ -35,7 +35,7 @@ describe('the settings draft', () => {
   it('saves every section as edited, and secrets only when typed', () => {
     const c = base();
     const p = savePayload(c);
-    expect(Object.keys(p)).toEqual(['blueprint', 'context', 'vad', 'stt', 'judge', 'llm', 'tts', 'cache', 'fillers', 'tools', 'flows', 'insight', 'interop', 'telephony', 'agents']);
+    expect(Object.keys(p)).toEqual(['blueprint', 'context', 'vad', 'stt', 'judge', 'llm', 'tts', 'cache', 'fillers', 'tools', 'flows', 'insight', 'interop', 'telephony', 'agents', 'voice_info']);
     expect(p).not.toHaveProperty('provider_edits');
     expect(p).not.toHaveProperty('defaults');
     c.provider_edits = { groq: { api_key: 'k' } };
