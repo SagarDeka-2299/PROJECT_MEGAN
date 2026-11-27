@@ -6,7 +6,7 @@ import { Button } from '../../../components/ui';
 import FlowEditor from '../../../features/flows/FlowEditor';
 import FlowGrid from '../../../features/flows/FlowGrid';
 import { clone, flowNormal, flowRoom, flowSeed, flowTidy } from '../../../features/flows/model';
-import { setFlowPick, useFlowPick } from '../../../features/flows/pick';
+import { setFlowPick, useFlowPick } from '../../../features/flows/flowPick';
 import { connection } from '../../../lib/connection';
 import { navigate } from '../../../lib/router';
 import { changedSections, draft, useSettings } from '../draft';

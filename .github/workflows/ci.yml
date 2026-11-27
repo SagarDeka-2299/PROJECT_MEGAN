@@ -105,6 +105,11 @@ jobs:
           cache: npm
           cache-dependency-path: web/app/package-lock.json
 
+      - name: No two files differ only in capitals (macOS and Windows see one)
+        run: |
+          dupes=$(git ls-files | tr '[:upper:]' '[:lower:]' | sort | uniq -d)
+          if [ -n "$dupes" ]; then echo "These names clash on macOS and Windows:"; echo "$dupes"; exit 1; fi
+
       - name: Install
         if: hashFiles('web/app/package.json') != ''
         working-directory: web/app
