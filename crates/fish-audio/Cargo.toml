@@ -13,7 +13,7 @@ vesper-http = { path = "../vesper-http" }
 
 async-trait = { workspace = true }
 anyhow      = { workspace = true }
-base64      = "0.22"
+base64      = "0.23"
 serde_json  = { workspace = true }
 futures     = { workspace = true }
 tokio       = { workspace = true, features = ["sync", "rt"] }
