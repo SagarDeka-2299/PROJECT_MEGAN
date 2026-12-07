@@ -137,7 +137,7 @@ jobs:
           npm run build
           test -s ../dist/index.html || { echo "::error::npm run build did not write web/dist/index.html"; exit 1; }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: hashFiles('web/app/package.json') != ''
         with:
           name: vesper-web
