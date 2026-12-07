@@ -74,7 +74,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 serde_json         = { workspace = true }
 serde              = { workspace = true }
 minijinja          = "2"
-toml               = "0.8"
+toml               = "1.1"
 async-trait        = { workspace = true }
 chrono             = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid               = { version = "1", features = ["v4", "serde"] }
