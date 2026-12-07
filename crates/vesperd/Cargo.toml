@@ -15,7 +15,7 @@ path = "src/main.rs"
 vesper-build = { path = "../vesper-build" }
 flate2 = "1"
 tar    = { workspace = true }
-zip    = { version = "0.6", default-features = false, features = ["deflate"] }
+zip    = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [features]
 # Pick the doors (at least one) and the echo canceller:
