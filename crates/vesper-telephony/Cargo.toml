@@ -11,7 +11,7 @@ vesper      = { path = "../.." }
 anyhow      = { workspace = true }
 async-trait = { workspace = true }
 base64      = "0.22"
-hmac        = "0.12"
+hmac        = "0.13"
 sha1        = "0.10"
 reqwest     = { workspace = true }
 serde       = { workspace = true }
