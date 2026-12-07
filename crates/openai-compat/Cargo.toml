@@ -11,7 +11,7 @@ vesper = { path = "../.." }
 vesper-http = { path = "../vesper-http" }
 
 async-trait = { workspace = true }
-base64      = "0.22"
+base64      = "0.23"
 anyhow      = { workspace = true }
 futures     = { workspace = true }
 tracing     = { workspace = true }

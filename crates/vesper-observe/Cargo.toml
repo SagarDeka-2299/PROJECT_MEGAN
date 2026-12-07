@@ -16,7 +16,7 @@ webrtc = ["dep:str0m", "dep:opus"]
 vesper = { path = "../.." }
 
 anyhow     = { workspace = true }
-base64     = "0.22"
+base64     = "0.23"
 futures    = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }
