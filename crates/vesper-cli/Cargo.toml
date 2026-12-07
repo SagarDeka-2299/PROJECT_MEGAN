@@ -24,7 +24,7 @@ toml               = "0.8"
 dirs               = { workspace = true }
 
 # TUI
-ratatui    = "0.29"
+ratatui    = "0.30"
 crossterm  = "0.28"
 
 [dev-dependencies]
