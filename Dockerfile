@@ -9,7 +9,7 @@
 # See docker-compose.yml and deploy/docker-entrypoint.sh for the settings.
 
 # ── 1. The web app (web/app → web/dist/index.html), when it exists ───────────
-FROM node:22-bookworm-slim AS web
+FROM node:26-bookworm-slim AS web
 WORKDIR /src/web
 COPY web/ ./
 # hadolint ignore=DL3003
